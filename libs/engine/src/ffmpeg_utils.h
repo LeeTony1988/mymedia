@@ -129,47 +129,6 @@ inline VideoFrame wrapVideo(const AVFramePtr& frame, double pts, double duration
     return out;
 }
 
-struct Codec
-{
-    AVCodecContextPtr m_context{};
-    int m_streamIndex{-1};
-
-    Status open(const AVStream* stream)
-    {
-        m_context.reset();
-        m_streamIndex = -1;
-        if (!stream || !stream->codecpar)
-            return Status::Error(ErrorCode::StreamNotFound, "Stream unavailable");
-        const AVCodec* codec{avcodec_find_decoder(stream->codecpar->codec_id)};
-        if (!codec)
-            return Status::Error(ErrorCode::CodecNotFound, "Decoder unavailable");
-        AVCodecContextPtr context{avcodec_alloc_context3(codec)};
-        if (!context)
-            return Status::Error(ErrorCode::InternalError, "Codec allocation failed");
-        int ret{avcodec_parameters_to_context(context.get(), stream->codecpar)};
-        if (ret < 0)
-            return ffError(ErrorCode::OpenFailed, ret);
-        context->pkt_timebase = stream->time_base;
-        ret = avcodec_open2(context.get(), codec, nullptr);
-        if (ret < 0)
-            return ffError(ErrorCode::OpenFailed, ret);
-        m_streamIndex = stream->index;
-        m_context = std::move(context);
-        return Status::Ok();
-    }
-
-    Status send(const AVPacket* packet)
-    {
-        if (!m_context || (packet && packet->stream_index != m_streamIndex))
-            return Status::Error(ErrorCode::InvalidArgument, "Invalid decoder or packet");
-        const int ret{avcodec_send_packet(m_context.get(), packet)};
-        if (ret == AVERROR_EOF)
-            return ffError(ErrorCode::EndOfFile, ret);
-        if (ret < 0)
-            return ffError(ErrorCode::DecodeFailed, ret);
-        return Status::Ok();
-    }
-};
 } // namespace mymedia::engine
 
 #endif // MYMEDIA_ENGINE_FFMPEG_UTILS_H

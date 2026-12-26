@@ -1,7 +1,7 @@
 #ifndef MYMEDIA_ENGINE_VIDEO_DECODER_H
 #define MYMEDIA_ENGINE_VIDEO_DECODER_H
 
-#include "ffmpeg_utils.h"
+#include "codec.h"
 #include <mymedia/engine/video_frame.h>
 
 namespace mymedia::engine

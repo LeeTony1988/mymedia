@@ -5,7 +5,8 @@ add_library(mymedia_engine_internal STATIC
     src/media_clock.cpp
     src/demuxer.cpp
     src/video_decoder.cpp
-    src/audio_decoder.cpp)
+    src/audio_decoder.cpp
+    src/codec.cpp)
 set_target_properties(mymedia_engine_internal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mymedia_engine_internal PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

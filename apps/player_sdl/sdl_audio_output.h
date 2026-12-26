@@ -31,15 +31,25 @@ private:
     static void SDLCALL callback(void* userdata, Uint8* stream, int len);
     void fill(Uint8* stream, int len);
 
+    static constexpr std::size_t kAudioSlotCount{16};
+
     SDL_AudioDeviceID m_device{0};
     ClockUpdateCallback m_onClockUpdate{};
     engine::AudioSpec m_spec{};
     std::mutex m_mutex{};
     std::condition_variable m_changed{};
-    std::array<engine::AudioFrame, 16> m_slots{};
+    std::array<engine::AudioFrame, kAudioSlotCount> m_slots{};
     std::size_t m_head{0};
     std::size_t m_count{0};
     std::size_t m_offset{0};
+
+    // 已经离开应用层队列（m_slots）、但估算尚未从声卡/扬声器真正播完的音频回调周期数
+    // 拆开看就是 pending（尚未完成的）+ periods（音频回调周期数）
+    // 单位（1 个 period）：一次 SDL 音频回调的时间长度
+    // 取值只有 0 / 1 / 2：
+    //    2：有 2 个周期待播完（上一周期正在声卡播 + 本次刚拷入缓冲）；
+    //    1：只剩 1 个周期待播完（上一周期已播完，本次这块正在声卡播）；
+    //    0：估算管线里已经没有残留的有效音频，只剩下静音。
     int m_pendingPeriods{0};
     bool m_aborted{true};
     bool m_eof{false};

@@ -5,6 +5,16 @@ namespace mymedia
 {
 using base::Status;
 
+namespace
+{
+constexpr double kMaxInitialWindowScale{1.0};
+constexpr double kMaxInitialWindowWidth{1280.0};
+constexpr double kMaxInitialWindowHeight{720.0};
+constexpr int kFirstSupportedRendererDriver{-1};
+constexpr Uint8 kClearColorBlack{0};
+constexpr Uint8 kClearColorOpaqueAlpha{255};
+} // namespace
+
 SdlVideoRenderer::~SdlVideoRenderer()
 {
     if (m_texture)
@@ -17,14 +27,14 @@ SdlVideoRenderer::~SdlVideoRenderer()
 
 Status SdlVideoRenderer::open(int width, int height)
 {
-    const double scale{std::min({1.0, 1280.0 / width, 720.0 / height})};
+    const double scale{std::min({kMaxInitialWindowScale, kMaxInitialWindowWidth / width, kMaxInitialWindowHeight / height})};
     m_window = SDL_CreateWindow("MyMedia", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, int(width * scale), int(height * scale), SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!m_window)
         return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
-    m_renderer = SDL_CreateRenderer(m_window, -1, 0);
+    m_renderer = SDL_CreateRenderer(m_window, kFirstSupportedRendererDriver, 0);
     if (!m_renderer)
         return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
-    SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 255);
+    SDL_SetRenderDrawColor(m_renderer, kClearColorBlack, kClearColorBlack, kClearColorBlack, kClearColorOpaqueAlpha);
     return Status::Ok();
 }
 
@@ -68,8 +78,8 @@ Status SdlVideoRenderer::renderLatest(bool redraw)
             if (!m_texture)
                 return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
         }
-        const std::array<const uint8_t*, 4>& data{frame.data};
-        const std::array<int, 4>& pitch{frame.linesize};
+        const std::array<const uint8_t*, engine::kMaxVideoPlanes>& data{frame.data};
+        const std::array<int, engine::kMaxVideoPlanes>& pitch{frame.linesize};
         const int ret{format == SDL_PIXELFORMAT_NV12 ? SDL_UpdateNVTexture(m_texture, nullptr, data[0], pitch[0], data[1], pitch[1]) : SDL_UpdateYUVTexture(m_texture, nullptr, data[0], pitch[0], data[1], pitch[1], data[2], pitch[2])};
         if (ret < 0)
             return Status::Error(base::ErrorCode::InternalError, SDL_GetError());

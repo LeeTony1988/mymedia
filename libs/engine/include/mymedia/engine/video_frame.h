@@ -9,14 +9,17 @@
 namespace mymedia::engine
 {
 
+inline constexpr std::size_t kMaxVideoPlanes{4};
+inline constexpr int kInvalidNativeFormat{-1};
+
 struct VideoFrame
 {
     int width{0};
     int height{0};
     PixelFormat format{PixelFormat::Unknown};
-    int nativeFormat{-1};
-    std::array<const uint8_t*, 4> data{};
-    std::array<int, 4> linesize{};
+    int nativeFormat{kInvalidNativeFormat};
+    std::array<const uint8_t*, kMaxVideoPlanes> data{};
+    std::array<int, kMaxVideoPlanes> linesize{};
     double ptsSec{kInvalidPts};
     double durationSec{0};
     std::shared_ptr<void> owner{};

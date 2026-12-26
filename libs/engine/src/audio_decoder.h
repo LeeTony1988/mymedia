@@ -2,6 +2,7 @@
 #define MYMEDIA_ENGINE_AUDIO_DECODER_H
 
 #include "ffmpeg_utils.h"
+#include "codec.h"
 #include <mymedia/engine/audio_frame.h>
 
 namespace mymedia::engine
@@ -26,7 +27,7 @@ private:
     SwrContextPtr m_swr{};
     AVChannelLayout m_layout{};
     int m_sampleRate{0};
-    int m_format{-1};
+    int m_format{AV_SAMPLE_FMT_NONE};
     double m_nextPts{kInvalidPts};
     bool m_draining{false};
 };

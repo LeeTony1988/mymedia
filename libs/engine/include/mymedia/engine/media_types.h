@@ -8,6 +8,10 @@
 namespace mymedia::engine
 {
 inline constexpr double kInvalidPts{std::numeric_limits<double>::quiet_NaN()};
+inline constexpr int kInvalidStreamIndex{-1};
+inline constexpr int kDefaultAudioSampleRate{48000};
+inline constexpr int kDefaultAudioChannels{2};
+inline constexpr int kS16BytesPerSample{2};
 
 inline bool isValidPts(double pts)
 {
@@ -39,13 +43,13 @@ enum class SampleFormat
 
 struct AudioSpec
 {
-    int sampleRate{48000};
-    int channels{2};
+    int sampleRate{kDefaultAudioSampleRate};
+    int channels{kDefaultAudioChannels};
     SampleFormat format{SampleFormat::S16};
 
     int bytesPerSample() const
     {
-        return format == SampleFormat::S16 ? 2 : 0;
+        return format == SampleFormat::S16 ? kS16BytesPerSample : 0;
     }
 
     int bytesPerSec() const
@@ -56,7 +60,7 @@ struct AudioSpec
 
 struct VideoStreamInfo
 {
-    int streamIndex{-1};
+    int streamIndex{kInvalidStreamIndex};
     int width{0};
     int height{0};
     double fps{0};
@@ -65,7 +69,7 @@ struct VideoStreamInfo
 
 struct AudioStreamInfo
 {
-    int streamIndex{-1};
+    int streamIndex{kInvalidStreamIndex};
     int sampleRate{0};
     int channels{0};
     std::string codec{};  // 编码器名

@@ -21,13 +21,16 @@ enum class LogLevel
     Off
 };
 
+inline constexpr std::size_t kDefaultLogFileSizeBytes{10 * 1024 * 1024};
+inline constexpr std::size_t kDefaultLogMaxFiles{3};
+
 struct LogConfig
 {
     LogLevel level{LogLevel::Info};
     bool enableConsole{true};
     std::string filePath;
-    std::size_t maxFileSizeBytes{10 * 1024 * 1024};
-    std::size_t maxFiles{3};
+    std::size_t maxFileSizeBytes{kDefaultLogFileSizeBytes};
+    std::size_t maxFiles{kDefaultLogMaxFiles};
     LogLevel flushOn{LogLevel::Warn};
 };
 

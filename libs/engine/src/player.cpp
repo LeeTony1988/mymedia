@@ -13,6 +13,17 @@ namespace mymedia::engine
 using base::ErrorCode;
 using base::Status;
 
+namespace
+{
+constexpr std::size_t kVideoPacketQueueCapacity{32};
+constexpr std::size_t kAudioPacketQueueCapacity{64};
+constexpr std::size_t kVideoFrameQueueCapacity{6};
+constexpr double kPresentEarlyThresholdSec{0.001};
+constexpr double kPresentMaxSleepSliceSec{0.010};
+constexpr double kVideoDropMinLateSec{0.100};
+constexpr double kVideoDropLateFrameFactor{2.0};
+} // namespace
+
 struct Player::Impl
 {
     Demuxer m_demuxer{};
@@ -20,11 +31,11 @@ struct Player::Impl
     AudioDecoder m_audioDecoder{};
     IVideoSink* m_videoSink{nullptr};
     IAudioOutput* m_audioOutput{nullptr};
-    base::BoundedQueue<DemuxPacket> m_videoPackets{32};
-    base::BoundedQueue<DemuxPacket> m_audioPackets{64};
-    base::BoundedQueue<VideoFrame> m_videoFrames{6};
+    base::BoundedQueue<DemuxPacket> m_videoPackets{kVideoPacketQueueCapacity};
+    base::BoundedQueue<DemuxPacket> m_audioPackets{kAudioPacketQueueCapacity};
+    base::BoundedQueue<VideoFrame> m_videoFrames{kVideoFrameQueueCapacity};
     SyncClockSet m_clocks{};
-    std::thread m_demuxThread{}, m_videoThread{}, m_audioThread{}, m_presentThread{};
+    std::thread m_demuxThread{}, m_videoDecodeThread{}, m_audioDecodeThread{}, m_presentThread{};
     std::atomic<bool> m_stopRequested{false}, m_videoDone{false}, m_audioDone{false};
     std::atomic<uint64_t> m_decodedVideo{0}, m_presented{0}, m_dropped{0}, m_decodedAudio{0};
     std::mutex m_errorMutex{};
@@ -137,12 +148,12 @@ struct Player::Impl
             while (!m_stopRequested)
             {
                 const double delay{pts - m_clocks.masterTimeSec()};
-                if (delay > 0.001)
+                if (delay > kPresentEarlyThresholdSec)
                 {
-                    std::this_thread::sleep_for(std::chrono::duration<double>(std::min(0.010, delay)));
+                    std::this_thread::sleep_for(std::chrono::duration<double>(std::min(kPresentMaxSleepSliceSec, delay)));
                     continue;
                 }
-                if (delay < -std::max(0.100, frame.durationSec * 2) && m_videoFrames.size() > 0)
+                if (delay < -std::max(kVideoDropMinLateSec, frame.durationSec * kVideoDropLateFrameFactor) && m_videoFrames.size() > 0)
                 {
                     ++m_dropped;
                 }
@@ -238,12 +249,12 @@ Status Player::start()
         if (p.m_audioOutput)
         {
             p.m_audioOutput->start();
-            p.m_audioThread = p.launch(&Impl::decodeAudio);
+            p.m_audioDecodeThread = p.launch(&Impl::decodeAudio);
         }
         if (p.m_videoSink)
         {
             p.m_presentThread = p.launch(&Impl::present);
-            p.m_videoThread = p.launch(&Impl::decodeVideo);
+            p.m_videoDecodeThread = p.launch(&Impl::decodeVideo);
         }
         p.m_demuxThread = p.launch(&Impl::demux);
     }
@@ -259,7 +270,7 @@ void Player::stop()
 {
     Impl& p{*m_impl};
     p.cancel();
-    for (std::thread* t : {&p.m_demuxThread, &p.m_videoThread, &p.m_audioThread, &p.m_presentThread})
+    for (std::thread* t : {&p.m_demuxThread, &p.m_videoDecodeThread, &p.m_audioDecodeThread, &p.m_presentThread})
     {
         if (t->joinable())
             t->join();

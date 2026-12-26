@@ -9,6 +9,12 @@ namespace
 {
 using namespace mymedia;
 
+constexpr int kEventWaitTimeoutMs{5};
+constexpr int kExitSuccess{0};
+constexpr int kExitPlaybackError{1};
+constexpr int kExitUsageError{2};
+constexpr std::string_view kOptionPrefix{"--"};
+
 int play(const std::string& path, uint64_t limitMs)
 {
     SdlVideoRenderer renderer{};
@@ -23,7 +29,7 @@ int play(const std::string& path, uint64_t limitMs)
     if (!status.ok())
     {
         MYMEDIA_LOG_ERROR("Could not start playback: {}", status.message);
-        return 1;
+        return kExitPlaybackError;
     }
     MYMEDIA_LOG_INFO("Video {}x{} {} fps, audio {} Hz {} channels", info.video.width, info.video.height, info.video.fps, info.audio.sampleRate, info.audio.channels);
     const Uint64 start{SDL_GetTicks64()};
@@ -32,7 +38,7 @@ int play(const std::string& path, uint64_t limitMs)
     {
         SDL_Event event{};
         bool redraw{false};
-        if (SDL_WaitEventTimeout(&event, 5))
+        if (SDL_WaitEventTimeout(&event, kEventWaitTimeoutMs))
         {
             do
             {
@@ -57,9 +63,9 @@ int play(const std::string& path, uint64_t limitMs)
     if (!status.ok())
     {
         MYMEDIA_LOG_ERROR("Playback failed: {}", status.message);
-        return 1;
+        return kExitPlaybackError;
     }
-    return 0;
+    return kExitSuccess;
 }
 } // namespace
 
@@ -79,14 +85,14 @@ int main(int argc, char* argv[])
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || !limitMs)
             {
                 MYMEDIA_LOG_ERROR("Expected a positive duration in milliseconds");
-                return 2;
+                return kExitUsageError;
             }
         }
         else if (arg == "--log-file" && i + 1 < argc)
         {
             logFile = argv[++i];
         }
-        else if (path.empty() && arg.substr(0, 2) != "--")
+        else if (path.empty() && arg.substr(0, kOptionPrefix.size()) != kOptionPrefix)
             path = arg;
         else
         {
@@ -97,7 +103,7 @@ int main(int argc, char* argv[])
     if (path.empty())
     {
         MYMEDIA_LOG_ERROR("Usage: mymedia_player_sdl <media_file> [--max-duration-ms <ms>] [--log-file <path>]");
-        return 2;
+        return kExitUsageError;
     }
 
     mymedia::base::LogConfig logConfig{};
@@ -115,7 +121,7 @@ int main(int argc, char* argv[])
     {
         MYMEDIA_LOG_ERROR("SDL initialization failed: {}", SDL_GetError());
         mymedia::base::flushLog();
-        return 1;
+        return kExitPlaybackError;
     }
     const int result{play(path, limitMs)};
     SDL_Quit();
