@@ -2,8 +2,8 @@
 #define MYMEDIA_ENGINE_PLAYER_H
 
 #include <mymedia/base/status.h>
-#include <mymedia/engine/interfaces.h>
 #include <mymedia/engine/engine_exports.h>
+#include <mymedia/engine/interfaces.h>
 #include <memory>
 
 namespace mymedia::engine
@@ -15,6 +15,7 @@ struct PlayerStats
     uint64_t droppedVideoFrames{0};
     uint64_t decodedAudioFrames{0};
     double masterClockSec{kInvalidPts};
+    StreamEpoch epoch{kInvalidEpoch};
 };
 
 class MYMEDIA_ENGINE_API Player
@@ -23,10 +24,14 @@ public:
     Player();
     ~Player();
     // Outputs are borrowed and must remain alive until stop() returns.
-    // Serialize open, start and stop on the owning thread.
-    base::Status open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput);
+    // Serialize control methods on the owning thread.
+    base::Status open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput, IPlayerObserver* observer = nullptr);
     base::Status start();
+    base::Status pause();
+    base::Status resume();
+    base::Status seek(double targetSec, SeekMode mode = SeekMode::Accurate);
     void stop();
+    PlayerState state() const;
     bool isFinished() const;
     const MediaInfo& mediaInfo() const;
     PlayerStats stats() const;

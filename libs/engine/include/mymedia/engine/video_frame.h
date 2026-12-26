@@ -22,6 +22,7 @@ struct VideoFrame
     std::array<int, kMaxVideoPlanes> linesize{};
     double ptsSec{kInvalidPts};
     double durationSec{0};
+    StreamEpoch epoch{kInitialEpoch};
     std::shared_ptr<void> owner{};
 
     bool valid() const

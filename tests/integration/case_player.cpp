@@ -91,13 +91,17 @@ struct AudioOutput final : engine::IAudioOutput
 
     void stop() override {}
 
+    void setPaused(bool) override {}
+
+    void flush(engine::StreamEpoch) override {}
+
     void close() override
     {
         m_closed = true;
         m_update = {};
     }
 
-    void setEof() override
+    void setEof(engine::StreamEpoch) override
     {
         m_drained = true;
     }
@@ -122,7 +126,7 @@ struct AudioOutput final : engine::IAudioOutput
             m_changed.wait_until(lock, m_startTime + std::chrono::duration<double>(frame.ptsSec), [this] { return m_aborted; });
         if (m_aborted)
             return false;
-        m_update(frame.ptsSec);
+        m_update(frame.ptsSec, frame.epoch);
         return true;
     }
 };

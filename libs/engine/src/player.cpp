@@ -1,12 +1,12 @@
-#include "audio_decoder.h"
-#include "demuxer.h"
-#include "media_clock.h"
-#include "video_decoder.h"
 #include <mymedia/base/bounded_queue.h>
 #include <mymedia/engine/player.h>
 #include <algorithm>
 #include <atomic>
 #include <thread>
+#include "audio_decoder.h"
+#include "demuxer.h"
+#include "media_clock.h"
+#include "video_decoder.h"
 
 namespace mymedia::engine
 {
@@ -31,6 +31,7 @@ struct Player::Impl
     AudioDecoder m_audioDecoder{};
     IVideoSink* m_videoSink{nullptr};
     IAudioOutput* m_audioOutput{nullptr};
+    IPlayerObserver* m_observer{nullptr};
     base::BoundedQueue<DemuxPacket> m_videoPackets{kVideoPacketQueueCapacity};
     base::BoundedQueue<DemuxPacket> m_audioPackets{kAudioPacketQueueCapacity};
     base::BoundedQueue<VideoFrame> m_videoFrames{kVideoFrameQueueCapacity};
@@ -38,9 +39,10 @@ struct Player::Impl
     std::thread m_demuxThread{}, m_videoDecodeThread{}, m_audioDecodeThread{}, m_presentThread{};
     std::atomic<bool> m_stopRequested{false}, m_videoDone{false}, m_audioDone{false};
     std::atomic<uint64_t> m_decodedVideo{0}, m_presented{0}, m_dropped{0}, m_decodedAudio{0};
-    std::mutex m_errorMutex{};
+    mutable std::mutex m_errorMutex{};
     Status m_error{};
-    bool m_running{false};
+    std::atomic<bool> m_running{false};
+    std::atomic<PlayerState> m_state{PlayerState::Idle};
 
     void cancel()
     {
@@ -133,7 +135,7 @@ struct Player::Impl
             return m_audioOutput->pushFrame(std::move(frame));
         });
         if (!m_stopRequested)
-            m_audioOutput->setEof();
+            m_audioOutput->setEof(kInitialEpoch);
         m_audioDone = true;
     }
 
@@ -193,20 +195,25 @@ Player::~Player()
     stop();
 }
 
-Status Player::open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput)
+Status Player::open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput, IPlayerObserver* observer)
 {
     stop();
 
     m_impl = std::make_unique<Impl>();
     Impl& p{*m_impl};
+    p.m_observer = observer;
     Status status{p.m_demuxer.open(url)};
     if (!status.ok())
+    {
+        p.m_state = PlayerState::Error;
         return status;
+    }
 
     const MediaInfo& info{mediaInfo()};
     if ((info.hasVideo() && !videoSink) || (info.hasAudio() && !audioOutput))
     {
         stop();
+        p.m_state = PlayerState::Error;
         return Status::Error(ErrorCode::InvalidArgument, "A selected stream has no output");
     }
 
@@ -223,12 +230,21 @@ Status Player::open(const std::string& url, IVideoSink* videoSink, IAudioOutput*
         if (status.ok())
         {
             p.m_audioOutput = audioOutput;
-            status = p.m_audioOutput->open(spec, [&p](double pts) { p.m_clocks.m_audioClock.setPts(pts); });
+            status = p.m_audioOutput->open(spec, [&p](double pts, StreamEpoch epoch) {
+                p.m_clocks.m_audioClock.setPts(pts, epoch);
+            });
         }
     }
 
     if (!status.ok())
+    {
         stop();
+        p.m_state = PlayerState::Error;
+    }
+    else
+    {
+        p.m_state = PlayerState::Opened;
+    }
 
     return status;
 }
@@ -240,6 +256,7 @@ Status Player::start()
         return Status::Error(ErrorCode::InvalidArgument, "Player must be opened once before start");
 
     p.m_running = true;
+    p.m_state = PlayerState::Playing;
     p.m_videoDone = !p.m_videoSink;
     p.m_audioDone = !p.m_audioOutput;
     p.m_clocks.m_externalClock.setPts(mediaInfo().startSec);
@@ -289,6 +306,37 @@ void Player::stop()
     p.m_audioDecoder.close();
     p.m_demuxer.close();
     p.m_running = false;
+    p.m_state = PlayerState::Stopped;
+}
+
+Status Player::pause()
+{
+    return Status::Error(ErrorCode::NotSupported, "Not implemented yet");
+}
+
+Status Player::resume()
+{
+    return Status::Error(ErrorCode::NotSupported, "Not implemented yet");
+}
+
+Status Player::seek(double targetSec, SeekMode mode)
+{
+    (void)targetSec;
+    (void)mode;
+    return Status::Error(ErrorCode::NotSupported, "Not implemented yet");
+}
+
+PlayerState Player::state() const
+{
+    const Impl& p{*m_impl};
+    {
+        std::lock_guard lock{p.m_errorMutex};
+        if (!p.m_error.ok())
+            return PlayerState::Error;
+    }
+    if (p.m_running)
+        return p.m_videoDone && p.m_audioDone ? PlayerState::EndOfFile : PlayerState::Playing;
+    return p.m_state.load();
 }
 
 bool Player::isFinished() const
@@ -304,7 +352,8 @@ const MediaInfo& Player::mediaInfo() const
 PlayerStats Player::stats() const
 {
     const Impl& p{*m_impl};
-    return {p.m_decodedVideo.load(), p.m_presented.load(), p.m_dropped.load(), p.m_decodedAudio.load(), p.m_clocks.masterTimeSec()};
+    const bool hasEpoch{p.m_running || p.m_state.load() == PlayerState::Opened};
+    return {p.m_decodedVideo.load(), p.m_presented.load(), p.m_dropped.load(), p.m_decodedAudio.load(), p.m_clocks.masterTimeSec(), hasEpoch ? kInitialEpoch : kInvalidEpoch};
 }
 
 Status Player::status() const

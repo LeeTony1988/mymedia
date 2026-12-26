@@ -1,6 +1,7 @@
 #ifndef MYMEDIA_ENGINE_MEDIA_TYPES_H
 #define MYMEDIA_ENGINE_MEDIA_TYPES_H
 
+#include <mymedia/base/status.h>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -28,6 +29,39 @@ enum class MediaType
     Unknown,
     Video,
     Audio
+};
+
+enum class PlayerState
+{
+    Idle,
+    Opened,
+    Playing,
+    Paused,
+    EndOfFile,
+    Stopped,
+    Error
+};
+
+enum class SeekMode
+{
+    Accurate,
+    KeyFrame
+};
+
+enum class PlayerEventType
+{
+    StateChanged,
+    Error,
+    SeekCompleted
+};
+
+struct PlayerEvent
+{
+    PlayerEventType type{PlayerEventType::StateChanged};
+    PlayerState state{PlayerState::Idle};
+    StreamEpoch epoch{kInvalidEpoch};
+    double positionSec{kInvalidPts};
+    base::Status error{};
 };
 
 enum class PixelFormat

@@ -18,8 +18,10 @@ public:
     void start() override;
     void stop() override;
     void close() override;
+    void setPaused(bool paused) override;
+    void flush(engine::StreamEpoch newEpoch) override;
     bool pushFrame(engine::AudioFrame frame) override;
-    void setEof() override;
+    void setEof(engine::StreamEpoch epoch) override;
     void abort() override;
 
     uint64_t playedBytes() const
@@ -53,6 +55,8 @@ private:
     int m_pendingPeriods{0};
     bool m_aborted{true};
     bool m_eof{false};
+    engine::StreamEpoch m_epoch{engine::kInitialEpoch};
+    bool m_paused{false};
     std::atomic<uint64_t> m_playedBytes{0};
 };
 } // namespace mymedia
