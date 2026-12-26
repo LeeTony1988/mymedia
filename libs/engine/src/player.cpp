@@ -78,7 +78,8 @@ struct Player::Impl
     EpochPlan m_epochPlan{};
     bool m_paused{false}, m_videoEof{false}, m_audioEof{false};
     bool m_startNotified{false}, m_postingSeek{false};
-    uint64_t m_seekSeq{}, m_handledSeekSeq{};
+    uint64_t m_seekSeq{}; // 最新发出的 seek 请求序号
+    uint64_t m_handledSeekSeq{}; // 已被 demux 线程接手处理的 seek 请求序号
     SeekRequest m_pendingSeek{};
     StreamEpoch m_requestedEpoch{kInitialEpoch};
 
@@ -294,6 +295,7 @@ struct Player::Impl
             }
             if (request)
             {
+                // 生成新的版本号/纪元
                 const StreamEpoch newEpoch{localEpoch + 1};
                 if (!performSeek(*request, newEpoch))
                     return;

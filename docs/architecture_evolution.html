@@ -341,29 +341,44 @@ const zhCN = {
       ]
     },
     {
-      id:"seek",stage:1,title:"StreamEpoch 与两阶段 Seek 刷新屏障",
-      actors:["Player","Demux","队列与音频缓冲","VideoDecode","AudioDecode","MediaClock"],
+      id:"seek",stage:0,mark:"M2",live:true,title:"Player → Demux 两阶段 Seek 与精准 Preroll 全链路时序",
+      actors:["调用方 / Player","Demux","队列与音频输出","ControlBarrier","VideoDecode","AudioDecode","VideoPresent","Clock & Observer"],
       phases:[
-        ["seq","① 暂停读包与清空旧数据",2,[
-          [0,1,"提交 Seek|目标时间"],
-          [1,1,"暂停读包 · 准备下一代 StreamEpoch"],
-          [1,1,"av_seek_frame() · 定位目标"],
-          [1,2,"清空包队列|与视频帧队列"],
-          [1,2,"清空 PCM 缓冲|阻断旧代输出"]
+        ["seq","① Player 发起异步 Seek 并唤醒 Demux（Latest-wins）",2,[
+          [0,0,"seek(targetSec, mode) · 校验状态并 clamp 到 [start, end]|覆盖 m_pendingSeek (Latest-wins) · ++m_seekSeq"],
+          [0,2,"wakeDemux() · 音视频包队列 beginFlush()|打断阻塞在满队列 push() 中的 Demux"],
+          [0,1,"m_controlCv.notify_all() · 唤醒休眠在 EOF/控制锁的 Demux"],
+          [0,0,"立即返回 Status::Ok()（异步非阻塞，不卡主线程）"]
         ]],
-        ["par","② 刷新屏障 · 等待两路解码线程确认",0,[
-          [1,3,"请求视频刷新"],
-          [1,4,"请求音频刷新"],
-          [3,3,"avcodec_flush_buffers()"],
-          [4,4,"avcodec_flush_buffers()|重置 swr 重采样状态"],
-          [3,1,"视频刷新完成",true],
-          [4,1,"音频刷新完成",true]
+        ["par","② Phase 1：冲洗旧缓存并集合全下游三线程（ControlBarrier）",0,[
+          [1,1,"取出最新 SeekRequest · 计算 newEpoch = localEpoch + 1"],
+          [1,2,"videoPackets / audioPackets / videoFrames.beginFlush()|SdlAudioOutput.flush(newEpoch)（清 PCM · 打断 pushFrame / setEof）"],
+          [1,3,"beginPhase1(newEpoch) · 广播代次并阻塞等待 3 路 ACK"],
+          [4,4,"pop/push 立即返回 false · 识别冲洗而非 EOF|VideoDecoder::flush() -> avcodec_flush_buffers()"],
+          [5,5,"pop/pushFrame/setEof 立即返回|AudioDecoder::flush() -> avcodec_flush_buffers() + 重置 SwrContext"],
+          [6,6,"pop/wait 立即退出 · 丢弃手里在途旧帧"],
+          [4,3,"ackAndWait(newEpoch) · 进入安全点停泊",true],
+          [5,3,"ackAndWait(newEpoch) · 进入安全点停泊",true],
+          [6,3,"ackAndWait(newEpoch) · 进入安全点停泊",true],
+          [3,1,"3 路 ACK 齐备 · Phase 1 完成（全下游停泊且队列全空）",true]
         ]],
-        ["critical","双路已就绪 · 发布新代次",1,[
-          [1,1,"切换 StreamEpoch"],
-          [1,5,"重置时钟并标记新代次"],
-          [1,2,"恢复读包|新包携带代次"],
-          [2,2,"核对 DemuxPacket / VideoFrame / AudioFrame|丢弃与当前 StreamEpoch 不匹配的数据"]
+        ["critical","③ Phase 2：Demux 安全点独占 av_seek_frame 与状态切换",1,[
+          [1,1,"Demuxer::seek(targetSec) -> av_seek_frame(..., AVSEEK_FLAG_BACKWARD)|定位到目标时间之前最近的关键帧（失败时按主轨回退一次）"],
+          [1,7,"SyncClockSet::resetForEpoch(newEpoch, targetSec, targetPaused)|旧代次音频回调因 epoch != newEpoch 自动被丢弃"],
+          [1,2,"audioOutput.setPaused(targetPaused) · 三条队列 endFlush()|写入本代次 EpochPlan（targetSec / mode / previewPending）"],
+          [1,3,"releasePhase2(newEpoch) · 放行全部下游切入新代次"],
+          [3,4,"解除停泊 · 加载新 EpochPlan",true],
+          [3,5,"解除停泊 · 加载新 EpochPlan",true],
+          [3,6,"解除停泊 · 加载新 EpochPlan",true],
+          [1,7,"若状态变化（如 EOF → Paused / Playing）|锁外回调 onEvent(StateChanged)"]
+        ]],
+        ["loop","④ 精准 Seek Preroll 与上屏闭环（Accurate / 暂停态预览）",3,[
+          [1,2,"恢复读包 · 贴上 packet.epoch = newEpoch 推入包队列"],
+          [4,4,"VideoDecode Preroll：丢弃 pts + dur < targetSec 的帧|暂存 lastDropped（提前遇 EOF 时保底推入防黑屏）"],
+          [4,6,"首个达标视频帧（epoch = newEpoch）入 videoFrames"],
+          [5,2,"AudioDecode Preroll：丢弃 < targetSec 的 PCM|达标帧预填进 IAudioOutput（Paused 态声卡暂停、零发声）"],
+          [6,6,"Paused 预览：重锚冻结时钟至首帧 PTS · 立即送 IVideoSink 上屏|Playing 态：按主时钟节拍同步上屏（首帧不丢帧）"],
+          [6,7,"首帧上屏后锁外通知|onEvent(SeekCompleted, newEpoch, pts)"]
         ]]
       ]
     }
@@ -519,13 +534,17 @@ function draw(svg,diagram,available) {
 }
 const sequencePages=new Map();
 for (const diagram of copy.diagrams) {
-  const {id,title,stage}=diagram;
+  const {id,title,stage,mark,live}=diagram;
   const article=document.createElement("article");
   article.id="page-"+id;
   article.hidden=true;
   article.className="sequence";
-  article.innerHTML=`<div class="bar"><div class="title"><span class="mark">${stage?"M2":"M1"}</span>
-    <h3>${title}</h3>${stage?`<span class="state">${copy.status[stage]}</span>`:""}</div>
+  const badgeMark=mark || (stage?"M2":"M1");
+  const stateTag=live
+    ? `<span class="state live">${copy.status[0]}</span>`
+    : (stage?`<span class="state">${copy.status[stage]}</span>`:"");
+  article.innerHTML=`<div class="bar"><div class="title"><span class="mark">${badgeMark}</span>
+    <h3>${title}</h3>${stateTag}</div>
     <a class="return" href="#architecture">← ${copy.back}</a></div>
     <div class="hint">${copy.scroll}</div><div class="scroller" tabindex="0" role="region" aria-label="${title}"></div>`;
   document.querySelector("#sequences").append(article);

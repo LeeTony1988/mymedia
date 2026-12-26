@@ -35,4 +35,5 @@ logs/
 CMakeUserPresets.json
 CMakeLists.txt.user
 .vscode/
+.scratch/
 docs/.$*.bkp
