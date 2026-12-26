@@ -6,11 +6,10 @@ M0SmokeTest.*
 BoundedQueueTest.*
 LogAndStatusTest.*
 MediaClockTest.*
+ControlBarrierTest.*
 DemuxDecodeTest.*
 VideoConverterTest.*
 PlayerTest.*
+PlayerControlTest.*
 SdlAudioOutputTest.*
 SdlVideoRendererTest.*
-// M0SmokeTest.FfmpegLibrariesLinkedAndUsable
-// M0SmokeTest.Sdl2VersionMatchesCompiledHeaders
-// M0SmokeTest.SpdlogCanFormatAndLog

@@ -18,6 +18,12 @@ using mymedia::engine::SampleFormat;
 using mymedia::engine::VideoConverter;
 using mymedia::engine::VideoFrame;
 
+constexpr int kEpochFrameWidth{64};
+constexpr int kEpochFrameHeight{48};
+constexpr mymedia::engine::StreamEpoch kSourceEpoch{mymedia::engine::kInitialEpoch + 7};
+constexpr double kSourcePtsSec{1.25};
+constexpr double kSourceDurationSec{0.04};
+
 class FrameHolder
 {
 public:
@@ -220,6 +226,48 @@ TEST(VideoConverterTest, PassthroughAndSelfConversionRemainValid)
     EXPECT_EQ(self.height, 24);
     EXPECT_DOUBLE_EQ(self.ptsSec, 0.5);
     EXPECT_DOUBLE_EQ(self.durationSec, 0.02);
+}
+
+TEST(VideoConverterTest, PreservesEpochAcrossPassThroughConversionAndInPlaceAliasing)
+{
+    FrameHolder holder{PixelFormat::Rgb24, kEpochFrameWidth, kEpochFrameHeight};
+    VideoFrame& frame{holder.frame()};
+    frame.epoch = kSourceEpoch;
+    frame.ptsSec = kSourcePtsSec;
+    frame.durationSec = kSourceDurationSec;
+    ASSERT_TRUE(frame.valid());
+
+    VideoConverter converter{};
+    VideoFrame current{};
+    const Status directStatus{converter.convert(frame, PixelFormat::Rgb24, current)};
+    ASSERT_TRUE(directStatus.ok()) << directStatus.message;
+    ASSERT_TRUE(current.valid());
+    ASSERT_EQ(current.format, PixelFormat::Rgb24);
+    EXPECT_EQ(current.epoch, frame.epoch);
+    EXPECT_EQ(current.ptsSec, frame.ptsSec);
+    EXPECT_EQ(current.durationSec, frame.durationSec);
+
+    for (PixelFormat format : {PixelFormat::Yuv420p, PixelFormat::Nv12, PixelFormat::Bgra32})
+    {
+        SCOPED_TRACE(testing::PrintToString(format));
+        VideoFrame converted{};
+        const Status status{converter.convert(current, format, converted)};
+        ASSERT_TRUE(status.ok()) << status.message;
+        ASSERT_TRUE(converted.valid());
+        ASSERT_EQ(converted.format, format);
+        EXPECT_EQ(converted.epoch, kSourceEpoch);
+        EXPECT_EQ(converted.ptsSec, kSourcePtsSec);
+        EXPECT_EQ(converted.durationSec, kSourceDurationSec);
+        current = std::move(converted);
+    }
+
+    const Status aliasStatus{converter.convert(frame, PixelFormat::Yuv420p, frame)};
+    ASSERT_TRUE(aliasStatus.ok()) << aliasStatus.message;
+    ASSERT_TRUE(frame.valid());
+    EXPECT_EQ(frame.format, PixelFormat::Yuv420p);
+    EXPECT_EQ(frame.epoch, kSourceEpoch);
+    EXPECT_EQ(frame.ptsSec, kSourcePtsSec);
+    EXPECT_EQ(frame.durationSec, kSourceDurationSec);
 }
 
 TEST(VideoConverterTest, ReusesConverterAcrossResolutionAndFormatChanges)

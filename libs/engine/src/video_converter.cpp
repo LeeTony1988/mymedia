@@ -48,8 +48,7 @@ Status VideoConverter::convert(const VideoFrame& src, PixelFormat dstFormat, Vid
     const AVPixelFormat from{native(src.format, src.nativeFormat)};
     const AVPixelFormat to{native(dstFormat, dst.nativeFormat)};
 
-    if (!src.valid() || !av_pix_fmt_desc_get(from) || !av_pix_fmt_desc_get(to) ||
-        !sws_isSupportedInput(from) || !sws_isSupportedOutput(to))
+    if (!src.valid() || !av_pix_fmt_desc_get(from) || !av_pix_fmt_desc_get(to) || !sws_isSupportedInput(from) || !sws_isSupportedOutput(to))
         return Status::Error(ErrorCode::NotSupported, "Unsupported pixel format");
 
     if ((av_pix_fmt_desc_get(from)->flags & AV_PIX_FMT_FLAG_PAL) && !src.data[1])
@@ -70,7 +69,16 @@ Status VideoConverter::convert(const VideoFrame& src, PixelFormat dstFormat, Vid
 
     // The cache may reuse the context or free it before returning a replacement.
     m_impl->m_context.reset(sws_getCachedContext(m_impl->m_context.release(),
-        src.width, src.height, from, src.width, src.height, to, SWS_BILINEAR, nullptr, nullptr, nullptr));
+        src.width,
+        src.height,
+        from,
+        src.width,
+        src.height,
+        to,
+        SWS_BILINEAR,
+        nullptr,
+        nullptr,
+        nullptr));
     if (!m_impl->m_context)
         return Status::Error(ErrorCode::InternalError, "Could not initialize video conversion");
 
@@ -89,7 +97,10 @@ Status VideoConverter::convert(const VideoFrame& src, PixelFormat dstFormat, Vid
     if (ret != src.height)
         return Status::Error(ErrorCode::DecodeFailed, "Incomplete video conversion");
 
+    // Save the epoch before replacing dst in case src and dst alias.
+    const StreamEpoch sourceEpoch{src.epoch};
     dst = wrapVideo(frame, src.ptsSec, src.durationSec);
+    dst.epoch = sourceEpoch;
 
     return Status::Ok();
 }
