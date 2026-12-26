@@ -3,6 +3,7 @@ find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresamp
 
 add_library(mymedia_engine_internal STATIC
     src/control_barrier.cpp
+    src/player_control.cpp
     src/media_clock.cpp
     src/demuxer.cpp
     src/video_decoder.cpp

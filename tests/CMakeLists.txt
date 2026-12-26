@@ -8,6 +8,7 @@ find_program(MYMEDIA_FFMPEG_EXECUTABLE ffmpeg HINTS "${FFMPEG_ROOT}/bin" REQUIRE
 add_library(mymedia_tests_whitebox OBJECT
     libs/engine/case_control_barrier.cpp
     libs/engine/case_media_clock.cpp
+    libs/engine/case_player_control_unit.cpp
     libs/engine/case_demux_decode.cpp
     integration/case_m0_smoke.cpp)
 target_link_libraries(mymedia_tests_whitebox PRIVATE
