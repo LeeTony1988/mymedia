@@ -2,11 +2,16 @@
 #define MYMEDIA_ENGINE_MEDIA_TYPES_H
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 
 namespace mymedia::engine
 {
+using StreamEpoch = uint64_t;
+inline constexpr StreamEpoch kInvalidEpoch{0};
+inline constexpr StreamEpoch kInitialEpoch{1};
+
 inline constexpr double kInvalidPts{std::numeric_limits<double>::quiet_NaN()};
 inline constexpr int kInvalidStreamIndex{-1};
 inline constexpr int kDefaultAudioSampleRate{48000};
@@ -64,7 +69,7 @@ struct VideoStreamInfo
     int width{0};
     int height{0};
     double fps{0};
-    std::string codec{};  // 编码器名
+    std::string codec{}; // 编码器名
 };
 
 struct AudioStreamInfo
@@ -72,7 +77,7 @@ struct AudioStreamInfo
     int streamIndex{kInvalidStreamIndex};
     int sampleRate{0};
     int channels{0};
-    std::string codec{};  // 编码器名
+    std::string codec{}; // 编码器名
 };
 
 struct MediaInfo

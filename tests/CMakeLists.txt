@@ -6,6 +6,7 @@ find_package(SDL2 2.0.16 CONFIG REQUIRED)
 find_program(MYMEDIA_FFMPEG_EXECUTABLE ffmpeg HINTS "${FFMPEG_ROOT}/bin" REQUIRED)
 
 add_library(mymedia_tests_whitebox OBJECT
+    libs/engine/case_control_barrier.cpp
     libs/engine/case_media_clock.cpp
     libs/engine/case_demux_decode.cpp
     integration/case_m0_smoke.cpp)
