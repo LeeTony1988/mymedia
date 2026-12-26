@@ -4,7 +4,9 @@
 #include <mymedia/base/status.h>
 #include <mymedia/engine/engine_exports.h>
 #include <mymedia/engine/interfaces.h>
+#include <cstdint>
 #include <memory>
+#include <string>
 
 namespace mymedia::engine
 {
@@ -23,7 +25,7 @@ class MYMEDIA_ENGINE_API Player
 public:
     Player();
     ~Player();
-    // Outputs are borrowed and must remain alive until stop() returns.
+    // Outputs and the observer are borrowed until stop() returns or the player is destroyed.
     // Serialize control methods on the owning thread.
     base::Status open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput, IPlayerObserver* observer = nullptr);
     base::Status start();
@@ -31,9 +33,11 @@ public:
     base::Status resume();
     base::Status seek(double targetSec, SeekMode mode = SeekMode::Accurate);
     void stop();
+
+    // Queries are thread-safe during control calls, including open() and stop().
     PlayerState state() const;
     bool isFinished() const;
-    const MediaInfo& mediaInfo() const;
+    MediaInfo mediaInfo() const;
     PlayerStats stats() const;
     base::Status status() const;
 

@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <mymedia/engine/player.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -14,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -54,6 +57,11 @@ constexpr double kPlayingTarget{1.8};
 constexpr double kPausedTarget{1.4};
 constexpr int kPlayingRequests{20};
 constexpr int kPausedRequests{15};
+constexpr std::size_t kQueryReaders{2};
+constexpr int kReopenRounds{12};
+constexpr auto kReopenPlayback{10ms};
+constexpr double kResumeThenSeekTarget{0.65};
+constexpr int kSeekPauseRounds{5};
 constexpr int kOverwriteEnvironment{1};
 
 struct Stamp
@@ -724,5 +732,120 @@ TEST_F(PlayerControlTest, EndToEndRealSdlAudioOutputPauseSeekAndReplay)
     ASSERT_NO_FATAL_FAILURE(replay());
     EXPECT_GT(m_sdl.playedBytes(), beforeReplay);
     ASSERT_NO_FATAL_FAILURE(fastStop());
+}
+
+TEST_F(PlayerControlTest, ConcurrentQueriesDuringRepeatedOpenStartStopRemainSafe)
+{
+    std::atomic<bool> done{false};
+    std::array<std::thread, kQueryReaders> readers{};
+    for (std::thread& reader : readers)
+    {
+        reader = std::thread{[&] {
+            bool sawBothTracks{false};
+            while (!done.load())
+            {
+                m_player.state();
+                m_player.isFinished();
+                m_player.stats();
+                const MediaInfo info{m_player.mediaInfo()};
+                m_player.status();
+                // Only fields from the same snapshot must agree across control calls.
+                const bool video{!info.video.codec.empty()};
+                const bool audio{!info.audio.codec.empty()};
+                ASSERT_EQ(info.hasVideo(), video);
+                ASSERT_EQ(info.hasAudio(), audio);
+                sawBothTracks |= video && audio;
+            }
+            EXPECT_TRUE(sawBothTracks);
+        }};
+    }
+
+    const std::string missingFile{(m_directory / "missing.mp4").string()};
+    for (int round{}; round < kReopenRounds; ++round)
+    {
+        SCOPED_TRACE(round);
+        for (const std::string& clip : {m_shortClip, m_videoOnly, m_audioOnly})
+        {
+            SCOPED_TRACE(clip);
+            play(clip);
+            if (clip == m_shortClip)
+                std::this_thread::sleep_for(kReopenPlayback);
+            m_player.stop();
+            EXPECT_EQ(m_player.state(), PlayerState::Stopped);
+            EXPECT_TRUE(m_player.status().ok()) << m_player.status().message;
+        }
+        EXPECT_FALSE(m_player.open(missingFile, &m_video, &m_audio).ok());
+        EXPECT_EQ(m_player.state(), PlayerState::Error);
+        m_player.stop();
+    }
+    done.store(true);
+    for (std::thread& reader : readers)
+        reader.join();
+    EXPECT_EQ(m_player.state(), PlayerState::Stopped);
+    EXPECT_TRUE(m_player.isFinished());
+}
+
+TEST_F(PlayerControlTest, MediaInfoSnapshotRemainsIndependentAfterStopAndReopen)
+{
+    static_assert(std::is_same_v<decltype(m_player.mediaInfo()), engine::MediaInfo>);
+    ASSERT_TRUE(m_player.open(m_seekClip, &m_video, &m_audio).ok());
+    const engine::MediaInfo snapshot{m_player.mediaInfo()};
+    ASSERT_TRUE(snapshot.hasVideo());
+    const int width{snapshot.video.width};
+    const std::string codec{snapshot.video.codec};
+    ASSERT_GT(width, 0);
+    ASSERT_FALSE(codec.empty());
+
+    m_player.stop();
+    ASSERT_TRUE(m_player.open(m_audioOnly, nullptr, &m_audio).ok());
+    EXPECT_FALSE(m_player.mediaInfo().hasVideo());
+    EXPECT_TRUE(m_player.mediaInfo().hasAudio());
+    EXPECT_TRUE(snapshot.hasVideo());
+    EXPECT_EQ(snapshot.video.width, width);
+    EXPECT_EQ(snapshot.video.codec, codec);
+}
+
+TEST_F(PlayerControlTest, EofAsyncSeekAndResumeCombinationsHonorTargetAndPlayIntent)
+{
+    ASSERT_NO_FATAL_FAILURE(play(m_shortClip));
+    ASSERT_NO_FATAL_FAILURE(waitForEof());
+
+    const StreamEpoch initial{m_player.stats().epoch};
+    const base::Status seekFirst{m_player.seek(kEofTarget, SeekMode::Accurate)};
+    const base::Status resumeSecond{m_player.resume()};
+    ASSERT_TRUE(seekFirst.ok()) << seekFirst.message;
+    ASSERT_TRUE(resumeSecond.ok()) << resumeSecond.message;
+    ASSERT_NO_FATAL_FAILURE(checkLanding(initial, PlayerState::Playing, kEofTarget));
+    ASSERT_NO_FATAL_FAILURE(waitForEof());
+
+    const StreamEpoch previous{m_player.stats().epoch};
+    const base::Status resumeFirst{m_player.resume()};
+    const base::Status seekSecond{m_player.seek(kResumeThenSeekTarget, SeekMode::Accurate)};
+    ASSERT_TRUE(resumeFirst.ok()) << resumeFirst.message;
+    ASSERT_TRUE(seekSecond.ok()) << seekSecond.message;
+    ASSERT_NO_FATAL_FAILURE(checkLanding(previous, PlayerState::Playing, kResumeThenSeekTarget));
+    ASSERT_NO_FATAL_FAILURE(waitForEof());
+}
+
+TEST_F(PlayerControlTest, PauseDuringActiveSeekPreservesPreviewAndOrderedStateEvents)
+{
+    ASSERT_NO_FATAL_FAILURE(play(m_seekClip));
+    for (int round{}; round < kSeekPauseRounds; ++round)
+    {
+        SCOPED_TRACE(round);
+        if (round != 0)
+            ASSERT_TRUE(m_player.resume().ok());
+        ASSERT_EQ(m_player.state(), PlayerState::Playing);
+        const StreamEpoch previous{m_player.stats().epoch};
+        const base::Status seek{m_player.seek(kPlayingTarget, SeekMode::Accurate)};
+        const base::Status pause{m_player.pause()};
+        ASSERT_TRUE(seek.ok()) << seek.message;
+        ASSERT_TRUE(pause.ok()) << pause.message;
+        ASSERT_NO_FATAL_FAILURE(checkLanding(previous, PlayerState::Paused, kPlayingTarget));
+        const std::vector<PlayerState> states{m_observer.states()};
+        ASSERT_FALSE(states.empty());
+        EXPECT_EQ(states.back(), PlayerState::Paused);
+        EXPECT_EQ(states.back(), m_player.state());
+    }
 }
 } // namespace
