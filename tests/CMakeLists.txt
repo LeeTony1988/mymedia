@@ -29,6 +29,7 @@ add_library(mymedia_tests_public OBJECT
     ${_public_cases}
     libs/engine/case_video_converter.cpp
     integration/case_player.cpp
+    integration/case_player_control.cpp
     "${PROJECT_SOURCE_DIR}/apps/player_sdl/sdl_video_renderer.cpp"
     "${PROJECT_SOURCE_DIR}/apps/player_sdl/sdl_audio_output.cpp")
 target_include_directories(mymedia_tests_public PRIVATE "${PROJECT_SOURCE_DIR}/apps/player_sdl")
@@ -41,7 +42,7 @@ target_link_libraries(mymedia_tests_public PRIVATE
 foreach(target IN ITEMS mymedia_tests_whitebox mymedia_tests_public)
     target_compile_definitions(${target} PRIVATE SDL_MAIN_HANDLED)
 endforeach()
-set_source_files_properties(libs/engine/case_demux_decode.cpp integration/case_player.cpp
+set_source_files_properties(libs/engine/case_demux_decode.cpp integration/case_player.cpp integration/case_player_control.cpp
     PROPERTIES COMPILE_DEFINITIONS
     "MYMEDIA_FFMPEG_EXECUTABLE=\"${MYMEDIA_FFMPEG_EXECUTABLE}\";MYMEDIA_TEST_TEMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 
