@@ -13,3 +13,6 @@
 - 每个模块的单元测试源文件均采用 `case_<模块名>.cpp` 的方式命名（使用 GoogleTest）
 - 主单元测试采用全仓单可执行目标 `mymedia_tests`（入口为 `tests/main.cpp`），运行时默认直接读取 `tests/cases_config.txt` 设置 GoogleTest filter（支持 `//` 和 `#` 注释，修改过滤配置无需重新编译）
 - 命令行显式传入 `--gtest_filter` 时优先级高于 `tests/cases_config.txt`；CTest 默认传入 `--gtest_filter=*` 执行全量回归测试
+
+# git
+- commit 信息使用中文，且需要符合 commit 规范
