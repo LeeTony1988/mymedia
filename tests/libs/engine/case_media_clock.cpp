@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <cmath>
+#include <future>
 #include <thread>
 #include "media_clock.h"
 
@@ -8,6 +9,27 @@ namespace
 {
 using namespace mymedia::engine;
 using namespace std::chrono_literals;
+
+constexpr double kStartPtsSec{10.0};
+constexpr std::chrono::milliseconds kRunningInterval{20ms};
+constexpr std::chrono::milliseconds kPauseInterval{40ms};
+constexpr double kMinProgressSec{0.015};
+constexpr double kResumeToleranceSec{0.025};
+constexpr StreamEpoch kSeekEpoch{2};
+constexpr StreamEpoch kReplayEpoch{3};
+constexpr double kSeekPtsSec{5.0};
+constexpr double kSeekUpperBoundSec{6.0};
+constexpr double kRejectedPtsSec{99.0};
+constexpr double kAcceptedPtsSec{12.0};
+constexpr double kPausedUpdateSec{50.0};
+constexpr double kExternalPtsSec{8.0};
+constexpr double kStaleAudioPtsSec{1.0};
+constexpr double kAudioPtsSec{8.5};
+constexpr std::chrono::milliseconds kSyncPauseInterval{30ms};
+constexpr StreamEpoch kLastEpoch{4000};
+constexpr double kEpochStrideSec{60.0};
+constexpr double kUpdateOffsetSec{30.0};
+constexpr double kStaleMarkerSec{-1.0};
 
 TEST(MediaClockTest, ExtrapolatesAndResets)
 {
@@ -107,5 +129,135 @@ TEST(MediaClockTest, ConcurrentSetReadResetRemainsSafe)
     clock.setPts(5.0);
     EXPECT_TRUE(clock.isValid());
     EXPECT_GE(clock.getTimeSec(), 5.0);
+}
+
+TEST(MediaClockTest, PauseFreezesTimeAndResumeContinuesWithoutJump)
+{
+    MediaClock clock{};
+    clock.setPts(kStartPtsSec);
+    std::this_thread::sleep_for(kRunningInterval);
+    clock.setPaused(true);
+    const double frozen{clock.getTimeSec()};
+    EXPECT_GE(frozen, kStartPtsSec + kMinProgressSec);
+    std::this_thread::sleep_for(kPauseInterval);
+    EXPECT_EQ(clock.getTimeSec(), frozen);
+    EXPECT_TRUE(clock.isPaused());
+    EXPECT_TRUE(clock.isValid());
+    clock.setPaused(true);
+    EXPECT_EQ(clock.getTimeSec(), frozen);
+
+    clock.setPaused(false);
+    const double resumed{clock.getTimeSec()};
+    EXPECT_FALSE(clock.isPaused());
+    EXPECT_GE(resumed, frozen);
+    EXPECT_LT(resumed, frozen + kResumeToleranceSec);
+    std::this_thread::sleep_for(kRunningInterval);
+    EXPECT_GE(clock.getTimeSec(), frozen + kMinProgressSec);
+}
+
+TEST(MediaClockTest, EpochFilteringRejectsStaleAndPausedUpdates)
+{
+    MediaClock clock{};
+    clock.resetForEpoch(kSeekEpoch, kSeekPtsSec, false);
+    EXPECT_EQ(clock.epoch(), kSeekEpoch);
+    EXPECT_FALSE(clock.isPaused());
+    EXPECT_GE(clock.getTimeSec(), kSeekPtsSec);
+    clock.setPts(kRejectedPtsSec, kInitialEpoch);
+    EXPECT_LT(clock.getTimeSec(), kSeekUpperBoundSec);
+    clock.setPts(kRejectedPtsSec, kReplayEpoch);
+    EXPECT_LT(clock.getTimeSec(), kSeekUpperBoundSec);
+    clock.setPts(kAcceptedPtsSec, kSeekEpoch);
+    EXPECT_GE(clock.getTimeSec(), kAcceptedPtsSec);
+
+    clock.setPaused(true);
+    const double frozen{clock.getTimeSec()};
+    clock.setPts(kPausedUpdateSec, kSeekEpoch);
+    EXPECT_EQ(clock.getTimeSec(), frozen);
+}
+
+TEST(MediaClockTest, SyncClockSetResetForEpochAndPausedFallback)
+{
+    SyncClockSet clocks{};
+    clocks.m_audioClock.setPts(kStaleAudioPtsSec);
+    clocks.resetForEpoch(kReplayEpoch, kExternalPtsSec, true);
+    EXPECT_FALSE(clocks.m_audioClock.isValid());
+    EXPECT_TRUE(clocks.m_externalClock.isValid());
+    EXPECT_TRUE(clocks.m_audioClock.isPaused());
+    EXPECT_TRUE(clocks.m_externalClock.isPaused());
+    EXPECT_EQ(clocks.masterTimeSec(), kExternalPtsSec);
+    std::this_thread::sleep_for(kSyncPauseInterval);
+    EXPECT_EQ(clocks.masterTimeSec(), kExternalPtsSec);
+    clocks.m_audioClock.setPts(kStaleAudioPtsSec, kSeekEpoch);
+    EXPECT_FALSE(clocks.m_audioClock.isValid());
+    EXPECT_EQ(clocks.masterTimeSec(), kExternalPtsSec);
+
+    clocks.setPaused(false);
+    clocks.m_audioClock.setPts(kStaleAudioPtsSec, kSeekEpoch);
+    EXPECT_FALSE(clocks.m_audioClock.isValid());
+    clocks.m_audioClock.setPts(kAudioPtsSec, kReplayEpoch);
+    EXPECT_TRUE(clocks.m_audioClock.isValid());
+    EXPECT_GE(clocks.masterTimeSec(), kAudioPtsSec);
+    clocks.setPaused(true);
+    const double frozen{clocks.masterTimeSec()};
+    EXPECT_GE(frozen, kAudioPtsSec);
+    std::this_thread::sleep_for(kSyncPauseInterval);
+    EXPECT_EQ(clocks.masterTimeSec(), frozen);
+}
+
+TEST(MediaClockTest, ConcurrentEpochSwitchPauseAndReadSafety)
+{
+    MediaClock clock{};
+    clock.resetForEpoch(kInitialEpoch, kInitialEpoch * kEpochStrideSec);
+    std::promise<void> ready{};
+    const std::shared_future<void> start{ready.get_future().share()};
+    std::atomic<bool> failed{false};
+
+    std::thread epochs{[&]() {
+        start.wait();
+        for (StreamEpoch epoch{kSeekEpoch}; epoch <= kLastEpoch; ++epoch)
+        {
+            const double pts{epoch * kEpochStrideSec};
+            clock.resetForEpoch(epoch, pts);
+            clock.setPts(pts + kUpdateOffsetSec, epoch);
+        }
+    }};
+    std::thread pauses{[&]() {
+        start.wait();
+        for (StreamEpoch i{0}; i < kLastEpoch; ++i)
+        {
+            clock.setPaused(true);
+            clock.setPaused(false);
+            clock.setPts(kStaleMarkerSec, clock.epoch() - 1);
+        }
+    }};
+    const auto read{[&]() {
+        start.wait();
+        double lastTime{0.0};
+        StreamEpoch lastEpoch{kInitialEpoch};
+        for (StreamEpoch i{0}; i < kLastEpoch; ++i)
+        {
+            // The epoch can advance between any two calls.
+            const StreamEpoch before{clock.epoch()};
+            const double time{clock.getTimeSec()};
+            const StreamEpoch after{clock.epoch()};
+            (void)clock.isPaused();
+            if (!clock.isValid() || !std::isfinite(time) || time < lastTime || before < lastEpoch || after < before || after > kLastEpoch || time < before * kEpochStrideSec || time >= (after + 1) * kEpochStrideSec)
+                failed.store(true);
+            lastTime = time;
+            lastEpoch = after;
+        }
+    }};
+    std::thread readerA{read};
+    std::thread readerB{read};
+    ready.set_value();
+    epochs.join();
+    pauses.join();
+    readerA.join();
+    readerB.join();
+
+    EXPECT_FALSE(failed.load());
+    EXPECT_EQ(clock.epoch(), kLastEpoch);
+    EXPECT_FALSE(clock.isPaused());
+    EXPECT_GE(clock.getTimeSec(), kLastEpoch * kEpochStrideSec);
 }
 } // namespace

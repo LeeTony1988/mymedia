@@ -1,8 +1,8 @@
 #ifndef MYMEDIA_ENGINE_VIDEO_DECODER_H
 #define MYMEDIA_ENGINE_VIDEO_DECODER_H
 
-#include "codec.h"
 #include <mymedia/engine/video_frame.h>
+#include "codec.h"
 
 namespace mymedia::engine
 {
@@ -10,10 +10,11 @@ class VideoDecoder
 {
 public:
     base::Status open(const AVStream* stream, double fps = 0.0);
-    // Drain receiveFrame() after each packet. A null packet starts flushing.
+    // Drain receiveFrame() after each packet. A null packet starts end-of-stream draining.
     base::Status sendPacket(const AVPacket* packet);
     // Success with an empty frame means more input is needed. EndOfFile denotes a fully drained decoder.
     base::Status receiveFrame(VideoFrame& out);
+    void flush();
     void close();
 
 private:

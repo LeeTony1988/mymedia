@@ -3,7 +3,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string>
+#include <type_traits>
 #include "audio_decoder.h"
 #include "demuxer.h"
 #include "video_decoder.h"
@@ -13,6 +15,112 @@ namespace
 using namespace mymedia;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
+
+constexpr double kClipStartSec{0.0};
+constexpr double kOverflowTargetSec{1e30};
+constexpr double kWarmupSec{0.5};
+constexpr double kSeekTargetSec{2.0};
+constexpr double kEarliestKeyframeSec{0.9};
+constexpr double kLatestKeyframeSec{2.05};
+constexpr double kNearEndSec{2.8};
+constexpr int kClipVideoFrames{24};
+constexpr int kClipAudioSamples{48000};
+constexpr int kAacPaddingTolerance{1200};
+constexpr int kPcmSampleRate{48000};
+constexpr int kPcmChannels{2};
+constexpr char kSeekInputs[]{
+    "-f lavfi -i testsrc2=size=128x96:rate=24:duration=3 -f lavfi -i sine=frequency=440:sample_rate=44100:duration=3 "};
+constexpr char kSeekEncoding[]{" -map 2:v -map 3:a -c:v libx264 -g 24 -sc_threshold 0 -bf 2 -c:a aac "};
+
+struct TrackStats
+{
+    int m_frames{0};
+    int m_samples{0};
+    double m_firstPts{engine::kInvalidPts};
+    double m_lastPts{engine::kInvalidPts};
+};
+
+struct DecodeStats
+{
+    TrackStats m_video{};
+    TrackStats m_audio{};
+    double m_firstAudioPacketPts{engine::kInvalidPts};
+};
+
+template <typename Frame, typename Decoder>
+void decodePacket(Decoder& decoder, const AVPacket* packet, TrackStats& track)
+{
+    const base::Status sent{decoder.sendPacket(packet)};
+    ASSERT_TRUE(sent.ok()) << sent.message;
+    for (;;)
+    {
+        Frame frame{};
+        const base::Status received{decoder.receiveFrame(frame)};
+        if (received.code == base::ErrorCode::EndOfFile)
+        {
+            ASSERT_EQ(packet, nullptr) << "Decoder reached EOF before drain";
+            EXPECT_FALSE(frame.valid());
+            return;
+        }
+        ASSERT_TRUE(received.ok()) << received.message;
+        if (!frame.valid())
+        {
+            ASSERT_NE(packet, nullptr) << "Decoder requested more input during drain";
+            return;
+        }
+        ASSERT_TRUE(engine::isValidPts(frame.ptsSec));
+        if (track.m_frames == 0)
+            track.m_firstPts = frame.ptsSec;
+        else
+            EXPECT_GT(frame.ptsSec, track.m_lastPts);
+        track.m_lastPts = frame.ptsSec;
+        ++track.m_frames;
+        if constexpr (std::is_same_v<Frame, engine::AudioFrame>)
+        {
+            EXPECT_EQ(frame.spec.sampleRate, kPcmSampleRate);
+            EXPECT_EQ(frame.spec.channels, kPcmChannels);
+            EXPECT_EQ(frame.spec.format, engine::SampleFormat::S16);
+            track.m_samples += frame.sampleCount;
+        }
+    }
+}
+
+void decodeStreams(engine::Demuxer& source, engine::VideoDecoder* video, engine::AudioDecoder& audio, DecodeStats& stats, double stopAtSec = engine::kInvalidPts)
+{
+    for (;;)
+    {
+        engine::DemuxPacket packet{};
+        const base::Status status{source.readPacket(packet)};
+        if (status.code == base::ErrorCode::EndOfFile)
+            break;
+        ASSERT_TRUE(status.ok()) << status.message;
+        ASSERT_TRUE(packet.raw);
+        EXPECT_EQ(packet.epoch, engine::kInitialEpoch);
+        if (packet.type == engine::MediaType::Video)
+        {
+            ASSERT_NE(video, nullptr);
+            ASSERT_NO_FATAL_FAILURE(decodePacket<engine::VideoFrame>(*video, packet.raw.get(), stats.m_video));
+        }
+        else
+        {
+            ASSERT_EQ(packet.type, engine::MediaType::Audio);
+            if (!engine::isValidPts(stats.m_firstAudioPacketPts))
+                stats.m_firstAudioPacketPts = engine::seconds(packet.raw->pts, source.audioStream()->time_base);
+            ASSERT_NO_FATAL_FAILURE(decodePacket<engine::AudioFrame>(audio, packet.raw.get(), stats.m_audio));
+        }
+        // Leave the reorder queue and resampler populated for a mid-stream seek.
+        if (stats.m_audio.m_lastPts >= stopAtSec && (!video || stats.m_video.m_lastPts >= stopAtSec))
+            return;
+    }
+    ASSERT_FALSE(engine::isValidPts(stopAtSec)) << "EOF before warmup completed";
+    if (video)
+    {
+        ASSERT_NO_FATAL_FAILURE(decodePacket<engine::VideoFrame>(*video, nullptr, stats.m_video));
+        EXPECT_GT(stats.m_video.m_frames, 0);
+    }
+    ASSERT_NO_FATAL_FAILURE(decodePacket<engine::AudioFrame>(audio, nullptr, stats.m_audio));
+    EXPECT_GT(stats.m_audio.m_frames, 0);
+}
 
 base::Status drainVideoPacket(engine::VideoDecoder& decoder, const AVPacket* packet, int& frames)
 {
@@ -100,19 +208,21 @@ class DemuxDecodeTest : public testing::Test
 protected:
     static inline std::string m_clip{};
     static inline std::string m_audioOnly{};
+    static inline std::string m_seekClip{};
 
     static void SetUpTestSuite()
     {
         const std::string suffix{std::to_string(Clock::now().time_since_epoch().count())};
         m_clip = (fs::path{MYMEDIA_TEST_TEMP_DIR} / ("demux-" + suffix + ".mp4")).string();
         m_audioOnly = (fs::path{MYMEDIA_TEST_TEMP_DIR} / ("demux-audio-" + suffix + ".mp4")).string();
+        m_seekClip = (fs::path{MYMEDIA_TEST_TEMP_DIR} / ("demux-seek-" + suffix + ".mp4")).string();
         std::string command{"\"" MYMEDIA_FFMPEG_EXECUTABLE
                             "\" -nostdin -v error -f lavfi -i testsrc2=size=128x96:rate=24:duration=1 -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1 "
-                            "-map 0:v -map 1:a -c:v libx264 -pix_fmt yuv422p -bf 2 -c:a aac \""
+            + std::string{kSeekInputs} + "-map 0:v -map 1:a -c:v libx264 -pix_fmt yuv422p -bf 2 -c:a aac \""
             + m_clip +
             "\" "
             "-map 1:a -vn -c:a aac -t 1 \""
-            + m_audioOnly + "\""};
+            + m_audioOnly + "\"" + kSeekEncoding + "\"" + m_seekClip + "\""};
 #ifdef _WIN32
         command = "\"" + command + "\"";
 #endif
@@ -125,6 +235,8 @@ protected:
             fs::remove(m_clip);
         if (!m_audioOnly.empty())
             fs::remove(m_audioOnly);
+        if (!m_seekClip.empty())
+            fs::remove(m_seekClip);
     }
 };
 
@@ -527,5 +639,87 @@ TEST_F(DemuxDecodeTest, AudioDecoderReusesInstanceAfterClose)
     EXPECT_EQ(secondSamples, firstSamples);
     EXPECT_TRUE(engine::isValidPts(secondFirstPts));
     EXPECT_NEAR(secondFirstPts, firstPts, 1e-9);
+}
+
+TEST_F(DemuxDecodeTest, DemuxerSeekRejectsInvalidStateAndArguments)
+{
+    engine::Demuxer source{};
+    EXPECT_EQ(source.seek(kClipStartSec).code, base::ErrorCode::InvalidArgument);
+    ASSERT_TRUE(source.open(m_seekClip).ok());
+    EXPECT_EQ(source.seek(engine::kInvalidPts).code, base::ErrorCode::InvalidArgument);
+    EXPECT_EQ(source.seek(std::numeric_limits<double>::infinity()).code, base::ErrorCode::InvalidArgument);
+    EXPECT_EQ(source.seek(kOverflowTargetSec).code, base::ErrorCode::InvalidArgument);
+}
+
+TEST_F(DemuxDecodeTest, SeekAndFlushVideoAndAudioDecodersProduceCleanPostSeekFrames)
+{
+    engine::Demuxer source{};
+    engine::VideoDecoder video{};
+    engine::AudioDecoder audio{};
+    ASSERT_TRUE(source.open(m_seekClip).ok());
+    ASSERT_TRUE(video.open(source.videoStream(), source.mediaInfo().video.fps).ok());
+    ASSERT_TRUE(audio.open(source.audioStream()).ok());
+    DecodeStats warmup{};
+    ASSERT_NO_FATAL_FAILURE(decodeStreams(source, &video, audio, warmup, kWarmupSec));
+    ASSERT_GE(warmup.m_video.m_lastPts, kWarmupSec);
+    ASSERT_GE(warmup.m_audio.m_lastPts, kWarmupSec);
+
+    const base::Status seek{source.seek(kSeekTargetSec)};
+    ASSERT_TRUE(seek.ok()) << seek.message;
+    video.flush();
+    audio.flush();
+    DecodeStats after{};
+    ASSERT_NO_FATAL_FAILURE(decodeStreams(source, &video, audio, after));
+    EXPECT_GE(after.m_video.m_firstPts, kEarliestKeyframeSec);
+    EXPECT_LE(after.m_video.m_firstPts, kLatestKeyframeSec);
+    EXPECT_GE(after.m_video.m_lastPts, kNearEndSec);
+    EXPECT_GT(after.m_audio.m_firstPts, warmup.m_audio.m_lastPts);
+    // A fresh resampler has no delay to subtract from the first AAC packet PTS.
+    EXPECT_DOUBLE_EQ(after.m_audio.m_firstPts, after.m_firstAudioPacketPts);
+    EXPECT_GE(after.m_audio.m_lastPts, kNearEndSec);
+}
+
+TEST_F(DemuxDecodeTest, FlushAfterFullEofDrainReopensDecodersForSeekBack)
+{
+    engine::Demuxer source{};
+    engine::VideoDecoder video{};
+    engine::AudioDecoder audio{};
+    ASSERT_TRUE(source.open(m_clip).ok());
+    ASSERT_TRUE(video.open(source.videoStream(), source.mediaInfo().video.fps).ok());
+    ASSERT_TRUE(audio.open(source.audioStream()).ok());
+    DecodeStats first{};
+    ASSERT_NO_FATAL_FAILURE(decodeStreams(source, &video, audio, first));
+    EXPECT_EQ(first.m_video.m_frames, kClipVideoFrames);
+    EXPECT_NEAR(first.m_audio.m_samples, kClipAudioSamples, kAacPaddingTolerance);
+
+    const base::Status seek{source.seek(kClipStartSec)};
+    ASSERT_TRUE(seek.ok()) << seek.message;
+    video.flush();
+    audio.flush();
+    DecodeStats replay{};
+    ASSERT_NO_FATAL_FAILURE(decodeStreams(source, &video, audio, replay));
+    EXPECT_EQ(replay.m_video.m_frames, kClipVideoFrames);
+    EXPECT_DOUBLE_EQ(replay.m_video.m_firstPts, first.m_video.m_firstPts);
+    EXPECT_NEAR(replay.m_audio.m_samples, kClipAudioSamples, kAacPaddingTolerance);
+}
+
+TEST_F(DemuxDecodeTest, AudioOnlySeekAndFlushReplaysCleanly)
+{
+    engine::Demuxer source{};
+    engine::AudioDecoder audio{};
+    ASSERT_TRUE(source.open(m_audioOnly).ok());
+    ASSERT_FALSE(source.mediaInfo().hasVideo());
+    ASSERT_TRUE(audio.open(source.audioStream()).ok());
+    DecodeStats first{};
+    ASSERT_NO_FATAL_FAILURE(decodeStreams(source, nullptr, audio, first));
+    EXPECT_NEAR(first.m_audio.m_samples, kClipAudioSamples, kAacPaddingTolerance);
+
+    const base::Status seek{source.seek(kClipStartSec)};
+    ASSERT_TRUE(seek.ok()) << seek.message;
+    audio.flush();
+    DecodeStats replay{};
+    ASSERT_NO_FATAL_FAILURE(decodeStreams(source, nullptr, audio, replay));
+    EXPECT_EQ(replay.m_audio.m_samples, first.m_audio.m_samples);
+    EXPECT_DOUBLE_EQ(replay.m_audio.m_firstPts, first.m_audio.m_firstPts);
 }
 } // namespace

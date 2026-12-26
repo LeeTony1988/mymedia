@@ -14,6 +14,7 @@ public:
     const AVStream* videoStream() const;
     const AVStream* audioStream() const;
     const AVStream* stream(int index) const;
+    base::Status seek(double targetSec);
     base::Status readPacket(DemuxPacket& packet);
 
 private:

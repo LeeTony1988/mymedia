@@ -1,7 +1,15 @@
 #include "demuxer.h"
+#include <cmath>
+#include <limits>
 
 namespace mymedia::engine
 {
+namespace
+{
+constexpr int kDefaultStreamIndex{-1};
+constexpr double kTimestampLimitUs{-static_cast<double>(std::numeric_limits<int64_t>::min())};
+} // namespace
+
 void Demuxer::close()
 {
     m_context.reset();
@@ -79,6 +87,33 @@ Status Demuxer::open(const std::string& url)
     m_context = std::move(context);
     m_info = std::move(info);
 
+    return Status::Ok();
+}
+
+Status Demuxer::seek(double targetSec)
+{
+    if (!m_context)
+        return Status::Error(ErrorCode::InvalidArgument, "File is not open");
+    if (!std::isfinite(targetSec))
+        return Status::Error(ErrorCode::InvalidArgument, "Invalid seek target");
+
+    const double microseconds{targetSec * AV_TIME_BASE};
+    if (std::abs(microseconds) >= kTimestampLimitUs)
+        return Status::Error(ErrorCode::InvalidArgument, "Seek target out of range");
+
+    const int64_t targetUs{static_cast<int64_t>(microseconds)};
+    int ret{av_seek_frame(m_context.get(), kDefaultStreamIndex, targetUs, AVSEEK_FLAG_BACKWARD)};
+    if (ret < 0)
+    {
+        const AVStream* primary{m_info.hasVideo() ? videoStream() : audioStream()};
+        if (primary)
+        {
+            const int64_t streamTs{av_rescale_q(targetUs, AV_TIME_BASE_Q, primary->time_base)};
+            ret = av_seek_frame(m_context.get(), primary->index, streamTs, AVSEEK_FLAG_BACKWARD);
+        }
+    }
+    if (ret < 0)
+        return ffError(ErrorCode::DecodeFailed, ret);
     return Status::Ok();
 }
 

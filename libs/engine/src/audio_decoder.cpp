@@ -12,9 +12,20 @@ AudioDecoder::~AudioDecoder()
     close();
 }
 
+void AudioDecoder::flush()
+{
+    m_codec.flush();
+    resetConversionState();
+}
+
 void AudioDecoder::close()
 {
     m_codec = {};
+    resetConversionState();
+}
+
+void AudioDecoder::resetConversionState()
+{
     m_swr.reset();
     av_channel_layout_uninit(&m_layout);
     m_sampleRate = 0;
@@ -28,8 +39,7 @@ Status AudioDecoder::open(const AVStream* stream, const AudioSpec& targetSpec)
     close();
     if (stream && stream->codecpar && stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
         return Status::Error(ErrorCode::InvalidArgument, "Expected an audio stream");
-    if (targetSpec.format != SampleFormat::S16 || targetSpec.sampleRate <= 0 || 
-        targetSpec.channels <= 0 || targetSpec.channels > kMaxAudioChannels)
+    if (targetSpec.format != SampleFormat::S16 || targetSpec.sampleRate <= 0 || targetSpec.channels <= 0 || targetSpec.channels > kMaxAudioChannels)
         return Status::Error(ErrorCode::InvalidArgument, "Invalid target PCM format");
     m_target = targetSpec;
     return m_codec.open(stream);
@@ -39,8 +49,7 @@ Status AudioDecoder::setup(const AVFrame& frame)
 {
     if (m_swr)
     {
-        if (frame.sample_rate != m_sampleRate || frame.format != m_format ||
-            av_channel_layout_compare(&frame.ch_layout, &m_layout) != 0)
+        if (frame.sample_rate != m_sampleRate || frame.format != m_format || av_channel_layout_compare(&frame.ch_layout, &m_layout) != 0)
             return Status::Error(ErrorCode::NotSupported, "Audio format changed during playback");
         return Status::Ok();
     }
@@ -56,8 +65,7 @@ Status AudioDecoder::setup(const AVFrame& frame)
     AVChannelLayout output{};
     av_channel_layout_default(&output, m_target.channels);
     SwrContext* context{nullptr};
-    ret = swr_alloc_set_opts2(&context, &output, AV_SAMPLE_FMT_S16, m_target.sampleRate,
-        &m_layout, static_cast<AVSampleFormat>(m_format), m_sampleRate, 0, nullptr);
+    ret = swr_alloc_set_opts2(&context, &output, AV_SAMPLE_FMT_S16, m_target.sampleRate, &m_layout, static_cast<AVSampleFormat>(m_format), m_sampleRate, 0, nullptr);
     SwrContextPtr swr{context};
     av_channel_layout_uninit(&output);
     if (ret >= 0)

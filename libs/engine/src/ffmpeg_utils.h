@@ -68,6 +68,7 @@ struct DemuxPacket
 {
     MediaType type{MediaType::Unknown};
     AVPacketPtr raw{};
+    StreamEpoch epoch{kInitialEpoch};
 };
 
 inline Status ffError(ErrorCode code, int err)

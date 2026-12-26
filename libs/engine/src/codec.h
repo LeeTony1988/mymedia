@@ -13,8 +13,9 @@ struct Codec
 
     Status open(const AVStream* stream);
     Status send(const AVPacket* packet);
+    void flush();
 };
 
-} // mymedia::engine
+} // namespace mymedia::engine
 
 #endif // MYMEDIA_ENGINE_CODEC_H

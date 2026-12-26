@@ -2,6 +2,11 @@
 
 namespace mymedia::engine
 {
+void VideoDecoder::flush()
+{
+    m_codec.flush();
+}
+
 void VideoDecoder::close()
 {
     m_codec = {};

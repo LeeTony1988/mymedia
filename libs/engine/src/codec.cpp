@@ -37,4 +37,10 @@ Status Codec::send(const AVPacket* packet)
         return ffError(ErrorCode::DecodeFailed, ret);
     return Status::Ok();
 }
+
+void Codec::flush()
+{
+    if (m_context)
+        avcodec_flush_buffers(m_context.get());
+}
 } // namespace mymedia::engine
