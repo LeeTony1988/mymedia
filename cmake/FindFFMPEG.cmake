@@ -12,7 +12,6 @@ The following components are supported:
   * `avdevice`
   * `avfilter`
   * `avformat`
-  * `avresample`
   * `avutil`
   * `swresample`
   * `swscale`
@@ -85,11 +84,11 @@ function (_ffmpeg_find component headername)
     endforeach ()
     if (_deps_found)
       if (NOT TARGET "FFMPEG::${component}")
-        add_library("FFMPEG::${component}" UNKNOWN IMPORTED)
+        add_library("FFMPEG::${component}" UNKNOWN IMPORTED GLOBAL)
         set_target_properties("FFMPEG::${component}" PROPERTIES
           IMPORTED_LOCATION "${FFMPEG_${component}_LIBRARY}"
           INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_${component}_INCLUDE_DIR}"
-          IMPORTED_LINK_INTERFACE_LIBRARIES "${_deps_link}")
+          INTERFACE_LINK_LIBRARIES "${_deps_link}")
       endif ()
       set("FFMPEG_${component}_FOUND" 1
         PARENT_SCOPE)
@@ -131,8 +130,6 @@ function (_ffmpeg_find component headername)
 endfunction ()
 
 _ffmpeg_find(avutil     avutil.h)
-_ffmpeg_find(avresample avresample.h
-  avutil)
 _ffmpeg_find(swresample swresample.h
   avutil)
 _ffmpeg_find(swscale    swscale.h

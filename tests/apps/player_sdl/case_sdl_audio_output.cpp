@@ -2,6 +2,7 @@
 #include <mymedia/engine/player.h>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -56,6 +57,15 @@ public:
     {
         std::lock_guard lock{m_mutex};
         m_epochs.push_back(epoch);
+        m_changed.notify_all();
+    }
+
+    bool waitForEpoch(engine::StreamEpoch epoch)
+    {
+        std::unique_lock lock{m_mutex};
+        return m_changed.wait_for(lock, kOperationTimeout, [&] {
+            return !m_epochs.empty() && m_epochs.back() == epoch;
+        });
     }
 
     std::vector<engine::StreamEpoch> epochs() const
@@ -66,6 +76,7 @@ public:
 
 private:
     mutable std::mutex m_mutex{};
+    std::condition_variable m_changed{};
     std::vector<engine::StreamEpoch> m_epochs{};
 };
 
@@ -283,8 +294,8 @@ TEST_F(SdlAudioOutputTest, SetEofIgnoresStaleEpochAndIsInterruptedByFlush)
 
 TEST_F(SdlAudioOutputTest, RapidFlushDuringActivePlaybackReportsValidEpochsWithoutDeadlock)
 {
-    SdlAudioOutput audio{};
     ClockUpdateRecorder recorder{};
+    SdlAudioOutput audio{};
     ASSERT_TRUE(audio.open({}, [&recorder](double, engine::StreamEpoch epoch) { recorder.record(epoch); }).ok())
         << SDL_GetError();
     audio.start();
@@ -292,12 +303,18 @@ TEST_F(SdlAudioOutputTest, RapidFlushDuringActivePlaybackReportsValidEpochsWitho
     {
         const engine::StreamEpoch epoch{engine::kInitialEpoch + static_cast<engine::StreamEpoch>(index)};
         ASSERT_TRUE(audio.pushFrame(makeAudioFrame(epoch, kSmallFrameSampleCount, static_cast<double>(index))));
-        std::this_thread::sleep_for(kPlaybackSlice);
+        if (epoch == kRapidFlushLastEpoch)
+        {
+            ASSERT_TRUE(recorder.waitForEpoch(epoch));
+        }
+        else
+            std::this_thread::sleep_for(kPlaybackSlice);
         audio.flush(epoch + kEpochIncrement);
     }
     audio.close();
 
     const std::vector<engine::StreamEpoch> epochs{recorder.epochs()};
+    ASSERT_FALSE(epochs.empty());
     for (const engine::StreamEpoch epoch : epochs)
     {
         EXPECT_GE(epoch, engine::kInitialEpoch);

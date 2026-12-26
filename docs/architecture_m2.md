@@ -1,7 +1,7 @@
 # MyMedia M2 架构设计文档（完整单路点播）
 
-> 状态：已讨论拍板，待分步结对实现  
-> 前置基线：[architecture_m1.md](architecture_m1.md)、[handoff.md](handoff.md)、[AGENTS.md](../AGENTS.md)  
+> 状态：已完成并验收（含 Player 三模块拆分与审查 P1 全清）  
+> 前置基线：[architecture_m1.md](architecture_m1.md)、[AGENTS.md](../AGENTS.md)  
 > 适用范围：`libs/base`、`libs/engine`、`apps/player_sdl` 及对应 `tests/` 单元与集成测试
 
 ---
@@ -189,6 +189,8 @@ public:
 ```
 
 ### 4.4 `player.h` 演进
+
+M2 最终实现采用 `player.cpp` facade、`player_control.h/.cpp` 控制状态与同步、`player_pipeline.h/.cpp` 解码管线的三模块结构。`Player::mediaInfo()` 按值返回媒体信息快照，避免暴露内部对象生命周期。
 ```cpp
 struct PlayerStats
 {
@@ -217,7 +219,7 @@ public:
 
     PlayerState state() const;
     bool isFinished() const;
-    const MediaInfo& mediaInfo() const;
+    MediaInfo mediaInfo() const;
     PlayerStats stats() const;
     base::Status status() const;
 

@@ -74,6 +74,12 @@ struct Stamp
 class MockVideoSink final : public IVideoSink
 {
 public:
+    void reset()
+    {
+        std::lock_guard lock{m_mutex};
+        m_frames.clear();
+    }
+
     void onVideoFrame(VideoFrame frame) override
     {
         std::lock_guard lock{m_mutex};
@@ -424,6 +430,7 @@ protected:
     void play(const std::string& clip)
     {
         m_observer.clear();
+        m_video.reset();
         IAudioOutput* audio{&m_audio};
         if (m_usingSdl)
             audio = &m_sdl;
@@ -673,6 +680,7 @@ TEST_F(PlayerControlTest, VideoOnlyAndAudioOnlyPauseSeekAndEofReplay)
         {
             ASSERT_NO_FATAL_FAILURE(m_audio.checkPrefill(m_player.stats().epoch, kSingleTrackTarget));
             EXPECT_EQ(m_player.stats().presentedVideoFrames, 0u);
+            EXPECT_TRUE(m_video.frames(kInitialEpoch).empty());
         }
         ASSERT_TRUE(m_player.resume().ok());
         ASSERT_NO_FATAL_FAILURE(waitForEof());

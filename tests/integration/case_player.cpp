@@ -15,6 +15,9 @@ using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
+constexpr std::chrono::seconds kStateTimeout{5};
+constexpr std::chrono::milliseconds kStatePollInterval{5};
+
 class PlayerTest : public testing::Test
 {
 protected:
@@ -131,12 +134,23 @@ struct AudioOutput final : engine::IAudioOutput
     }
 };
 
-bool waitForEnd(const engine::Player& player)
+testing::AssertionResult waitForState(const engine::Player& player, engine::PlayerState expected)
 {
-    const Clock::time_point deadline{Clock::now() + 5s};
-    while (!player.isFinished() && Clock::now() < deadline)
-        std::this_thread::sleep_for(5ms);
-    return player.isFinished();
+    const Clock::time_point deadline{Clock::now() + kStateTimeout};
+    engine::PlayerState current{player.state()};
+    while (current != expected && current != engine::PlayerState::EndOfFile
+        && current != engine::PlayerState::Error && current != engine::PlayerState::Stopped
+        && Clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(kStatePollInterval);
+        current = player.state();
+    }
+    if (current == expected)
+        return testing::AssertionSuccess();
+    const base::Status status{player.status()};
+    return testing::AssertionFailure() << "Expected state " << static_cast<int>(expected)
+                                       << ", observed " << static_cast<int>(current)
+                                       << ", status " << static_cast<int>(status.code) << " " << status.message;
 }
 
 TEST_F(PlayerTest, PlayerPacesFramesAndDrainsBothStreams)
@@ -147,7 +161,7 @@ TEST_F(PlayerTest, PlayerPacesFramesAndDrainsBothStreams)
     ASSERT_TRUE(player.open(m_clip, &video, &audio).ok());
     ASSERT_TRUE(player.start().ok());
     const engine::PlayerStats initial{player.stats()};
-    ASSERT_TRUE(waitForEnd(player));
+    ASSERT_TRUE(waitForState(player, engine::PlayerState::EndOfFile));
     const engine::PlayerStats stats{player.stats()};
     player.stop();
     ASSERT_TRUE(player.status().ok()) << player.status().message;
@@ -185,7 +199,7 @@ TEST_F(PlayerTest, StopInterruptsBlockedOutputAndAllowsVideoOnlyReplay)
     ASSERT_FALSE(player.mediaInfo().hasAudio());
     const Clock::time_point started{Clock::now()};
     ASSERT_TRUE(player.start().ok());
-    ASSERT_TRUE(waitForEnd(player));
+    ASSERT_TRUE(waitForState(player, engine::PlayerState::EndOfFile));
     player.stop();
     EXPECT_GE(Clock::now() - started, 400ms);
     ASSERT_FALSE(video.m_pts.empty());
@@ -212,7 +226,7 @@ TEST_F(PlayerTest, PlaysAudioOnlyClipAndDrainsAudioOutput)
     EXPECT_TRUE(player.mediaInfo().hasAudio());
     EXPECT_FALSE(player.mediaInfo().hasVideo());
     ASSERT_TRUE(player.start().ok());
-    ASSERT_TRUE(waitForEnd(player));
+    ASSERT_TRUE(waitForState(player, engine::PlayerState::EndOfFile));
     const engine::PlayerStats stats{player.stats()};
     player.stop();
     EXPECT_TRUE(player.status().ok()) << player.status().message;
@@ -245,7 +259,7 @@ TEST_F(PlayerTest, AbortsWhenAudioOutputRejectsFrame)
     engine::Player player{};
     ASSERT_TRUE(player.open(m_audioOnly, nullptr, &audio).ok());
     ASSERT_TRUE(player.start().ok());
-    ASSERT_TRUE(waitForEnd(player));
+    ASSERT_TRUE(waitForState(player, engine::PlayerState::Error));
     EXPECT_TRUE(player.isFinished());
     const base::Status status{player.status()};
     player.stop();

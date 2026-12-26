@@ -15,6 +15,39 @@ constexpr std::size_t kDatePrefixLength{11};
 constexpr std::size_t kYearStartIndex{1};
 constexpr std::size_t kFirstSeparatorIndex{5};
 constexpr std::size_t kSecondSeparatorIndex{8};
+constexpr std::size_t kRotationFileSizeBytes{256};
+constexpr std::size_t kRotationFileCount{2};
+constexpr int kRotationEntryCount{12};
+
+class TemporaryLogDirectory final
+{
+public:
+    explicit TemporaryLogDirectory(const std::string& prefix)
+    {
+        const std::filesystem::path root{std::filesystem::temp_directory_path()};
+        do
+        {
+            const std::chrono::steady_clock::rep timestamp{std::chrono::steady_clock::now().time_since_epoch().count()};
+            m_path = root / (prefix + std::to_string(timestamp));
+        }
+        while (!std::filesystem::create_directory(m_path));
+    }
+
+    ~TemporaryLogDirectory()
+    {
+        std::error_code error{};
+        std::filesystem::remove_all(m_path, error);
+        EXPECT_FALSE(error) << m_path << " " << error.message();
+    }
+
+    const std::filesystem::path& path() const
+    {
+        return m_path;
+    }
+
+private:
+    std::filesystem::path m_path{};
+};
 
 bool hasDatePrefix(const std::string& line)
 {
@@ -65,23 +98,20 @@ TEST(LogAndStatusTest, SharedLoggerFollowsLevelChanges)
 
 TEST(LogAndStatusTest, WritesAndRotatesLogFiles)
 {
-    const auto tempDir{std::filesystem::temp_directory_path() / "mymedia_log_test"};
-    std::error_code ec;
-    std::filesystem::remove_all(tempDir, ec);
-
-    const auto logFile{tempDir / "nested" / "mymedia.log"};
-    LogConfig config;
+    const TemporaryLogDirectory tempDir{"mymedia_log_test_"};
+    const std::filesystem::path logFile{tempDir.path() / "nested" / "mymedia.log"};
+    LogConfig config{};
     config.level = LogLevel::Debug;
     config.enableConsole = false;
     config.filePath = logFile.string();
-    config.maxFileSizeBytes = 256;
-    config.maxFiles = 2;
+    config.maxFileSizeBytes = kRotationFileSizeBytes;
+    config.maxFiles = kRotationFileCount;
     config.flushOn = LogLevel::Warn;
 
-    const auto status{initLog(config)};
+    const Status status{initLog(config)};
     ASSERT_TRUE(status.ok()) << status.message;
 
-    for (int i{0}; i < 12; ++i)
+    for (int i{0}; i < kRotationEntryCount; ++i)
     {
         MYMEDIA_LOG_INFO("rotating log entry index={} payload=0123456789abcdef0123456789abcdef", i);
     }
@@ -94,15 +124,13 @@ TEST(LogAndStatusTest, WritesAndRotatesLogFiles)
     ASSERT_TRUE(initLog(consoleOnly).ok());
 
     ASSERT_TRUE(std::filesystem::exists(logFile));
-    const auto rotatedFile{tempDir / "nested" / "mymedia.1.log"};
+    const std::filesystem::path rotatedFile{logFile.parent_path() / "mymedia.1.log"};
     EXPECT_TRUE(std::filesystem::exists(rotatedFile));
 
     const std::string content{readFileText(logFile) + readFileText(rotatedFile)};
-    EXPECT_NE(content.find("rotating log entry index=11"), std::string::npos);
+    EXPECT_NE(content.find("rotating log entry index=" + std::to_string(kRotationEntryCount - 1)), std::string::npos);
     EXPECT_NE(content.find("case_log_and_status.cpp:"), std::string::npos);
     EXPECT_NE(content.find("TestBody"), std::string::npos);
-
-    std::filesystem::remove_all(tempDir, ec);
 }
 
 TEST(LogAndStatusTest, RejectsInvalidFileLogConfig)
@@ -129,12 +157,8 @@ TEST(LogAndStatusTest, RejectsZeroMaxFilesForFileLogging)
 
 TEST(LogAndStatusTest, InitLogLevelPreservesFileSinkDatePattern)
 {
-    const auto timestamp{std::chrono::steady_clock::now().time_since_epoch().count()};
-    const auto tempDir{std::filesystem::temp_directory_path() / ("mymedia_log_pattern_test_" + std::to_string(timestamp))};
-    std::error_code ec;
-    std::filesystem::remove_all(tempDir, ec);
-
-    const auto logFile{tempDir / "mymedia.log"};
+    const TemporaryLogDirectory tempDir{"mymedia_log_pattern_test_"};
+    const std::filesystem::path logFile{tempDir.path() / "mymedia.log"};
     LogConfig config;
     config.level = LogLevel::Info;
     config.enableConsole = false;
@@ -162,8 +186,6 @@ TEST(LogAndStatusTest, InitLogLevelPreservesFileSinkDatePattern)
     const std::size_t previousLineBreak{content.rfind('\n', entryPosition)};
     const std::size_t lineStart{previousLineBreak == std::string::npos ? 0 : previousLineBreak + 1};
     EXPECT_TRUE(hasDatePrefix(content.substr(lineStart, entryPosition - lineStart + marker.size())));
-
-    std::filesystem::remove_all(tempDir, ec);
 }
 
 TEST(LogAndStatusTest, PreservesCodeAndMessage)

@@ -2,6 +2,8 @@
 #include <mymedia/engine/audio_frame.h>
 #include <mymedia/engine/video_converter.h>
 #include <mymedia/engine/video_frame.h>
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -23,6 +25,19 @@ constexpr int kEpochFrameHeight{48};
 constexpr mymedia::engine::StreamEpoch kSourceEpoch{mymedia::engine::kInitialEpoch + 7};
 constexpr double kSourcePtsSec{1.25};
 constexpr double kSourceDurationSec{0.04};
+constexpr int kColorWidth{34};
+constexpr int kColorHeight{24};
+constexpr int kSourcePaddingRows{1};
+constexpr int kRgbBytesPerPixel{3};
+constexpr int kBgraBytesPerPixel{4};
+constexpr int kBgraAlphaIndex{3};
+constexpr uint8_t kRed{220};
+constexpr uint8_t kGreen{90};
+constexpr uint8_t kBlue{30};
+constexpr uint8_t kOpaqueAlpha{255};
+constexpr int kYuvTolerance{12};
+constexpr std::array<uint8_t, kRgbBytesPerPixel> kSolidRgb{kRed, kGreen, kBlue};
+constexpr std::array<uint8_t, kBgraBytesPerPixel> kSolidBgra{kBlue, kGreen, kRed, kOpaqueAlpha};
 
 class FrameHolder
 {
@@ -50,11 +65,11 @@ private:
         switch (m_format)
         {
         case PixelFormat::Rgb24:
-            m_frame.linesize[0] = m_width * 3;
+            m_frame.linesize[0] = m_width * kRgbBytesPerPixel;
             totalBytes = static_cast<std::size_t>(m_frame.linesize[0]) * static_cast<std::size_t>(m_height);
             break;
         case PixelFormat::Bgra32:
-            m_frame.linesize[0] = m_width * 4;
+            m_frame.linesize[0] = m_width * kBgraBytesPerPixel;
             totalBytes = static_cast<std::size_t>(m_frame.linesize[0]) * static_cast<std::size_t>(m_height);
             break;
         case PixelFormat::Yuv420p:
@@ -199,6 +214,61 @@ TEST(VideoConverterTest, ConvertsAcrossFormatChainPreservingMetadata)
         current = std::move(converted);
     }
     EXPECT_EQ(current.format, PixelFormat::Rgb24);
+}
+
+TEST(VideoConverterTest, PreservesSolidColorPixelsAcrossRgbYuvAndBgraConversions)
+{
+    // Allow vectorized reads past the final source row.
+    std::array<uint8_t, kColorWidth*(kColorHeight + kSourcePaddingRows) * kRgbBytesPerPixel> pixels{};
+    for (std::size_t offset{}; offset < pixels.size(); offset += kSolidRgb.size())
+        std::copy(kSolidRgb.begin(), kSolidRgb.end(), pixels.data() + offset);
+    VideoFrame source{};
+    source.width = kColorWidth;
+    source.height = kColorHeight;
+    source.format = PixelFormat::Rgb24;
+    source.linesize[0] = kColorWidth * kRgbBytesPerPixel;
+    source.data[0] = pixels.data();
+
+    VideoConverter converter{};
+    for (const PixelFormat intermediate : {PixelFormat::Yuv420p, PixelFormat::Nv12})
+    {
+        SCOPED_TRACE(testing::PrintToString(intermediate));
+        VideoFrame yuv{};
+        const Status toYuv{converter.convert(source, intermediate, yuv)};
+        ASSERT_TRUE(toYuv.ok()) << toYuv.message;
+        ASSERT_TRUE(yuv.valid());
+        ASSERT_EQ(yuv.format, intermediate);
+
+        const bool bgra{intermediate == PixelFormat::Nv12};
+        const PixelFormat target{bgra ? PixelFormat::Bgra32 : PixelFormat::Rgb24};
+        const int bytesPerPixel{bgra ? kBgraBytesPerPixel : kRgbBytesPerPixel};
+        const uint8_t* expected{bgra ? kSolidBgra.data() : kSolidRgb.data()};
+        VideoFrame output{};
+        const Status fromYuv{converter.convert(yuv, target, output)};
+        ASSERT_TRUE(fromYuv.ok()) << fromYuv.message;
+        ASSERT_TRUE(output.valid());
+        ASSERT_EQ(output.format, target);
+        ASSERT_EQ(output.width, kColorWidth);
+        ASSERT_EQ(output.height, kColorHeight);
+        ASSERT_GE(output.linesize[0], kColorWidth * bytesPerPixel);
+        for (int y{}; y < output.height; ++y)
+        {
+            const uint8_t* row{output.data[0] + y * output.linesize[0]};
+            for (int x{}; x < output.width; ++x)
+            {
+                const uint8_t* pixel{row + x * bytesPerPixel};
+                for (int channel{}; channel < kRgbBytesPerPixel; ++channel)
+                {
+                    ASSERT_NEAR(pixel[channel], expected[channel], kYuvTolerance)
+                        << "Pixel (" << x << ", " << y << "), channel " << channel;
+                }
+                if (bgra)
+                {
+                    ASSERT_EQ(pixel[kBgraAlphaIndex], kSolidBgra[kBgraAlphaIndex]) << "Pixel (" << x << ", " << y << ")";
+                }
+            }
+        }
+    }
 }
 
 TEST(VideoConverterTest, PassthroughAndSelfConversionRemainValid)
