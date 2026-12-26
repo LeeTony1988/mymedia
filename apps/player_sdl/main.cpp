@@ -15,6 +15,8 @@ namespace
 using namespace mymedia;
 
 constexpr int kEventWaitTimeoutMs{5};
+constexpr int kAudioOnlyWindowWidth{420};
+constexpr int kAudioOnlyWindowHeight{120};
 constexpr int kExitSuccess{0};
 constexpr int kExitPlaybackError{1};
 constexpr int kExitUsageError{2};
@@ -104,6 +106,8 @@ int play(const std::string& path, const uint64_t limitMs, const bool autoExit)
     const engine::MediaInfo& info{player.mediaInfo()};
     if (status.ok() && info.hasVideo())
         status = renderer.open(info.video.width, info.video.height);
+    else if (status.ok() && info.hasAudio())
+        status = renderer.open(kAudioOnlyWindowWidth, kAudioOnlyWindowHeight);
     if (status.ok())
         status = player.start();
     if (!status.ok())
@@ -160,15 +164,12 @@ int play(const std::string& path, const uint64_t limitMs, const bool autoExit)
             while (SDL_PollEvent(&event));
         }
         const engine::PlayerState state{player.state()};
-        if (info.hasVideo())
+        const engine::PlayerStats stats{player.stats()};
+        const std::string title{makeWindowTitle(state, stats.masterClockSec, info.durationSec)};
+        if (title != lastTitle)
         {
-            const engine::PlayerStats stats{player.stats()};
-            const std::string title{makeWindowTitle(state, stats.masterClockSec, info.durationSec)};
-            if (title != lastTitle)
-            {
-                renderer.setWindowTitle(title);
-                lastTitle = title;
-            }
+            renderer.setWindowTitle(title);
+            lastTitle = title;
         }
         status = renderer.renderLatest(redraw);
         if (!status.ok() || state == engine::PlayerState::Error || state == engine::PlayerState::Stopped || (state == engine::PlayerState::EndOfFile && autoExit) || (limitMs && SDL_GetTicks64() - start >= limitMs))

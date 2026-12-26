@@ -32,10 +32,14 @@ public:
 private:
     static void SDLCALL callback(void* userdata, Uint8* stream, int len);
     void fill(Uint8* stream, int len);
+    void closeDeviceLocked();
 
     static constexpr std::size_t kAudioSlotCount{16};
 
+    // Serialize SDL device operations without holding the callback's queue lock.
+    std::mutex m_deviceMutex{};
     SDL_AudioDeviceID m_device{0};
+    // Immutable until SDL_CloseAudioDevice has joined the callback thread.
     ClockUpdateCallback m_onClockUpdate{};
     engine::AudioSpec m_spec{};
     std::mutex m_mutex{};
