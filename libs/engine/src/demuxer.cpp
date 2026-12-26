@@ -1,0 +1,116 @@
+#include "demuxer.h"
+
+namespace mymedia::engine
+{
+void Demuxer::close()
+{
+    m_context.reset();
+    m_info = {};
+}
+
+const MediaInfo& Demuxer::mediaInfo() const
+{
+    return m_info;
+}
+
+const AVStream* Demuxer::videoStream() const
+{
+    return stream(m_info.video.streamIndex);
+}
+
+const AVStream* Demuxer::audioStream() const
+{
+    return stream(m_info.audio.streamIndex);
+}
+
+const AVStream* Demuxer::stream(int index) const
+{
+    if (!m_context || index < 0 || static_cast<unsigned>(index) >= m_context->nb_streams)
+        return nullptr;
+    return m_context->streams[index];
+}
+
+Status Demuxer::open(const std::string& url)
+{
+    close();
+    if (url.empty())
+        return Status::Error(ErrorCode::InvalidArgument, "Missing file name");
+
+    AVDictionary* options{nullptr};
+    AVFormatContext* ctx{nullptr};
+
+    // 协议白名单保护, 现仅支持本地文件
+    int ret{av_dict_set(&options, "protocol_whitelist", "file", 0)};
+    if (ret >= 0)
+        ret = avformat_open_input(&ctx, url.c_str(), nullptr, &options);
+    av_dict_free(&options);
+    AVFormatContextPtr context{ctx};
+    if (ret < 0)
+        return ffError(ErrorCode::OpenFailed, ret);
+
+    ret = avformat_find_stream_info(ctx, nullptr);
+    if (ret < 0)
+        return ffError(ErrorCode::OpenFailed, ret);
+
+    MediaInfo info{};
+    if (ctx->duration != AV_NOPTS_VALUE)
+        info.durationSec = ctx->duration / double(AV_TIME_BASE);
+    if (ctx->start_time != AV_NOPTS_VALUE)
+        info.startSec = ctx->start_time / double(AV_TIME_BASE);
+
+    const int video{av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0)};
+    const int audio{av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, video >= 0 ? video : -1, nullptr, 0)};
+    if (video >= 0)
+    {
+        AVStream* stream{ctx->streams[video]};
+        const AVCodecParameters* p{stream->codecpar};
+        const AVRational fps{av_guess_frame_rate(ctx, stream, nullptr)};
+        info.video = {video, p->width, p->height, fps.den ? av_q2d(fps) : 0, avcodec_get_name(p->codec_id)};
+    }
+    if (audio >= 0)
+    {
+        const AVCodecParameters* p{ctx->streams[audio]->codecpar};
+        info.audio = {audio, p->sample_rate, p->ch_layout.nb_channels, avcodec_get_name(p->codec_id)};
+    }
+    if (!info.hasVideo() && !info.hasAudio())
+        return Status::Error(ErrorCode::StreamNotFound, "No audio or video stream");
+
+    m_context = std::move(context);
+    m_info = std::move(info);
+
+    return Status::Ok();
+}
+
+Status Demuxer::readPacket(DemuxPacket& packet)
+{
+    packet = {};
+    if (!m_context)
+        return Status::Error(ErrorCode::InvalidArgument, "File is not open");
+
+    AVPacketPtr native{makePacket()};
+    if (!native)
+        return Status::Error(ErrorCode::InternalError, "Packet allocation failed");
+
+    for (;;)
+    {
+        // 解封装
+        const int ret{av_read_frame(m_context.get(), native.get())};
+        if (ret < 0)
+            return ffError(ret == AVERROR_EOF ? ErrorCode::EndOfFile : ErrorCode::DecodeFailed, ret);
+
+        const int index{native->stream_index};
+        if (index == m_info.video.streamIndex)
+            packet.type = MediaType::Video;
+        else if (index == m_info.audio.streamIndex)
+            packet.type = MediaType::Audio;
+        else
+        {
+            av_packet_unref(native.get());
+            continue;
+        }
+
+        packet.raw = std::move(native);
+        return Status::Ok();
+    }
+}
+} // namespace mymedia::engine

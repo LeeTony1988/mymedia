@@ -1,0 +1,35 @@
+#ifndef MYMEDIA_ENGINE_AUDIO_DECODER_H
+#define MYMEDIA_ENGINE_AUDIO_DECODER_H
+
+#include "ffmpeg_utils.h"
+#include <mymedia/engine/audio_frame.h>
+
+namespace mymedia::engine
+{
+class AudioDecoder
+{
+public:
+    ~AudioDecoder();
+    base::Status open(const AVStream* stream, const AudioSpec& targetSpec = {});
+    // Drain receiveFrame() after each packet. A null packet starts flushing.
+    base::Status sendPacket(const AVPacket* packet);
+    // Success with an empty frame means more input is needed. EndOfFile denotes a fully drained decoder.
+    base::Status receiveFrame(AudioFrame& out);
+    void close();
+
+private:
+    base::Status setup(const AVFrame& frame);
+    base::Status resample(const AVFrame* frame, AudioFrame& out);
+
+    Codec m_codec{};
+    AudioSpec m_target{};
+    SwrContextPtr m_swr{};
+    AVChannelLayout m_layout{};
+    int m_sampleRate{0};
+    int m_format{-1};
+    double m_nextPts{kInvalidPts};
+    bool m_draining{false};
+};
+} // namespace mymedia::engine
+
+#endif // MYMEDIA_ENGINE_AUDIO_DECODER_H

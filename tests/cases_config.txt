@@ -1,0 +1,16 @@
+# MyMedia GoogleTest 用例过滤配置（直接修改保存即可生效，无需重新编译）
+# 支持 // 和 # 注释；每行一条 GTest pattern；以 - 开头表示排除用例。
+# 命令行显式传入 --gtest_filter=... 时优先级高于本文件（CTest 默认跑全量 --gtest_filter=*）。
+
+M0SmokeTest.*
+BoundedQueueTest.*
+LogAndStatusTest.*
+MediaClockTest.*
+DemuxDecodeTest.*
+VideoConverterTest.*
+PlayerTest.*
+SdlAudioOutputTest.*
+SdlVideoRendererTest.*
+// M0SmokeTest.FfmpegLibrariesLinkedAndUsable
+// M0SmokeTest.Sdl2VersionMatchesCompiledHeaders
+// M0SmokeTest.SpdlogCanFormatAndLog

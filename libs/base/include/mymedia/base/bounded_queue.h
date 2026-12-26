@@ -1,0 +1,113 @@
+#ifndef MYMEDIA_BASE_BOUNDED_QUEUE_H
+#define MYMEDIA_BASE_BOUNDED_QUEUE_H
+
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
+
+namespace mymedia::base
+{
+
+template <typename T>
+class BoundedQueue
+{
+public:
+    explicit BoundedQueue(std::size_t maxItems)
+        : m_maxItems(maxItems)
+    {
+        if (!maxItems)
+            throw std::invalid_argument("Queue capacity must be positive");
+    }
+
+    bool push(T item)
+    {
+        std::unique_lock lock(m_mutex);
+        m_writable.wait(lock, [this] { return m_aborted || m_eof || m_items.size() < m_maxItems; });
+        if (m_aborted || m_eof)
+            return false;
+        m_items.push_back(std::move(item));
+        m_readable.notify_one();
+        return true;
+    }
+
+    bool pop(T& item)
+    {
+        std::unique_lock lock(m_mutex);
+        m_readable.wait(lock, [this] { return m_aborted || m_eof || !m_items.empty(); });
+        if (m_aborted || m_items.empty())
+            return false;
+        item = std::move(m_items.front());
+        m_items.pop_front();
+        m_writable.notify_one();
+        return true;
+    }
+
+    void setEof()
+    {
+        std::lock_guard lock(m_mutex);
+        m_eof = true;
+        wakeAll();
+    }
+
+    void abort()
+    {
+        std::lock_guard lock(m_mutex);
+        m_aborted = true;
+        wakeAll();
+    }
+
+    void clear()
+    {
+        std::lock_guard lock(m_mutex);
+        m_items.clear();
+        m_writable.notify_all();
+    }
+
+    // Start another run only after producers and consumers of the previous run have joined.
+    void reset()
+    {
+        std::lock_guard lock(m_mutex);
+        m_items.clear();
+        m_aborted = false;
+        m_eof = false;
+        wakeAll();
+    }
+
+    std::size_t size() const
+    {
+        std::lock_guard lock(m_mutex);
+        return m_items.size();
+    }
+
+    bool isAborted() const
+    {
+        std::lock_guard lock(m_mutex);
+        return m_aborted;
+    }
+
+    bool isEof() const
+    {
+        std::lock_guard lock(m_mutex);
+        return m_eof;
+    }
+
+private:
+    void wakeAll()
+    {
+        m_readable.notify_all();
+        m_writable.notify_all();
+    }
+
+    const std::size_t m_maxItems;
+    mutable std::mutex m_mutex;
+    std::condition_variable m_readable, m_writable;
+    std::deque<T> m_items;
+    bool m_aborted{false};
+    bool m_eof{false};
+};
+} // namespace mymedia::base
+
+#endif // MYMEDIA_BASE_BOUNDED_QUEUE_H

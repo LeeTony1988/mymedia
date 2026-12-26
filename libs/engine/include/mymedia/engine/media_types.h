@@ -1,0 +1,93 @@
+#ifndef MYMEDIA_ENGINE_MEDIA_TYPES_H
+#define MYMEDIA_ENGINE_MEDIA_TYPES_H
+
+#include <cmath>
+#include <limits>
+#include <string>
+
+namespace mymedia::engine
+{
+inline constexpr double kInvalidPts{std::numeric_limits<double>::quiet_NaN()};
+
+inline bool isValidPts(double pts)
+{
+    return std::isfinite(pts);
+}
+
+enum class MediaType
+{
+    Unknown,
+    Video,
+    Audio
+};
+
+enum class PixelFormat
+{
+    Unknown,
+    Yuv420p,
+    Nv12,
+    Rgb24,
+    Bgra32,
+    Other
+};
+
+enum class SampleFormat
+{
+    Unknown,
+    S16
+};
+
+struct AudioSpec
+{
+    int sampleRate{48000};
+    int channels{2};
+    SampleFormat format{SampleFormat::S16};
+
+    int bytesPerSample() const
+    {
+        return format == SampleFormat::S16 ? 2 : 0;
+    }
+
+    int bytesPerSec() const
+    {
+        return sampleRate * channels * bytesPerSample();
+    }
+};
+
+struct VideoStreamInfo
+{
+    int streamIndex{-1};
+    int width{0};
+    int height{0};
+    double fps{0};
+    std::string codec{};  // 编码器名
+};
+
+struct AudioStreamInfo
+{
+    int streamIndex{-1};
+    int sampleRate{0};
+    int channels{0};
+    std::string codec{};  // 编码器名
+};
+
+struct MediaInfo
+{
+    VideoStreamInfo video{};
+    AudioStreamInfo audio{};
+    double durationSec{0};
+    double startSec{0};
+
+    bool hasVideo() const
+    {
+        return video.streamIndex >= 0;
+    }
+
+    bool hasAudio() const
+    {
+        return audio.streamIndex >= 0;
+    }
+};
+} // namespace mymedia::engine
+
+#endif // MYMEDIA_ENGINE_MEDIA_TYPES_H

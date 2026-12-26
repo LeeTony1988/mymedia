@@ -1,0 +1,93 @@
+#include "sdl_video_renderer.h"
+#include <algorithm>
+
+namespace mymedia
+{
+using base::Status;
+
+SdlVideoRenderer::~SdlVideoRenderer()
+{
+    if (m_texture)
+        SDL_DestroyTexture(m_texture);
+    if (m_renderer)
+        SDL_DestroyRenderer(m_renderer);
+    if (m_window)
+        SDL_DestroyWindow(m_window);
+}
+
+Status SdlVideoRenderer::open(int width, int height)
+{
+    const double scale{std::min({1.0, 1280.0 / width, 720.0 / height})};
+    m_window = SDL_CreateWindow("MyMedia", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, int(width * scale), int(height * scale), SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!m_window)
+        return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
+    m_renderer = SDL_CreateRenderer(m_window, -1, 0);
+    if (!m_renderer)
+        return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
+    SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 255);
+    return Status::Ok();
+}
+
+void SdlVideoRenderer::onVideoFrame(engine::VideoFrame frame)
+{
+    std::lock_guard lock{m_mutex};
+    m_latest = std::move(frame);
+    m_dirty = true;
+}
+
+Status SdlVideoRenderer::renderLatest(bool redraw)
+{
+    engine::VideoFrame frame{};
+    {
+        std::lock_guard lock{m_mutex};
+        if (m_dirty)
+        {
+            frame = std::move(m_latest);
+            m_dirty = false;
+        }
+    }
+    if (frame.valid())
+    {
+        if (frame.format != engine::PixelFormat::Yuv420p && frame.format != engine::PixelFormat::Nv12)
+        {
+            engine::VideoFrame converted{};
+            Status status{m_converter.convert(frame, engine::PixelFormat::Yuv420p, converted)};
+            if (!status.ok())
+                return status;
+            frame = std::move(converted);
+        }
+        const Uint32 format{frame.format == engine::PixelFormat::Nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV};
+        if (format != m_format || m_width != frame.width || m_height != frame.height)
+        {
+            if (m_texture)
+                SDL_DestroyTexture(m_texture);
+            m_width = frame.width;
+            m_height = frame.height;
+            m_format = format;
+            m_texture = SDL_CreateTexture(m_renderer, m_format, SDL_TEXTUREACCESS_STREAMING, m_width, m_height);
+            if (!m_texture)
+                return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
+        }
+        const std::array<const uint8_t*, 4>& data{frame.data};
+        const std::array<int, 4>& pitch{frame.linesize};
+        const int ret{format == SDL_PIXELFORMAT_NV12 ? SDL_UpdateNVTexture(m_texture, nullptr, data[0], pitch[0], data[1], pitch[1]) : SDL_UpdateYUVTexture(m_texture, nullptr, data[0], pitch[0], data[1], pitch[1], data[2], pitch[2])};
+        if (ret < 0)
+            return Status::Error(base::ErrorCode::InternalError, SDL_GetError());
+    }
+    else if (!redraw || !m_texture)
+        return Status::Ok();
+    int w{0}, h{0};
+    if (SDL_GetRendererOutputSize(m_renderer, &w, &h) < 0)
+        return Status::Error(base::ErrorCode::InternalError, SDL_GetError());
+    const double scale{std::min(double(w) / m_width, double(h) / m_height)};
+    SDL_Rect dst{0, 0, int(m_width * scale), int(m_height * scale)};
+    dst.x = (w - dst.w) / 2;
+    dst.y = (h - dst.h) / 2;
+    if (SDL_RenderClear(m_renderer) < 0 || SDL_RenderCopy(m_renderer, m_texture, nullptr, &dst) < 0)
+        return Status::Error(base::ErrorCode::InternalError, SDL_GetError());
+    SDL_RenderPresent(m_renderer);
+    if (frame.valid())
+        ++m_rendered;
+    return Status::Ok();
+}
+} // namespace mymedia
