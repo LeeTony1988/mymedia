@@ -25,8 +25,9 @@ public:
     bool push(T item)
     {
         std::unique_lock lock(m_mutex);
-        m_writable.wait(lock, [this] { return m_aborted || m_eof || m_items.size() < m_maxItems; });
-        if (m_aborted || m_eof)
+        m_writable.wait(lock,
+            [this] { return m_aborted || m_flushing || m_eof || m_items.size() < m_maxItems; });
+        if (m_aborted || m_flushing || m_eof)
             return false;
         m_items.push_back(std::move(item));
         m_readable.notify_one();
@@ -36,8 +37,9 @@ public:
     bool pop(T& item)
     {
         std::unique_lock lock(m_mutex);
-        m_readable.wait(lock, [this] { return m_aborted || m_eof || !m_items.empty(); });
-        if (m_aborted || m_items.empty())
+        m_readable.wait(lock,
+            [this] { return m_aborted || m_flushing || m_eof || !m_items.empty(); });
+        if (m_aborted || m_flushing || m_items.empty())
             return false;
         item = std::move(m_items.front());
         m_items.pop_front();
@@ -47,7 +49,9 @@ public:
 
     void setEof()
     {
-        std::lock_guard lock(m_mutex);
+        std::lock_guard lock{m_mutex};
+        if (m_flushing)
+            return;
         m_eof = true;
         wakeAll();
     }
@@ -66,13 +70,34 @@ public:
         m_writable.notify_all();
     }
 
+    void beginFlush()
+    {
+        std::lock_guard lock{m_mutex};
+        m_flushing = true;
+        m_items.clear();
+        m_eof = false;
+        wakeAll();
+    }
+
+    void endFlush()
+    {
+        std::lock_guard lock{m_mutex};
+        if (!m_flushing)
+            return;
+        m_items.clear();
+        m_eof = false;
+        m_flushing = false;
+        wakeAll();
+    }
+
     // Start another run only after producers and consumers of the previous run have joined.
     void reset()
     {
-        std::lock_guard lock(m_mutex);
+        std::lock_guard lock{m_mutex};
         m_items.clear();
         m_aborted = false;
         m_eof = false;
+        m_flushing = false;
         wakeAll();
     }
 
@@ -94,6 +119,12 @@ public:
         return m_eof;
     }
 
+    bool isFlushing() const
+    {
+        std::lock_guard lock{m_mutex};
+        return m_flushing;
+    }
+
 private:
     void wakeAll()
     {
@@ -107,6 +138,7 @@ private:
     std::deque<T> m_items;
     bool m_aborted{false};
     bool m_eof{false};
+    bool m_flushing{false};
 };
 } // namespace mymedia::base
 
