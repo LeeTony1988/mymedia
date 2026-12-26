@@ -1,5 +1,6 @@
 #include "sdl_video_renderer.h"
 #include <algorithm>
+#include <string>
 
 namespace mymedia
 {
@@ -36,6 +37,12 @@ Status SdlVideoRenderer::open(int width, int height)
         return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
     SDL_SetRenderDrawColor(m_renderer, kClearColorBlack, kClearColorBlack, kClearColorBlack, kClearColorOpaqueAlpha);
     return Status::Ok();
+}
+
+void SdlVideoRenderer::setWindowTitle(const std::string& title)
+{
+    if (m_window)
+        SDL_SetWindowTitle(m_window, title.c_str());
 }
 
 void SdlVideoRenderer::onVideoFrame(engine::VideoFrame frame)

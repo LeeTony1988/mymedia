@@ -5,6 +5,7 @@
 #include <mymedia/engine/interfaces.h>
 #include <mymedia/engine/video_converter.h>
 #include <mutex>
+#include <string>
 
 namespace mymedia
 {
@@ -13,6 +14,7 @@ class SdlVideoRenderer final : public engine::IVideoSink
 public:
     ~SdlVideoRenderer() override;
     base::Status open(int width, int height);
+    void setWindowTitle(const std::string& title);
     void onVideoFrame(engine::VideoFrame frame) override;
     base::Status renderLatest(bool redraw = false);
 
