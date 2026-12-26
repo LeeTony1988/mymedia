@@ -72,6 +72,9 @@ public:
 
     void beginFlush()
     {
+        // Flush is an idempotent operation owned by one coordinator. The coordinator may
+        // call beginFlush from both the wake-up path and the seek path before one endFlush.
+        // setEof is intentionally ignored while this single flush is active.
         std::lock_guard lock{m_mutex};
         m_flushing = true;
         m_items.clear();
@@ -81,6 +84,8 @@ public:
 
     void endFlush()
     {
+        // This closes the single coordinator flush begun by beginFlush. Repeated calls are
+        // harmless so callers can safely finish cleanup after an interrupted seek.
         std::lock_guard lock{m_mutex};
         if (!m_flushing)
             return;

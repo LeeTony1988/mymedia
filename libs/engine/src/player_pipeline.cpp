@@ -528,6 +528,8 @@ void PlayerPipeline::presentEpoch(const EpochPlan& plan)
             ++m_dropped;
             continue;
         }
+        if (m_control.isInterrupted(plan.m_epoch))
+            return;
         m_videoSink->onVideoFrame(std::move(frame));
         ++m_presented;
         if (!seekEventSent)

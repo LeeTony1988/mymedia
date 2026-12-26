@@ -24,6 +24,8 @@ public:
     }
 
 private:
+    void close();
+
     std::mutex m_mutex{};
     engine::VideoFrame m_latest{};
     bool m_dirty{false};

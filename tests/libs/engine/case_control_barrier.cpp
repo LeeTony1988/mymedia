@@ -20,6 +20,7 @@ constexpr std::size_t kTwoParticipants{2};
 constexpr std::size_t kThreeParticipants{3};
 constexpr StreamEpoch kTargetEpoch{kInitialEpoch + 1};
 constexpr StreamEpoch kNextEpoch{kTargetEpoch + 1};
+constexpr StreamEpoch kUnrequestedEpoch{kInitialEpoch + 5};
 constexpr StreamEpoch kEpochCount{30};
 constexpr StreamEpoch kFinalEpoch{kInitialEpoch + kEpochCount};
 constexpr std::chrono::milliseconds kBlockTimeout{20};
@@ -251,6 +252,21 @@ TEST_F(ControlBarrierTest, AbortBetweenPhase1AndPhase2UnblocksParkedParticipants
         EXPECT_EQ(waitForResult(participant), false);
     }
     EXPECT_TRUE(m_barrier->isAborted());
+    EXPECT_EQ(m_barrier->releasedEpoch(), kInitialEpoch);
+}
+
+TEST_F(ControlBarrierTest, ReleasePhase2IgnoresUnrequestedAndAbortedEpochs)
+{
+    m_barrier->reset(kSingleParticipant, kInitialEpoch);
+    m_barrier->releasePhase2(kUnrequestedEpoch);
+    EXPECT_EQ(m_barrier->releasedEpoch(), kInitialEpoch);
+
+    std::future<bool> leader{begin(kTargetEpoch)};
+    std::future<bool> participant{acknowledge(kTargetEpoch)};
+    ASSERT_EQ(waitForResult(leader), true);
+    m_barrier->abort();
+    ASSERT_EQ(waitForResult(participant), false);
+    m_barrier->releasePhase2(kTargetEpoch);
     EXPECT_EQ(m_barrier->releasedEpoch(), kInitialEpoch);
 }
 

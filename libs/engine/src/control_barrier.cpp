@@ -31,6 +31,8 @@ bool ControlBarrier::beginPhase1(StreamEpoch targetEpoch)
 void ControlBarrier::releasePhase2(StreamEpoch targetEpoch)
 {
     std::lock_guard lock{m_mutex};
+    if (m_aborted || targetEpoch > m_requestedEpoch)
+        return;
     if (targetEpoch > m_releasedEpoch)
     {
         m_releasedEpoch = targetEpoch;

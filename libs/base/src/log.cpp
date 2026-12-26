@@ -72,6 +72,10 @@ Status initLog(const LogConfig& config)
     {
         return Status::Error(ErrorCode::InvalidArgument, "maxFileSizeBytes must be greater than zero");
     }
+    if (!config.filePath.empty() && config.maxFiles == 0)
+    {
+        return Status::Error(ErrorCode::InvalidArgument, "maxFiles must be greater than zero");
+    }
 
     std::vector<spdlog::sink_ptr> sinks;
     if (config.enableConsole)
@@ -123,9 +127,7 @@ Status initLog(const LogConfig& config)
 
 void initLog(LogLevel level)
 {
-    auto logger{defaultLogger()};
-    logger->set_pattern(kConsolePattern);
-    logger->set_level(toSpdlogLevel(level));
+    setLogLevel(level);
 }
 
 void setLogLevel(LogLevel level)

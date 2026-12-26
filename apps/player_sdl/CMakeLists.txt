@@ -1,12 +1,16 @@
-find_package(SDL2 2.0.16 CONFIG REQUIRED)
+find_package(SDL2 2.0.18 CONFIG REQUIRED)
 
-add_executable(mymedia_player_sdl
-    main.cpp
+add_library(mymedia_player_sdl_core STATIC
     sdl_audio_output.cpp
     sdl_video_renderer.cpp)
-target_compile_definitions(mymedia_player_sdl PRIVATE SDL_MAIN_HANDLED)
-target_link_libraries(mymedia_player_sdl PRIVATE
+target_include_directories(mymedia_player_sdl_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(mymedia_player_sdl_core PUBLIC SDL_MAIN_HANDLED)
+target_link_libraries(mymedia_player_sdl_core PUBLIC
     mymedia::engine mymedia::base SDL2::SDL2)
+
+add_executable(mymedia_player_sdl
+    main.cpp)
+target_link_libraries(mymedia_player_sdl PRIVATE mymedia_player_sdl_core)
 
 if(WIN32)
     # The engine needs the runtime binaries even when built into a static archive.

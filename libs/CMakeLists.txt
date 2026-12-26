@@ -8,7 +8,10 @@ function(mymedia_library module)
         add_library(${target} STATIC ${ARGN})
     endif()
     add_library(mymedia::${module} ALIAS ${target})
-    set_target_properties(${target} PROPERTIES PREFIX "")
+    set_target_properties(${target} PROPERTIES
+        PREFIX ""
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
     string(TOUPPER "${target}" api)
     generate_export_header(${target}
         EXPORT_MACRO_NAME ${api}_API

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 find_package(GTest CONFIG REQUIRED)
 find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample)
-find_package(SDL2 2.0.16 CONFIG REQUIRED)
+find_package(SDL2 2.0.18 CONFIG REQUIRED)
 find_program(MYMEDIA_FFMPEG_EXECUTABLE ffmpeg HINTS "${FFMPEG_ROOT}/bin" REQUIRED)
 
 add_library(mymedia_tests_whitebox OBJECT
@@ -30,11 +30,10 @@ add_library(mymedia_tests_public OBJECT
     ${_public_cases}
     libs/engine/case_video_converter.cpp
     integration/case_player.cpp
-    integration/case_player_control.cpp
-    "${PROJECT_SOURCE_DIR}/apps/player_sdl/sdl_video_renderer.cpp"
-    "${PROJECT_SOURCE_DIR}/apps/player_sdl/sdl_audio_output.cpp")
+    integration/case_player_control.cpp)
 target_include_directories(mymedia_tests_public PRIVATE "${PROJECT_SOURCE_DIR}/apps/player_sdl")
 target_link_libraries(mymedia_tests_public PRIVATE
+    mymedia_player_sdl_core
     mymedia::engine
     mymedia::base
     SDL2::SDL2

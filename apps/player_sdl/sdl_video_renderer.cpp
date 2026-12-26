@@ -18,23 +18,48 @@ constexpr Uint8 kClearColorOpaqueAlpha{255};
 
 SdlVideoRenderer::~SdlVideoRenderer()
 {
+    close();
+}
+
+void SdlVideoRenderer::close()
+{
     if (m_texture)
+    {
         SDL_DestroyTexture(m_texture);
+        m_texture = nullptr;
+    }
     if (m_renderer)
+    {
         SDL_DestroyRenderer(m_renderer);
+        m_renderer = nullptr;
+    }
     if (m_window)
+    {
         SDL_DestroyWindow(m_window);
+        m_window = nullptr;
+    }
+    m_width = 0;
+    m_height = 0;
+    m_format = 0;
 }
 
 Status SdlVideoRenderer::open(int width, int height)
 {
+    close();
+    if (width <= 0 || height <= 0)
+        return Status::Error(base::ErrorCode::InvalidArgument, "Video dimensions must be positive");
+
     const double scale{std::min({kMaxInitialWindowScale, kMaxInitialWindowWidth / width, kMaxInitialWindowHeight / height})};
     m_window = SDL_CreateWindow("MyMedia", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, int(width * scale), int(height * scale), SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!m_window)
         return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
     m_renderer = SDL_CreateRenderer(m_window, kFirstSupportedRendererDriver, 0);
     if (!m_renderer)
-        return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
+    {
+        const std::string error{SDL_GetError()};
+        close();
+        return Status::Error(base::ErrorCode::OpenFailed, error);
+    }
     SDL_SetRenderDrawColor(m_renderer, kClearColorBlack, kClearColorBlack, kClearColorBlack, kClearColorOpaqueAlpha);
     return Status::Ok();
 }
@@ -74,16 +99,29 @@ Status SdlVideoRenderer::renderLatest(bool redraw)
             frame = std::move(converted);
         }
         const Uint32 format{frame.format == engine::PixelFormat::Nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV};
+        if (frame.format == engine::PixelFormat::Yuv420p)
+        {
+            const int chromaWidth{(frame.width + 1) / 2};
+            if (!frame.data[0] || !frame.data[1] || !frame.data[2] || frame.linesize[0] < frame.width || frame.linesize[1] < chromaWidth || frame.linesize[2] < chromaWidth)
+                return Status::Error(base::ErrorCode::InvalidArgument, "Invalid video frame planes");
+        }
+        else if (frame.format == engine::PixelFormat::Nv12)
+        {
+            const int chromaWidth{(frame.width + 1) / 2};
+            if (!frame.data[0] || !frame.data[1] || frame.linesize[0] < frame.width || frame.linesize[1] < chromaWidth * 2)
+                return Status::Error(base::ErrorCode::InvalidArgument, "Invalid video frame planes");
+        }
         if (format != m_format || m_width != frame.width || m_height != frame.height)
         {
+            SDL_Texture* nextTexture{SDL_CreateTexture(m_renderer, format, SDL_TEXTUREACCESS_STREAMING, frame.width, frame.height)};
+            if (!nextTexture)
+                return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
             if (m_texture)
                 SDL_DestroyTexture(m_texture);
+            m_texture = nextTexture;
             m_width = frame.width;
             m_height = frame.height;
             m_format = format;
-            m_texture = SDL_CreateTexture(m_renderer, m_format, SDL_TEXTUREACCESS_STREAMING, m_width, m_height);
-            if (!m_texture)
-                return Status::Error(base::ErrorCode::OpenFailed, SDL_GetError());
         }
         const std::array<const uint8_t*, engine::kMaxVideoPlanes>& data{frame.data};
         const std::array<int, engine::kMaxVideoPlanes>& pitch{frame.linesize};
