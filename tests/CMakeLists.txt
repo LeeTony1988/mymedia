@@ -30,8 +30,16 @@ target_link_libraries(mymedia_tests_whitebox PRIVATE
 file(GLOB _public_cases CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/base/case_*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/backends/audio_sdl/case_sdl_*.cpp")
+set(_stage_b_sources
+    libs/engine/case_hw_decode_budget.cpp
+    libs/engine/case_audio_router.cpp
+    integration/case_stage_b_stress.cpp)
+if(MYMEDIA_BUILD_QT6_PLAYER)
+    list(APPEND _stage_b_sources apps/player_qt6/case_multi_pane_controller.cpp)
+endif()
 set(_public_test_sources
     ${_public_cases}
+    ${_stage_b_sources}
     libs/engine/case_video_converter.cpp
     libs/engine/case_epoch_fence.cpp
     integration/case_multistream_headless.cpp
@@ -47,8 +55,11 @@ if(MYMEDIA_BUILD_QT6_PLAYER)
         apps/player_qt6/case_player_controller.cpp)
 endif()
 add_library(mymedia_tests_public OBJECT ${_public_test_sources})
-target_include_directories(mymedia_tests_public PRIVATE "${PROJECT_SOURCE_DIR}/libs/backends/audio_sdl/include")
+target_include_directories(mymedia_tests_public PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/libs/backends/audio_sdl/include")
 if(MYMEDIA_BUILD_QT6_PLAYER)
+    target_compile_definitions(mymedia_tests_public PRIVATE MYMEDIA_TEST_QT6=1)
     target_include_directories(mymedia_tests_public PRIVATE "${PROJECT_SOURCE_DIR}/apps/player_qt6")
 endif()
 target_link_libraries(mymedia_tests_public PRIVATE
@@ -68,6 +79,7 @@ foreach(target IN ITEMS mymedia_tests_whitebox mymedia_tests_public)
     target_compile_definitions(${target} PRIVATE SDL_MAIN_HANDLED)
 endforeach()
 set(_test_sources_with_definitions
+    ${_stage_b_sources}
     libs/engine/case_demux_decode.cpp
     libs/engine/case_epoch_fence.cpp
     integration/case_multistream_headless.cpp
