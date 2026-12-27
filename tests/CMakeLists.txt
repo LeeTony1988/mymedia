@@ -3,6 +3,9 @@ cmake_minimum_required(VERSION 3.28)
 find_package(GTest CONFIG REQUIRED)
 find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample)
 find_package(SDL2 2.0.18 CONFIG REQUIRED)
+if(MYMEDIA_BUILD_QT6_PLAYER)
+    find_package(Qt6 6.9 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickDialogs2 QuickLayouts ShaderTools Svg)
+endif()
 find_program(MYMEDIA_FFMPEG_EXECUTABLE ffmpeg HINTS "${FFMPEG_ROOT}/bin" REQUIRED)
 
 add_library(mymedia_tests_whitebox OBJECT
@@ -25,24 +28,47 @@ target_link_libraries(mymedia_tests_whitebox PRIVATE
 
 file(GLOB _public_cases CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/base/case_*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/apps/player_sdl/case_sdl_*.cpp")
-add_library(mymedia_tests_public OBJECT
+    "${CMAKE_CURRENT_SOURCE_DIR}/libs/backends/audio_sdl/case_sdl_*.cpp")
+set(_public_test_sources
     ${_public_cases}
     libs/engine/case_video_converter.cpp
     integration/case_player.cpp
     integration/case_player_control.cpp)
-target_include_directories(mymedia_tests_public PRIVATE "${PROJECT_SOURCE_DIR}/apps/player_sdl")
+if(MYMEDIA_BUILD_QT6_PLAYER)
+    list(APPEND _public_test_sources
+        apps/player_qt6/case_cli_options.cpp
+        apps/player_qt6/case_app_config_store.cpp
+        apps/player_qt6/case_i18n_manager.cpp
+        apps/player_qt6/case_playlist_model.cpp
+        apps/player_qt6/case_video_geometry.cpp
+        apps/player_qt6/case_player_controller.cpp)
+endif()
+add_library(mymedia_tests_public OBJECT ${_public_test_sources})
+target_include_directories(mymedia_tests_public PRIVATE "${PROJECT_SOURCE_DIR}/libs/backends/audio_sdl/include")
+if(MYMEDIA_BUILD_QT6_PLAYER)
+    target_include_directories(mymedia_tests_public PRIVATE "${PROJECT_SOURCE_DIR}/apps/player_qt6")
+endif()
 target_link_libraries(mymedia_tests_public PRIVATE
-    mymedia_player_sdl_core
+    mymedia::audio_sdl
     mymedia::engine
     mymedia::base
     SDL2::SDL2
     GTest::gtest)
+if(MYMEDIA_BUILD_QT6_PLAYER)
+    target_link_libraries(mymedia_tests_public PRIVATE
+        mymedia_player_qt6_core
+        mymedia_player_qt6_plugin
+        Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::QuickDialogs2 Qt6::QuickLayouts Qt6::ShaderTools Qt6::Svg)
+endif()
 
 foreach(target IN ITEMS mymedia_tests_whitebox mymedia_tests_public)
     target_compile_definitions(${target} PRIVATE SDL_MAIN_HANDLED)
 endforeach()
-set_source_files_properties(libs/engine/case_demux_decode.cpp integration/case_player.cpp integration/case_player_control.cpp
+set(_test_sources_with_definitions libs/engine/case_demux_decode.cpp integration/case_player.cpp integration/case_player_control.cpp)
+if(MYMEDIA_BUILD_QT6_PLAYER)
+    list(APPEND _test_sources_with_definitions apps/player_qt6/case_player_controller.cpp)
+endif()
+set_source_files_properties(${_test_sources_with_definitions}
     PROPERTIES COMPILE_DEFINITIONS
     "MYMEDIA_FFMPEG_EXECUTABLE=\"${MYMEDIA_FFMPEG_EXECUTABLE}\";MYMEDIA_TEST_TEMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 
@@ -63,7 +89,12 @@ if(WIN32 AND MINGW)
 endif()
 
 if(WIN32)
-    foreach(module IN ITEMS base engine)
+    if(MYMEDIA_BUILD_QT6_PLAYER)
+        list(APPEND _test_env_mods "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        get_filename_component(_qt6_prefix "${Qt6_DIR}/../../.." ABSOLUTE)
+        set(_qt6_plugin_dir "${_qt6_prefix}/plugins")
+    endif()
+    foreach(module IN ITEMS base engine audio_sdl)
         list(APPEND _test_env_mods "PATH=path_list_prepend:$<TARGET_FILE_DIR:mymedia_${module}>")
     endforeach()
     set(_mymedia_ffmpeg_bin_dir "")
@@ -94,8 +125,12 @@ endif()
 add_test(NAME mymedia_tests
     COMMAND mymedia_tests --gtest_filter=*
 )
+set(_test_environment "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy;QT_QPA_PLATFORM=offscreen")
+if(MYMEDIA_BUILD_QT6_PLAYER)
+    string(APPEND _test_environment ";QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${CMAKE_BINARY_DIR}/apps/player_qt6")
+endif()
 set_tests_properties(mymedia_tests PROPERTIES
-    ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy"
+    ENVIRONMENT "${_test_environment}"
     ENVIRONMENT_MODIFICATION "${_test_env_mods}"
     TIMEOUT 120
 )

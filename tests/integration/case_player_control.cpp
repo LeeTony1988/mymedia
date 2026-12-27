@@ -20,11 +20,12 @@
 #include <utility>
 #include <vector>
 
-#include "sdl_audio_output.h"
+#include <mymedia/audio_sdl/sdl_audio_output.h>
 
 namespace
 {
 using namespace mymedia;
+using mymedia::audio_sdl::SdlAudioOutput;
 using namespace mymedia::engine;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
@@ -245,6 +246,9 @@ public:
             m_pauseCalls.push_back(m_epoch);
         m_changed.notify_all();
     }
+
+    void setVolume(float) override {}
+    void setMuted(bool) override {}
 
     bool paused() const
     {

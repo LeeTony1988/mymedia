@@ -95,6 +95,8 @@ struct AudioOutput final : engine::IAudioOutput
     void stop() override {}
 
     void setPaused(bool) override {}
+    void setVolume(float) override {}
+    void setMuted(bool) override {}
 
     void flush(engine::StreamEpoch) override {}
 

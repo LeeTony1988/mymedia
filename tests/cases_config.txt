@@ -13,4 +13,9 @@ PlayerTest.*
 PlayerControlTest.*
 PlayerControlUnitTest.*
 SdlAudioOutputTest.*
-SdlVideoRendererTest.*
+CliOptionsTest.*
+AppConfigStoreTest.*
+I18nManagerTest.*
+PlaylistModelTest.*
+VideoGeometryTest.*
+PlayerControllerTest.*

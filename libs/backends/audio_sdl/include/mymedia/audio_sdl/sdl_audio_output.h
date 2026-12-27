@@ -1,16 +1,17 @@
-#ifndef MYMEDIA_PLAYER_SDL_SDL_AUDIO_OUTPUT_H
-#define MYMEDIA_PLAYER_SDL_SDL_AUDIO_OUTPUT_H
+#ifndef MYMEDIA_AUDIO_SDL_SDL_AUDIO_OUTPUT_H
+#define MYMEDIA_AUDIO_SDL_SDL_AUDIO_OUTPUT_H
 
 #include <SDL2/SDL.h>
+#include <mymedia/audio_sdl/audio_sdl_exports.h>
 #include <mymedia/engine/interfaces.h>
 #include <array>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 
-namespace mymedia
+namespace mymedia::audio_sdl
 {
-class SdlAudioOutput final : public engine::IAudioOutput
+class MYMEDIA_AUDIO_SDL_API SdlAudioOutput final : public engine::IAudioOutput
 {
 public:
     ~SdlAudioOutput() override;
@@ -19,6 +20,8 @@ public:
     void stop() override;
     void close() override;
     void setPaused(bool paused) override;
+    void setVolume(float volume) override;
+    void setMuted(bool muted) override;
     void flush(engine::StreamEpoch newEpoch) override;
     bool pushFrame(engine::AudioFrame frame) override;
     void setEof(engine::StreamEpoch epoch) override;
@@ -62,7 +65,9 @@ private:
     engine::StreamEpoch m_epoch{engine::kInitialEpoch};
     bool m_paused{false};
     std::atomic<uint64_t> m_playedBytes{0};
+    std::atomic<float> m_volume{1.0F};
+    std::atomic<bool> m_muted{false};
 };
-} // namespace mymedia
+} // namespace mymedia::audio_sdl
 
-#endif // MYMEDIA_PLAYER_SDL_SDL_AUDIO_OUTPUT_H
+#endif // MYMEDIA_AUDIO_SDL_SDL_AUDIO_OUTPUT_H

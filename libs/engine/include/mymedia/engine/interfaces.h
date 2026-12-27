@@ -25,6 +25,8 @@ public:
     virtual void stop() = 0;
     virtual void close() = 0;
     virtual void setPaused(bool paused) = 0;
+    virtual void setVolume(float volume) = 0;
+    virtual void setMuted(bool muted) = 0;
     virtual void flush(StreamEpoch newEpoch) = 0;
     virtual bool pushFrame(AudioFrame frame) = 0;
     virtual void setEof(StreamEpoch epoch) = 0;

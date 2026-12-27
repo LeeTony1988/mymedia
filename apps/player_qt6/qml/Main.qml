@@ -1,0 +1,287 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Window
+import QtQuick.Dialogs
+import MyMedia.Player
+
+Window {
+    id: root
+    required property PlayerController controller
+    required property I18nManager i18n
+
+    readonly property bool fullscreen: root.visibility === Window.FullScreen
+    readonly property bool popupActive: root.contextOpen || root.toolsOpen || root.shortcutsOpen
+    readonly property bool playbackKeys: !drawer.editing && !root.popupActive && !files.visible
+    readonly property bool stageKeys: root.playbackKeys && stage.activeFocus
+    readonly property bool canHide: (root.controller.playing || root.fullscreen)
+                                    && !bar.interacting && !root.drawerOpen && !root.popupActive && !files.visible
+    property bool contextOpen: false
+    property point contextPoint
+    property bool restoreMaximized: false
+    property bool drawerOpen: false
+    property bool toolsOpen: false
+    property bool shortcutsOpen: false
+    property real toolsRight: 0
+    property bool controlsVisible: true
+    property int normalWidth: Math.max(root.minimumWidth, root.controller.windowWidth)
+    property int normalHeight: Math.max(root.minimumHeight, root.controller.windowHeight)
+
+    visible: true
+    title: qsTr("MyMedia")
+    minimumWidth: Theme.minimumWindowWidth
+    minimumHeight: Theme.minimumWindowHeight
+    width: root.normalWidth
+    height: root.normalHeight
+    color: Theme.canvas
+    flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinimizeButtonHint
+           | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint
+    onClosing: {
+        root.controller.saveWindowSize(root.normalWidth, root.normalHeight)
+        root.controller.shutdown()
+    }
+    onWidthChanged: {
+        if (root.visibility === Window.Windowed)
+            root.normalWidth = root.width
+    }
+    onHeightChanged: {
+        if (root.visibility === Window.Windowed)
+            root.normalHeight = root.height
+    }
+    onCanHideChanged: root.revealControls()
+    onFullscreenChanged: root.revealControls()
+    onDrawerOpenChanged: {
+        root.revealControls()
+        if (root.drawerOpen)
+            drawer.focusDrawer()
+        else
+            stage.forceActiveFocus()
+    }
+
+    function toggleFullscreen(): void {
+        if (root.fullscreen) {
+            if (root.restoreMaximized)
+                root.showMaximized()
+            else
+                root.showNormal()
+        } else {
+            root.restoreMaximized = root.visibility === Window.Maximized
+            root.showFullScreen()
+        }
+    }
+
+    function revealControls(): void {
+        root.controlsVisible = true
+        if (root.canHide)
+            hideControls.restart()
+        else
+            hideControls.stop()
+    }
+
+    Timer {
+        id: hideControls
+        interval: Theme.hideControlsDelayMs
+        onTriggered: {
+            if (root.canHide)
+                root.controlsVisible = false
+        }
+    }
+    onPopupActiveChanged: {
+        if (!root.popupActive && !files.visible)
+            stage.forceActiveFocus()
+    }
+
+    TitleBar {
+        id: titleBar
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        mediaTitle: root.controller.title
+        toolsOpen: root.toolsOpen
+        onPointerMoved: root.revealControls()
+        onOpenRequested: files.open()
+        onToolsRequested: function(rightEdge: real): void {
+            root.toolsRight = rightEdge
+            root.toolsOpen = !root.toolsOpen
+        }
+    }
+    VideoStage {
+        id: stage
+        anchors.top: root.fullscreen ? parent.top : titleBar.bottom
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        controller: root.controller
+        drawerOpen: root.drawerOpen
+        focus: true
+        activeFocusOnTab: true
+        Keys.onPressed: function(event: KeyEvent): void {
+            if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)
+                root.revealControls()
+            event.accepted = false
+        }
+        onOpenRequested: files.open()
+        onFullscreenRequested: root.toggleFullscreen()
+        onPointerMoved: root.revealControls()
+        onStageTapped: root.drawerOpen = false
+        onContextMenuRequested: function(x: real, y: real): void {
+            root.contextPoint = stage.mapToItem(root.contentItem, x, y)
+            root.contextOpen = true
+        }
+    }
+    ControlBar {
+        id: bar
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: Theme.controlBarGap
+        width: Math.min(Theme.controlBarWidth, root.width - Theme.space6 * 2)
+        backdrop: stage
+        controller: root.controller
+        fullscreen: root.fullscreen
+        controlsVisible: root.controlsVisible
+        drawerOpen: root.drawerOpen
+        onOpenRequested: files.open()
+        onPlaylistRequested: root.drawerOpen = !root.drawerOpen
+        onFullscreenRequested: root.toggleFullscreen()
+    }
+    PlaylistDrawer {
+        id: drawer
+        anchors.top: stage.top
+        anchors.bottom: bar.top
+        anchors.margins: Theme.space3
+        anchors.right: parent.right
+        controller: root.controller
+        drawerOpen: root.drawerOpen
+        onCloseRequested: root.drawerOpen = false
+    }
+    ResizeHandles { anchors.fill: parent }
+
+    Loader {
+        active: root.contextOpen
+        asynchronous: true
+        sourceComponent: StageContextMenu {
+            id: contextPopup
+            parent: root.contentItem
+            controller: root.controller
+            fullscreen: root.fullscreen
+            drawerOpen: root.drawerOpen
+            Component.onCompleted: contextPopup.openAt(root.contextPoint.x, root.contextPoint.y)
+            onClosed: root.contextOpen = false
+            onOpenRequested: files.open()
+            onFullscreenRequested: root.toggleFullscreen()
+            onPlaylistRequested: root.drawerOpen = !root.drawerOpen
+            onShortcutsRequested: root.shortcutsOpen = true
+        }
+    }
+    Loader {
+        active: root.toolsOpen
+        asynchronous: true
+        sourceComponent: ToolsPopup {
+            id: toolsPopup
+            parent: root.contentItem
+            x: Math.max(Theme.space2, Math.min(root.toolsRight, root.width - Theme.space2) - toolsPopup.width)
+            y: Theme.titleBarHeight + Theme.space1
+            controller: root.controller
+            i18n: root.i18n
+            Component.onCompleted: toolsPopup.open()
+            onShortcutsRequested: root.shortcutsOpen = true
+            onClosed: root.toolsOpen = false
+        }
+    }
+    Loader {
+        active: root.shortcutsOpen
+        asynchronous: true
+        sourceComponent: ShortcutsPopup {
+            id: shortcutsPopup
+            parent: root.contentItem
+            anchors.centerIn: parent
+            Component.onCompleted: shortcutsPopup.open()
+            onClosed: root.shortcutsOpen = false
+        }
+    }
+
+    FileDialog {
+        id: files
+        title: qsTr("Open media files")
+        onVisibleChanged: {
+            if (!files.visible)
+                stage.forceActiveFocus()
+        }
+        fileMode: FileDialog.OpenFiles
+        nameFilters: [
+            qsTr("Media files (*.mp4 *.mkv *.mov *.avi *.flv *.ts *.webm *.m4v *.mpg *.mpeg *.m3u8 *.mp3 *.m4a *.flac *.wav *.ogg *.aac *.opus *.wma)"),
+            qsTr("All files (*)")
+        ]
+        onAccepted: {
+            if (files.selectedFiles.length === 1)
+                root.controller.openFile(files.selectedFile.toString())
+            else if (files.selectedFiles.length > 1)
+                root.controller.openFiles(files.selectedFiles)
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+O"
+        enabled: !root.popupActive && !files.visible
+        onActivated: files.open()
+    }
+    Shortcut {
+        sequence: "Esc"
+        enabled: !root.popupActive && !files.visible && (root.drawerOpen || root.fullscreen)
+        onActivated: {
+            if (root.drawerOpen)
+                root.drawerOpen = false
+            else if (root.fullscreen)
+                root.toggleFullscreen()
+        }
+    }
+    Shortcut {
+        sequence: "Space"
+        enabled: root.stageKeys
+        autoRepeat: false
+        onActivated: root.controller.togglePlayPause()
+    }
+    Shortcut {
+        sequence: "Left"
+        enabled: root.stageKeys
+        onActivated: root.controller.seekRelative(-Theme.seekStepSec)
+    }
+    Shortcut {
+        sequence: "Right"
+        enabled: root.stageKeys
+        onActivated: root.controller.seekRelative(Theme.seekStepSec)
+    }
+    Shortcut {
+        sequence: "Up"
+        enabled: root.stageKeys
+        onActivated: root.controller.adjustVolume(Theme.volumeStep)
+    }
+    Shortcut {
+        sequence: "Down"
+        enabled: root.stageKeys
+        onActivated: root.controller.adjustVolume(-Theme.volumeStep)
+    }
+    Shortcut {
+        sequence: "M"
+        enabled: root.playbackKeys
+        autoRepeat: false
+        onActivated: root.controller.toggleMute()
+    }
+    Shortcut {
+        sequence: "F"
+        enabled: root.playbackKeys
+        autoRepeat: false
+        onActivated: root.toggleFullscreen()
+    }
+    Shortcut {
+        sequence: "R"
+        enabled: root.playbackKeys
+        autoRepeat: false
+        onActivated: root.controller.replay()
+    }
+    Shortcut {
+        sequence: "O"
+        enabled: root.playbackKeys
+        autoRepeat: false
+        onActivated: root.controller.osdVisible = !root.controller.osdVisible
+    }
+}
