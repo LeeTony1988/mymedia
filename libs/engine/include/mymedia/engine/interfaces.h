@@ -6,6 +6,8 @@
 #include <mymedia/engine/video_frame.h>
 #include <functional>
 #include <utility>
+#include <cstddef>
+#include <cstdint>
 
 namespace mymedia::engine
 {
@@ -59,6 +61,20 @@ public:
     {
         (void)callback;
     }
+};
+
+class IAudioDevice
+{
+public:
+    using AudioRenderCallback = void (*)(void* userData, int16_t* outputInterleavedS16,
+                                          std::size_t frameCount, double outputLatencySec) noexcept;
+    virtual ~IAudioDevice() = default;
+    virtual base::Status open(const AudioSpec& spec, std::size_t periodFrames,
+                              AudioRenderCallback callback, void* userData) = 0;
+    virtual void start() = 0;
+    virtual void stop() = 0;
+    virtual void close() = 0;
+    virtual double outputLatencySec() const noexcept = 0;
 };
 
 class IPlayerObserver
