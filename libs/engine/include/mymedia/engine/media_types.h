@@ -18,6 +18,9 @@ inline constexpr int kInvalidStreamIndex{-1};
 inline constexpr int kDefaultAudioSampleRate{48000};
 inline constexpr int kDefaultAudioChannels{2};
 inline constexpr int kS16BytesPerSample{2};
+// §5.4.1: a frame front lagging beyond this threshold is skipped when newer
+// frames are available, while the last remaining frame is still presented.
+inline constexpr double kVideoDropLateThresholdSec{0.25};
 
 inline bool isValidPts(double pts)
 {
@@ -29,6 +32,44 @@ enum class MediaType
     Unknown,
     Video,
     Audio
+};
+
+enum class DecodePriority
+{
+    High,
+    Normal,
+    Low
+};
+
+enum class DecodeTier
+{
+    Full,
+    DropNonRef,
+    KeyFrameOnly,
+    Suspended
+};
+
+enum class DecodeTierPolicy
+{
+    Auto,
+    LockFull,
+    LockNonRef,
+    LockKeyFrameOnly
+};
+
+enum class AudioActivationState
+{
+    Dormant,
+    WarmingUp,
+    Active,
+    Draining
+};
+
+enum class FramePollResult
+{
+    NoChange,
+    FrameReady,
+    EndOfStream
 };
 
 enum class PlayerState

@@ -45,6 +45,7 @@ base::Status SdlAudioOutput::open(const engine::AudioSpec& spec, ClockUpdateCall
     std::lock_guard lock{m_mutex};
     m_device = device;
     m_onClockUpdate = std::move(onClockUpdate);
+    m_onDrained = {};
     m_spec = spec;
     m_aborted = false;
     m_eof = false;
@@ -98,6 +99,7 @@ void SdlAudioOutput::closeDeviceLocked()
 
     std::lock_guard lock{m_mutex};
     m_onClockUpdate = {};
+    m_onDrained = {};
     m_paused = false;
     m_epoch = engine::kInitialEpoch;
     m_head = m_count = m_offset = 0;
@@ -138,6 +140,17 @@ void SdlAudioOutput::abort()
     m_changed.notify_all();
 }
 
+bool SdlAudioOutput::requiresLegacyAudioDispatch() const noexcept
+{
+    return false;
+}
+
+void SdlAudioOutput::setDrainCallback(DrainCallback callback)
+{
+    std::lock_guard lock{m_mutex};
+    m_onDrained = std::move(callback);
+}
+
 void SdlAudioOutput::setEof(engine::StreamEpoch epoch)
 {
     std::unique_lock lock{m_mutex};
@@ -146,6 +159,31 @@ void SdlAudioOutput::setEof(engine::StreamEpoch epoch)
     m_eof = true;
     m_changed.notify_all();
     m_changed.wait(lock, [this, epoch] { return m_aborted || epoch != m_epoch || (!m_count && !m_pendingPeriods); });
+}
+
+bool SdlAudioOutput::tryPushFrame(engine::AudioFrame frame)
+{
+    if (!frame.valid())
+        return false;
+    std::lock_guard lock{m_mutex};
+    if (frame.spec.channels != m_spec.channels || frame.spec.sampleRate != m_spec.sampleRate || m_aborted || m_eof || frame.epoch != m_epoch || m_count >= m_slots.size())
+        return false;
+    m_slots[(m_head + m_count) % m_slots.size()] = std::move(frame);
+    ++m_count;
+    return true;
+}
+
+void SdlAudioOutput::markEof(engine::StreamEpoch epoch)
+{
+    std::lock_guard lock{m_mutex};
+    if (!m_aborted && epoch == m_epoch)
+        m_eof = true;
+}
+
+bool SdlAudioOutput::isEofDrained(engine::StreamEpoch epoch) const
+{
+    std::lock_guard lock{m_mutex};
+    return m_aborted || epoch != m_epoch || (!m_count && !m_pendingPeriods);
 }
 
 bool SdlAudioOutput::pushFrame(engine::AudioFrame frame)
@@ -239,6 +277,11 @@ void SdlAudioOutput::fill(Uint8* stream, int len)
     }
     if (written > 0 || shouldNotifyDrain)
         m_changed.notify_all();
+    if (shouldNotifyDrain)
+    {
+        if (m_onDrained)
+            m_onDrained(callbackEpoch);
+    }
 
     // 用估算的结尾pts减去未播放的数据所对应的时间, 以此得到估算的当前音频播放时刻,
     // 这里考虑SDL内部还有缓冲(in-flight)并且估算 in flight 大小为 length
