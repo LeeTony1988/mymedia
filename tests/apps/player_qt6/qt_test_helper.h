@@ -1,0 +1,25 @@
+#ifndef MYMEDIA_TESTS_APPS_PLAYER_QT6_QT_TEST_HELPER_H
+#define MYMEDIA_TESTS_APPS_PLAYER_QT6_QT_TEST_HELPER_H
+#include <QCoreApplication>
+#include <QGuiApplication>
+#include <memory>
+
+namespace
+{
+constexpr int kGuiApplicationArgumentCount{1};
+}
+
+inline QGuiApplication* ensureGuiApplication()
+{
+    static std::unique_ptr<QGuiApplication> application{};
+    if (!QCoreApplication::instance())
+    {
+        qputenv("QT_QPA_PLATFORM", qgetenv("QT_QPA_PLATFORM").isEmpty() ? QByteArray{"offscreen"} : qgetenv("QT_QPA_PLATFORM"));
+        static int argc{kGuiApplicationArgumentCount};
+        static char appName[]{"mymedia_tests"};
+        static char* argv[]{appName, nullptr};
+        application = std::make_unique<QGuiApplication>(argc, argv);
+    }
+    return qobject_cast<QGuiApplication*>(QCoreApplication::instance());
+}
+#endif

@@ -1,9 +1,11 @@
-#include "sdl_audio_output.h"
+#include <mymedia/audio_sdl/sdl_audio_output.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <utility>
 
-namespace mymedia
+namespace mymedia::audio_sdl
 {
 namespace
 {
@@ -11,6 +13,10 @@ constexpr Uint16 kAudioCallbackSamples{1024};
 constexpr int kSdlAudioUnpaused{0};
 constexpr int kSdlAudioPaused{1};
 constexpr int kPendingDrainPeriods{2};
+constexpr float kMinVolume{0.0F};
+constexpr float kMaxVolume{1.0F};
+constexpr float kMinSample{-32768.0F};
+constexpr float kMaxSample{32767.0F};
 } // namespace
 
 SdlAudioOutput::~SdlAudioOutput()
@@ -53,6 +59,18 @@ base::Status SdlAudioOutput::open(const engine::AudioSpec& spec, ClockUpdateCall
 void SdlAudioOutput::start()
 {
     setPaused(false);
+}
+
+void SdlAudioOutput::setVolume(float volume)
+{
+    if (!std::isfinite(volume))
+        return;
+    m_volume.store(std::clamp(volume, kMinVolume, kMaxVolume), std::memory_order_relaxed);
+}
+
+void SdlAudioOutput::setMuted(bool muted)
+{
+    m_muted.store(muted, std::memory_order_relaxed);
 }
 
 void SdlAudioOutput::stop()
@@ -189,6 +207,23 @@ void SdlAudioOutput::fill(Uint8* stream, int len)
                 --m_count;
             }
         }
+        const float volume{m_volume.load(std::memory_order_relaxed)};
+        const bool muted{m_muted.load(std::memory_order_relaxed)};
+        if (muted || volume <= kMinVolume)
+        {
+            std::memset(stream, 0, written);
+        }
+        else if (volume < kMaxVolume)
+        {
+            const std::size_t sampleCount{written / sizeof(std::int16_t)};
+            auto* samples{reinterpret_cast<std::int16_t*>(stream)};
+            for (std::size_t index{0}; index < sampleCount; ++index)
+            {
+                const float scaled{static_cast<float>(samples[index]) * volume};
+                const float clamped{std::clamp(scaled, kMinSample, kMaxSample)};
+                samples[index] = static_cast<std::int16_t>(clamped);
+            }
+        }
         // The cursor already excludes unsubmitted slots. Estimate one device period
         // in flight plus the media just copied to this callback buffer.
         if (written > 0)
@@ -210,4 +245,4 @@ void SdlAudioOutput::fill(Uint8* stream, int len)
     if (engine::isValidPts(endPts) && m_onClockUpdate)
         m_onClockUpdate(endPts - (length + written) / bytesPerSec, callbackEpoch);
 }
-} // namespace mymedia
+} // namespace mymedia::audio_sdl

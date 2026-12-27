@@ -24,8 +24,8 @@
 | **M0：工程骨架** | 已完成 | 搭建参考 xmedia 风格的独立 CMake/Presets 目录结构，打通 FFmpeg/SDL2/spdlog/GTest 编译与测试 |
 | **M1：最小可播原型** | 已完成 | 单路本地文件解封装 + 软解音视频 + 最简音画同步 + SDL2 画面与声音输出 |
 | **M2：完整单路点播** | 已完成 | 已实现暂停/恢复、Seek、代次（Epoch）控制、队列刷新与时钟重置，完成 `PlayerControl` / `PlayerPipeline` / `Player` 三模块拆分，提供 `mymedia_player_sdl_core`，101+ 项测试通过 |
-| **M3：分层与解耦** | 待讨论 | 提炼 `libs/backends/audio_sdl`，复用 M1 的三层架构和静态/DLL 双模式 |
-| **M4：Qt6 RHI 与硬解** | 待讨论 | Qt6 Quick/RHI 前端、YUV 着色器、D3D11VA 硬解零拷贝与回退、字幕 |
+| **M3：音频后端解耦与 Qt6/QML 界面（提前落地）** | 已完成 | 已提炼 `libs/backends/audio_sdl`（补齐音量/静音），清理 `apps/player_sdl`；完成 Qt6.9 Quick/RHI（`YUV420P`/`NV12` GPU Shader）深灰简约模块化 QML 界面、本地播放列表、3 态循环、OSD 与中英多语言（详见 [architecture_qt6_ui.md](architecture_qt6_ui.md)） |
+| **M4：硬解零拷贝与字幕** | 待讨论 | D3D11VA 硬解零拷贝导入与软解回退、内嵌/外挂字幕解析与渲染 |
 | **M5：多路与实时混音** | 待讨论 | 多实例会话、1/4/9/16 分屏、RT-Safe 无锁音频路由/混音/保调变速 |
 | **M6：网络流与直播** | 待讨论 | 网络源超时/重连/取消、`SourceManager` 单飞复用、`LiveStreamHub` 1→N 扇出、无转码直录 |
 | **M7：自研协议（可选）** | 待讨论 | Boost.Asio RTMP 客户端/服务端与协议源工厂动态切换 |
@@ -39,8 +39,8 @@
 | :--- | :--- |
 | `libs/base` | 集中管理跨 DLL 的 spdlog 日志实例，提供状态码和支持 EOF、取消的有界队列 |
 | `libs/engine` | 对外（`include/`）暴露零 FFmpeg 的媒体数据、输出接口、`Player` 与 `VideoConverter`；对内（`src/`，`mymedia_engine_internal`）以 FFmpeg RAII 轻封装实现时钟、解封装、音视频软解、音频重采样并调度播放线程 |
-| `apps/player_sdl` | 零 FFmpeg 依赖；主线程刷新单帧邮箱，原生显示 IYUV/NV12，其他格式按需转换。SDL2 回调输出 48 kHz 双声道 S16 PCM |
+| `apps/player_qt6` | 零 FFmpeg 依赖；Qt Quick RHI 主线程刷新单帧邮箱，原生显示 YUV420P/NV12，其他格式按需转换。SDL2 回调输出 48 kHz 双声道 S16 PCM |
 
 音视频文件使用解封装、视频解码、音频解码、视频呈现四个线程。以音频回调时钟为主，音频尚未启动或纯视频时使用单调外部时钟。正常结束时排空解码器、重采样器和 PCM 缓冲，主动停止时先取消所有阻塞操作再回收线程。
 
-使用 `mymedia_player_sdl <media_file> [--max-duration-ms <ms>] [--log-file <path>] [--auto-exit]` 播放本地文件。基础验证按键为 `Space`（暂停/恢复）、`Left`/`Right`（前后 Seek）、`R`（从头重播）、`Esc`（退出），也可关闭窗口退出。测试在构建目录下临时调用带 libx264 和 AAC 编码器的 `ffmpeg` 生成样片，退出时删除样片。可分别使用 `mingw64-laptop-debug` 和 `mingw64-laptop-static-debug` 运行构建和 CTest。
+使用 `mymedia_player_qt6 <media_file> [--max-duration-ms <ms>] [--config-dir <path>]` 播放本地文件。基础验证按键为 `Space`（暂停/恢复）、`Left`/`Right`（前后 Seek）、`R`（从头重播）、`Esc`（退出），也可关闭窗口退出。测试在构建目录下临时调用 `ffmpeg` 生成样片，退出时删除样片。可分别使用 `mingw64-laptop-debug` 和 `mingw64-laptop-static-debug` 运行构建和 CTest。
