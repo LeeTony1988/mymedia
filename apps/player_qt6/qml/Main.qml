@@ -8,11 +8,13 @@ Window {
     id: root
     required property PlayerController controller
     required property I18nManager i18n
+    property MultiPaneController multiPane: null
+    readonly property bool gridActive: root.multiPane !== null && root.multiPane.layoutCount > 1
 
     readonly property bool fullscreen: root.visibility === Window.FullScreen
     readonly property bool popupActive: root.contextOpen || root.toolsOpen || root.shortcutsOpen || root.fontSettingsOpen
     readonly property bool playbackKeys: !drawer.editing && !root.popupActive && !files.visible
-    readonly property bool stageKeys: root.playbackKeys && stage.activeFocus
+    readonly property bool stageKeys: root.playbackKeys && !root.gridActive && stage.activeFocus
     readonly property bool canHide: (root.controller.playing || root.fullscreen)
                                     && !bar.interacting && !root.drawerOpen && !root.popupActive && !files.visible
     property bool contextOpen: false
@@ -113,6 +115,7 @@ Window {
     }
     VideoStage {
         id: stage
+        visible: !root.gridActive
         anchors.top: root.fullscreen ? parent.top : titleBar.bottom
         anchors.bottom: parent.bottom
         anchors.left: parent.left
@@ -133,6 +136,13 @@ Window {
         onContextMenuRequested: function(x: real, y: real): void {
             root.contextPoint = stage.mapToItem(root.contentItem, x, y)
             root.contextOpen = true
+        }
+    }
+    Loader {
+        anchors.fill: stage
+        active: root.gridActive
+        sourceComponent: MultiPaneGrid {
+            controller: root.multiPane
         }
     }
     ControlBar {

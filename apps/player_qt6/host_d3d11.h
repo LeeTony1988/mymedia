@@ -1,0 +1,30 @@
+#ifndef MYMEDIA_PLAYER_QT6_HOST_D3D11_H
+#define MYMEDIA_PLAYER_QT6_HOST_D3D11_H
+
+#include <QString>
+#include <memory>
+
+class QQuickWindow;
+
+class HostD3D11Device
+{
+public:
+    HostD3D11Device();
+    ~HostD3D11Device();
+    HostD3D11Device(const HostD3D11Device&) = delete;
+    HostD3D11Device& operator=(const HostD3D11Device&) = delete;
+
+    bool initialize();
+    void shutdown() noexcept;
+    bool isValid() const noexcept;
+    void* device() const noexcept;
+    void* context() const noexcept;
+    QString adapterName() const;
+    bool configureWindow(QQuickWindow* window);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+#endif // MYMEDIA_PLAYER_QT6_HOST_D3D11_H
