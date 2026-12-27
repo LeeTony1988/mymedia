@@ -260,8 +260,19 @@ void DecodeScheduler::run(DecodeDomain domain)
                 return;
             if (domain == DecodeDomain::HardwareSubmit)
             {
-                item = std::move(m_hardwareQueue.front());
-                m_hardwareQueue.pop_front();
+                // Focus can change after enqueue. Preserve FIFO within a tier
+                // and service the oldest submission once it has aged.
+                std::deque<WorkItem>::iterator next{m_hardwareQueue.begin()};
+                if (!isAged(*next, std::chrono::steady_clock::now()))
+                {
+                    const auto focus{std::find_if(next, m_hardwareQueue.end(), [](const WorkItem& work) {
+                        return work.m_strand->effectivePriority() == DecodePriority::High;
+                    })};
+                    if (focus != m_hardwareQueue.end())
+                        next = focus;
+                }
+                item = std::move(*next);
+                m_hardwareQueue.erase(next);
             }
             else
             {

@@ -17,6 +17,7 @@
 #include "ffmpeg_file_source.h"
 #include "media_clock.h"
 #include "video_decoder.h"
+#include <mymedia/engine/audio_router.h>
 
 namespace mymedia::engine
 {
@@ -27,6 +28,9 @@ using PacketQueue = base::BoundedPacketQueue<MediaPacket>;
 constexpr double kPresentEarlyToleranceSec{0.001};
 constexpr double kSeekPrerollToleranceSec{0.001};
 constexpr double kAudioCatchupToleranceSec{0.020};
+constexpr double kAudioSyncThresholdSec{0.025};
+constexpr double kAudioSyncWindowSec{0.200};
+constexpr double kMaxAudioSyncStepSec{0.020};
 constexpr std::chrono::microseconds kDecodeQuantumBudgetUs{2000};
 constexpr std::size_t kAudioPacketsPerQuantum{4};
 constexpr std::size_t kFocusFrameDepth{6U};
@@ -86,7 +90,11 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         : m_services{std::static_pointer_cast<EngineRuntimeInternal>(std::move(runtime))}
     {
         if (m_services)
+        {
             m_sessionId = m_services->m_nextSessionId.fetch_add(1U, std::memory_order_relaxed);
+            m_hwPreference = m_services->m_config.hwDecodePreference;
+            m_hwTelemetry.requestedMode = m_hwPreference;
+        }
     }
 
     void wake(bool control = false)
@@ -95,9 +103,9 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         if (!strand || m_closing)
             return;
         if (control)
-            strand->notifyControlWorkAvailable(m_services->m_decodeScheduler, m_domain);
+            strand->notifyControlWorkAvailable(m_services->m_decodeScheduler, m_domain.load(std::memory_order_acquire));
         else
-            strand->notifyWorkAvailable(m_services->m_decodeScheduler, m_domain, m_priority.load());
+            strand->notifyWorkAvailable(m_services->m_decodeScheduler, m_domain.load(std::memory_order_acquire), m_priority.load());
     }
 
     void syncSessionTierLocked()
@@ -280,6 +288,8 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         m_lastPreroll.reset();
         m_pendingAudioFrame.reset();
         m_audioBlockedAt.reset();
+        m_lastAudioSyncSec = kInvalidPts;
+        m_lastAudioClockSequence = 0;
         m_backpressure = MediaType::Unknown;
         m_eof = false;
         m_sourceError = {};
@@ -291,6 +301,11 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
     StreamEpoch advanceLocked(double target, SeekMode mode, bool seek)
     {
         ++m_epoch;
+        if (m_audioRouter && m_audioTrackId != kInvalidAudioTrackId)
+        {
+            m_audioRouter->setTrackPaused(m_audioTrackId, true);
+            m_audioRouter->advanceMinStreamEpoch(m_audioTrackId, m_epoch);
+        }
         m_silentSeekEpoch = kInvalidEpoch;
         m_video.m_packets.clearBeforeEpoch(m_epoch);
         m_audio.m_packets.clearBeforeEpoch(m_epoch);
@@ -306,6 +321,58 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         return m_epoch;
     }
 
+    void releaseHwSlotLocked() noexcept
+    {
+        if (std::exchange(m_hwSlotHeld, false))
+            m_services->m_hwDevice->releaseHwSlot();
+    }
+
+    void updateHardwareLocked(const HwDecodeTelemetry& telemetry)
+    {
+        m_hwTelemetry = telemetry;
+        m_counters.hardwareDecode = telemetry.state == HwDecodeState::HwActive;
+        if (!m_counters.hardwareDecode)
+            releaseHwSlotLocked();
+        m_domain.store(m_counters.hardwareDecode ? DecodeDomain::HardwareSubmit : DecodeDomain::SoftwareCompute,
+                       std::memory_order_release);
+    }
+
+    Status openVideo(const AVStream* stream, double fps, int threads)
+    {
+        void* host{};
+        void* context{};
+        {
+            std::lock_guard lock{m_services->m_mutex};
+            host = m_services->m_config.hostD3D11Device;
+            context = m_services->m_hostD3D11Context;
+        }
+        HwDecodePreference preference{};
+        HwDeviceContextPtr reserved{};
+        GpuInteropMode interop{GpuInteropMode::AutoZeroCopy};
+        {
+            std::lock_guard lock{m_mutex};
+            if (!m_visible || m_closing)
+                return Status::Ok();
+            preference = m_hwPreference;
+            // Legacy push sinks without a graphics device need CPU planes.
+            // Pull clients can consume a leased surface on the standalone device.
+            if (!host && m_legacyVideoSink)
+            {
+                interop = GpuInteropMode::CpuOnly;
+                if (preference == HwDecodePreference::Auto)
+                    preference = HwDecodePreference::Disabled;
+            }
+            if (preference != HwDecodePreference::Disabled && !m_hwSlotHeld)
+                m_hwSlotHeld = m_services->m_hwDevice->tryAcquireHwSlot();
+            if (m_hwSlotHeld)
+                reserved = m_services->m_hwDevice;
+        }
+        const Status status{m_videoDecoder.open(stream, fps, threads, std::move(reserved), preference, interop, host, context)};
+        std::lock_guard lock{m_mutex};
+        updateHardwareLocked(m_videoDecoder.telemetry());
+        return status;
+    }
+
     Status openDecoders(const MediaInfo& info, bool audio)
     {
         const int threads{ResourceGovernor::codecThreadCount(m_services->m_activeSessions.load(), false)};
@@ -313,7 +380,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         {
             if (info.hasVideo())
             {
-                const Status status{m_videoDecoder.open(m_fileSource->videoStream(), info.video.fps, threads)};
+                const Status status{openVideo(m_fileSource->videoStream(), info.video.fps, threads)};
                 if (!status.ok())
                     return status;
             }
@@ -347,7 +414,8 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                 parameters->sample_rate = info.audio.sampleRate;
                 av_channel_layout_default(&parameters->ch_layout, info.audio.channels);
             }
-            const Status status{video ? m_videoDecoder.open(stream, info.video.fps, threads) : m_audioDecoder.open(stream, {}, threads)};
+            const Status status{video ? openVideo(stream, info.video.fps, threads)
+                                  : m_audioDecoder.open(stream, {}, threads)};
             if (!status.ok())
                 return status;
         }
@@ -388,6 +456,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         MediaPacket packet{};
         bool drain{false};
         bool discard{false};
+        std::optional<MediaInfo> upgrade{};
         int streamIndex{};
         std::shared_ptr<FFmpegFileSource> refill{};
         {
@@ -410,10 +479,15 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                     discard = !packet.isKeyFrame;
                     m_waitingForKeyFrame = discard;
                 }
+                if (video && packet.isKeyFrame && m_hwTelemetry.state == HwDecodeState::SwFallbackActive
+                    && m_priority.load() == DecodePriority::High && m_hwPreference != HwDecodePreference::Disabled
+                    && m_services->m_hwDevice->hasAvailableSlot())
+                    upgrade = m_info;
                 if (!video && m_counters.audioState == AudioActivationState::WarmingUp && isValidPts(packet.ptsSec))
                 {
                     const double clock{m_clocks.masterTimeSec()};
-                    discard = packet.ptsSec < clock - kAudioCatchupToleranceSec && !(m_eof && track.m_packets.empty());
+                    const double earliest{m_audioRouter ? clock : clock - kAudioCatchupToleranceSec};
+                    discard = packet.ptsSec < earliest && !(m_eof && track.m_packets.empty());
                 }
             }
             else
@@ -444,6 +518,16 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                 native = copy.get();
             }
         }
+        // Keep this exact key packet alive across the switch. openVideo also
+        // reopens software if the slot was taken or device creation failed.
+        if (upgrade)
+        {
+            status = openDecoders(*upgrade, false);
+            if (!status.ok())
+                return status;
+            std::lock_guard lock{m_mutex};
+            m_videoDecoder.setDecodeTier(m_counters.decodeTier);
+        }
         status = decoder.sendPacket(native);
         if (!status.ok())
             return status;
@@ -452,11 +536,19 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
 
     void decodeVideo(StreamEpoch epoch, DecodeTier tier)
     {
+        std::unique_lock videoLock{m_videoGate};
+        {
+            std::lock_guard lock{m_mutex};
+            if (!currentLocked(epoch) || !m_visible || m_flushVideo)
+                return;
+        }
         m_videoDecoder.setDecodeTier(tier);
         VideoFrame frame{};
         const Status status{decodeStep(epoch, m_video, m_videoDecoder, frame)};
+        const HwDecodeTelemetry telemetry{m_videoDecoder.telemetry()};
         if (!status.ok() && status.code != ErrorCode::EndOfFile)
         {
+            videoLock.unlock();
             fail(status, epoch);
             return;
         }
@@ -464,6 +556,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         std::lock_guard lock{m_mutex};
         if (!currentLocked(epoch) || m_flushVideo || !m_visible)
             return;
+        updateHardwareLocked(telemetry);
         if (status.code == ErrorCode::EndOfFile)
         {
             m_video.m_drained = true;
@@ -495,6 +588,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         }
 
         frame.epoch = epoch;
+        frame.gpuFrame.epoch = epoch;
         const double pts{frame.ptsSec};
         const std::deque<VideoFrame>::iterator position{std::upper_bound(m_frames.begin(), m_frames.end(), pts, [](double time, const VideoFrame& value) {
             return time < value.ptsSec;
@@ -527,6 +621,8 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
             return;
         }
         ++m_counters.decodedAudioFrames;
+        if (m_audioRouter && m_counters.audioState == AudioActivationState::WarmingUp)
+            m_audioRouter->setTrackPaused(m_audioTrackId, m_state == PlayerState::Paused);
         m_counters.audioState = AudioActivationState::Active;
         if ((!m_info.hasVideo() || !m_visible) && m_seekPendingEpoch == m_epoch)
         {
@@ -583,7 +679,10 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
     {
         AudioFrame frame{};
         IAudioOutput* output{};
+        AudioRouter* router{};
+        AudioTrackId trackId{kInvalidAudioTrackId};
         Submission submission{};
+        bool fadeIn{};
         submission.epoch = epoch;
         {
             std::lock_guard lock{m_mutex};
@@ -591,6 +690,8 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                 return false;
             submission.generation = m_audioGeneration;
             output = m_audioOutput;
+            router = m_audioRouter;
+            trackId = m_audioTrackId;
             if (m_pendingAudioFrame)
             {
                 frame = std::move(*m_pendingAudioFrame);
@@ -618,11 +719,60 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
             frame.epoch = epoch;
             if (!isValidPts(frame.ptsSec))
                 frame.ptsSec = m_seekTargetSec;
+            fadeIn = m_counters.audioState == AudioActivationState::WarmingUp;
+            if (router && fadeIn && !submission.eof && isValidPts(frame.ptsSec))
+            {
+                const double videoClock{m_clocks.masterTimeSec()};
+                if (isValidPts(videoClock) && frame.ptsSec < videoClock - kAudioCatchupToleranceSec)
+                {
+                    ++m_counters.droppedStalePackets;
+                    return true;
+                }
+            }
             submission.pts = frame.ptsSec;
         }
 
-        if (!output)
+        if (!output && (!router || trackId == kInvalidAudioTrackId))
             return false;
+        if (router && trackId != kInvalidAudioTrackId)
+        {
+            if (submission.eof)
+            {
+                router->markTrackEof(trackId, epoch);
+            }
+            else
+            {
+                AudioPcmChunk chunk{};
+                chunk.frameCount = std::min<std::size_t>(static_cast<std::size_t>(frame.sampleCount), kMaxPcmChunkFrames);
+                chunk.startMediaPtsSec = frame.ptsSec;
+                chunk.endMediaPtsSec = frame.ptsSec + static_cast<double>(chunk.frameCount) /
+                                       static_cast<double>(std::max(frame.spec.sampleRate, 1));
+                chunk.streamEpoch = epoch;
+                chunk.fadeIn = fadeIn;
+                const std::size_t sampleBytes{chunk.frameCount * kDefaultAudioChannels * sizeof(int16_t)};
+                if (frame.spec.format == SampleFormat::S16 && frame.spec.channels == kDefaultAudioChannels &&
+                    frame.spec.sampleRate == kDefaultAudioSampleRate && frame.pcmData.size() >= sampleBytes)
+                    std::memcpy(chunk.samples.data(), frame.pcmData.data(), sampleBytes);
+                else
+                    return false;
+                const uint64_t tick{m_audioTicks.load()};
+                if (!router->tryPushChunk(trackId, chunk))
+                {
+                    std::lock_guard lock{m_mutex};
+                    if (currentLocked(epoch) && submission.generation == m_audioGeneration)
+                    {
+                        m_pendingAudioFrame = std::move(frame);
+                        m_audioBlockedAt = tick;
+                    }
+                    return false;
+                }
+            }
+            std::lock_guard lock{m_mutex};
+            if (!currentLocked(epoch) || submission.generation != m_audioGeneration)
+                return false;
+            commitAudioLocked(submission);
+            return !submission.eof;
+        }
         if (output->requiresLegacyAudioDispatch())
         {
             std::function<bool()> job{};
@@ -663,6 +813,8 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
     void finishIfDrained(StreamEpoch epoch)
     {
         IAudioOutput* output{};
+        AudioRouter* router{};
+        AudioTrackId trackId{kInvalidAudioTrackId};
         uint64_t generation{};
         {
             std::lock_guard lock{m_mutex};
@@ -670,9 +822,13 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                 || (m_info.hasVideo() && !m_video.m_drained) || (m_audible && !m_audio.m_drained))
                 return;
             output = m_audible ? m_audioOutput : nullptr;
+            router = m_audible ? m_audioRouter : nullptr;
+            trackId = m_audioTrackId;
             generation = m_audioGeneration;
         }
         if (output && !output->isEofDrained(epoch))
+            return;
+        if (router && trackId != kInvalidAudioTrackId && !router->isTrackEofDrained(trackId, epoch))
             return;
         std::lock_guard lock{m_mutex};
         if (currentLocked(epoch) && m_state == PlayerState::Playing && generation == m_audioGeneration && m_eof && m_frames.empty())
@@ -737,6 +893,22 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         }
     }
 
+    Status syncRouterDecoder()
+    {
+        bool audible{};
+        {
+            std::lock_guard lock{m_mutex};
+            audible = m_audible && m_info.hasAudio();
+        }
+        if (!audible)
+        {
+            m_audioDecoder.close();
+            return Status::Ok();
+        }
+        const int threads{ResourceGovernor::codecThreadCount(m_services->m_activeSessions.load(), false)};
+        return m_audioDecoder.open(m_fileSource->audioStream(), {}, threads);
+    }
+
     void runQuantum()
     {
         const Clock::time_point deadline{Clock::now() + kDecodeQuantumBudgetUs};
@@ -745,6 +917,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         bool flushVideo{};
         bool flushAudio{};
         bool reconfigure{};
+        bool reconfigureVideo{};
         DecodeTier flushTier{};
         MediaInfo info{};
         {
@@ -770,8 +943,9 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
             flushVideo = std::exchange(m_flushVideo, false);
             flushAudio = std::exchange(m_flushAudio, false);
             reconfigure = std::exchange(m_reconfigure, false);
+            reconfigureVideo = std::exchange(m_reconfigureVideo, false);
             flushTier = m_counters.decodeTier;
-            if (reconfigure)
+            if (reconfigure || reconfigureVideo)
                 info = m_info;
         }
         if (!error.ok())
@@ -780,9 +954,32 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
             return;
         }
 
-        if (reconfigure)
+        if (m_audioRouter && (reconfigure || flushAudio))
         {
-            const Status status{openDecoders(info, info.hasAudio() && m_audioOutput)};
+            const Status status{syncRouterDecoder()};
+            if (!status.ok())
+            {
+                fail(status, epoch);
+                return;
+            }
+        }
+        if (reconfigure || reconfigureVideo)
+        {
+            Status status{};
+            {
+                std::lock_guard videoLock{m_videoGate};
+                m_videoDecoder.close();
+                if (reconfigure && !m_audioRouter)
+                    m_audioDecoder.close();
+                else if (flushAudio && !m_audioRouter)
+                    m_audioDecoder.flush();
+                if (!info.hasVideo())
+                {
+                    std::lock_guard lock{m_mutex};
+                    updateHardwareLocked({});
+                }
+                status = openDecoders(info, reconfigure && info.hasAudio() && m_audioOutput);
+            }
             if (!status.ok())
             {
                 fail(status, epoch);
@@ -796,7 +993,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                 m_videoDecoder.flush();
                 m_videoDecoder.setDecodeTier(flushTier);
             }
-            if (flushAudio)
+            if (flushAudio && !m_audioRouter)
                 m_audioDecoder.flush();
         }
         else
@@ -811,13 +1008,15 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                 video = videoReadyLocked();
                 tier = m_counters.decodeTier;
             }
-            if (video)
+            if (video && !m_audioRouter)
                 decodeVideo(epoch, tier);
             for (std::size_t count{}; count < kAudioPacketsPerQuantum && Clock::now() < deadline; ++count)
             {
                 if (!decodeAudio(epoch))
                     break;
             }
+            if (video && m_audioRouter)
+                decodeVideo(epoch, tier);
             finishIfDrained(epoch);
         }
         deliverEvents();
@@ -902,15 +1101,25 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
     std::shared_ptr<IMediaSource> m_source{};
     std::shared_ptr<FFmpegFileSource> m_fileSource{};
     std::shared_ptr<DecodeStrand> m_strand{};
-    DecodeDomain m_domain{DecodeDomain::SoftwareCompute};
+    std::atomic<DecodeDomain> m_domain{DecodeDomain::SoftwareCompute};
+    HwDecodePreference m_hwPreference{HwDecodePreference::Auto};
+    HwDecodeTelemetry m_hwTelemetry{};
+    bool m_hwSlotHeld{false};
+    // Hide waits only for video work to retire its local frame, never for
+    // strand teardown. Acquire this gate before the session mutex.
+    std::mutex m_videoGate{};
     std::atomic<DecodePriority> m_priority{DecodePriority::Normal};
     std::atomic<bool> m_closing{false};
     std::atomic<bool> m_clockEnabled{false};
     std::atomic<uint64_t> m_audioTicks{};
+    double m_lastAudioSyncSec{kInvalidPts};
+    uint64_t m_lastAudioClockSequence{};
     SyncClockSet m_clocks{};
     mutable std::mutex m_mutex{};
     mutable std::recursive_mutex m_controlMutex{};
     IAudioOutput* m_audioOutput{};
+    AudioRouter* m_audioRouter{};
+    AudioTrackId m_audioTrackId{kInvalidAudioTrackId};
     IPlayerObserver* m_observer{};
     std::deque<PlayerEvent> m_events{};
     bool m_delivering{false};
@@ -930,11 +1139,13 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
     bool m_live{false};
     bool m_seekable{false};
     bool m_visible{true};
+    bool m_legacyVideoSink{false};
     bool m_audible{false};
     bool m_counted{true};
     bool m_eof{false};
     bool m_landing{false};
     bool m_reconfigure{false};
+    bool m_reconfigureVideo{false};
     bool m_flushVideo{false};
     bool m_flushAudio{false};
     bool m_waitingForKeyFrame{false};
@@ -1022,6 +1233,10 @@ Status PlaybackSession::openFile(const std::string& url, IAudioOutput* audioOutp
         }
         return m_impl->fail(status, kInvalidEpoch);
     }
+    {
+        std::lock_guard lock{m_impl->m_mutex};
+        m_impl->m_legacyVideoSink = requireOutputs && hasVideoSink;
+    }
     return openWithSource(std::move(source), audioOutput, observer);
 }
 
@@ -1065,6 +1280,8 @@ Status PlaybackSession::openWithSource(std::shared_ptr<IMediaSource> source, IAu
         m_impl->m_fileSource = std::dynamic_pointer_cast<FFmpegFileSource>(source);
         m_impl->m_info = info;
         m_impl->m_observer = observer;
+        m_impl->m_audioRouter = (audioOutput || !m_impl->m_fileSource || !info.hasAudio())
+            ? nullptr : m_impl->m_services->m_audioRouter.get();
         m_impl->m_audible = audioOutput != nullptr;
         m_impl->m_live = capabilities.isLive;
         m_impl->m_seekable = capabilities.seekable;
@@ -1089,6 +1306,7 @@ Status PlaybackSession::openWithSource(std::shared_ptr<IMediaSource> source, IAu
         m_impl->m_flushVideo = false;
         m_impl->m_flushAudio = false;
         m_impl->m_reconfigure = false;
+        m_impl->m_reconfigureVideo = false;
         m_impl->m_legacyResult.reset();
         m_impl->resetTracksLocked();
         const std::size_t routes{m_impl->m_services->m_activeSessions.load()};
@@ -1105,7 +1323,11 @@ Status PlaybackSession::openWithSource(std::shared_ptr<IMediaSource> source, IAu
         m_impl->syncSessionTierLocked();
     }
 
-    Status status{m_impl->openDecoders(info, audioOutput != nullptr)};
+    Status status{};
+    {
+        std::lock_guard videoLock{m_impl->m_videoGate};
+        status = m_impl->openDecoders(info, audioOutput != nullptr);
+    }
     if (!status.ok())
         return m_impl->fail(status, kInitialEpoch);
     if (audioOutput)
@@ -1180,6 +1402,8 @@ Status PlaybackSession::pause()
             return Status::Error(ErrorCode::InvalidArgument, "Session is not playing");
         m_impl->m_clockEnabled = false;
         m_impl->m_clocks.setPaused(true);
+        if (m_impl->m_audioRouter && m_impl->m_audioTrackId != kInvalidAudioTrackId)
+            m_impl->m_audioRouter->setTrackPaused(m_impl->m_audioTrackId, true);
         m_impl->stateLocked(PlayerState::Paused);
         output = m_impl->m_audioOutput;
     }
@@ -1206,6 +1430,9 @@ Status PlaybackSession::resume()
             if (m_impl->m_state != PlayerState::Paused)
                 return Status::Error(ErrorCode::InvalidArgument, "Session is not paused");
             m_impl->m_clocks.setPaused(false);
+            m_impl->m_lastAudioSyncSec = kInvalidPts;
+            if (m_impl->m_audioRouter && m_impl->m_audioTrackId != kInvalidAudioTrackId)
+                m_impl->m_audioRouter->setTrackPaused(m_impl->m_audioTrackId, false);
             m_impl->m_audioBlockedAt.reset();
             m_impl->m_clockEnabled = m_impl->m_audible;
             m_impl->stateLocked(PlayerState::Playing);
@@ -1258,6 +1485,8 @@ void PlaybackSession::Impl::finishClose() noexcept
         std::shared_ptr<IMediaSource> source{};
         std::shared_ptr<FFmpegFileSource> file{};
         IAudioOutput* output{};
+        AudioRouter* router{};
+        AudioTrackId trackId{kInvalidAudioTrackId};
         {
             std::lock_guard lock{m_mutex};
             m_closeOwner = std::this_thread::get_id();
@@ -1271,6 +1500,8 @@ void PlaybackSession::Impl::finishClose() noexcept
             source = m_source;
             file = m_fileSource;
             output = m_audioOutput;
+            router = m_audioRouter;
+            trackId = m_audioTrackId;
         }
         if (output)
             output->abort();
@@ -1302,11 +1533,17 @@ void PlaybackSession::Impl::finishClose() noexcept
             output->close();
             output->setDrainCallback({});
         }
+        if (router && trackId != kInvalidAudioTrackId)
+            router->unregisterTrack(trackId);
         m_videoDecoder.close();
         m_audioDecoder.close();
         {
             std::lock_guard lock{m_mutex};
+            updateHardwareLocked({});
+            m_legacyVideoSink = false;
             m_audioOutput = nullptr;
+            m_audioRouter = nullptr;
+            m_audioTrackId = kInvalidAudioTrackId;
             m_fileSource.reset();
             m_source.reset();
             m_frames.clear();
@@ -1337,6 +1574,7 @@ void PlaybackSession::setVisible(bool visible) noexcept
     std::shared_ptr<FFmpegFileSource> refill{};
     std::optional<double> restoreTarget{};
     {
+        std::lock_guard videoLock{m_impl->m_videoGate};
         std::lock_guard lock{m_impl->m_mutex};
         if (m_impl->m_closing || m_impl->m_visible == visible)
             return;
@@ -1348,6 +1586,9 @@ void PlaybackSession::setVisible(bool visible) noexcept
         m_impl->m_flushVideo = true;
         m_impl->m_waitingForKeyFrame = true;
         m_impl->m_landing = false;
+        if (!visible)
+            m_impl->updateHardwareLocked({});
+        m_impl->m_reconfigureVideo = true;
         m_impl->m_hysteresis = {};
         ResourceMetrics metrics{};
         metrics.visible = visible;
@@ -1386,6 +1627,8 @@ void PlaybackSession::setDecodeTierPolicy(DecodeTierPolicy policy) noexcept
 {
     {
         std::lock_guard lock{m_impl->m_mutex};
+        if (m_impl->m_closing)
+            return;
         m_impl->m_tierPolicy = policy;
         m_impl->m_hysteresis = {};
         ResourceMetrics metrics{};
@@ -1399,22 +1642,55 @@ void PlaybackSession::setDecodeTierPolicy(DecodeTierPolicy policy) noexcept
     m_impl->wake();
 }
 
+void PlaybackSession::setHwDecodePreference(HwDecodePreference preference) noexcept
+{
+    std::lock_guard lock{m_impl->m_mutex};
+    if (m_impl->m_closing)
+        return;
+    m_impl->m_hwPreference = preference;
+    m_impl->m_hwTelemetry.requestedMode = preference;
+}
+
 void PlaybackSession::setAudioAudible(bool audible) noexcept
 {
     std::lock_guard controlLock{m_impl->m_controlMutex};
     IAudioOutput* output{};
+    AudioRouter* router{};
+    AudioTrackId trackId{kInvalidAudioTrackId};
     StreamEpoch epoch{};
     std::shared_ptr<FFmpegFileSource> refill{};
     std::optional<double> restoreTarget{};
     {
         std::lock_guard lock{m_impl->m_mutex};
-        if (!m_impl->m_audioOutput || m_impl->m_audible == audible || m_impl->m_closing)
+        if (!m_impl->m_info.hasAudio() || (!m_impl->m_audioOutput && !m_impl->m_audioRouter)
+            || m_impl->m_audible == audible || m_impl->m_closing)
             return;
-        if (audible && m_impl->fileParkedLocked() && active(m_impl->m_state))
-            restoreTarget = m_impl->m_clocks.masterTimeSec();
         output = m_impl->m_audioOutput;
+        router = m_impl->m_audioRouter;
+        trackId = m_impl->m_audioTrackId;
         epoch = m_impl->m_epoch;
+        if (audible && router)
+        {
+            // Publish the slot and audible state together. The consumer only
+            // starts after the first aligned PCM chunk is in the ring.
+            trackId = router->registerTrack({}, true);
+            if (trackId == kInvalidAudioTrackId)
+                return;
+            router->advanceMinStreamEpoch(trackId, epoch);
+            m_impl->m_audioTrackId = trackId;
+        }
+        else if (!audible && router)
+        {
+            router->setTrackPaused(trackId, true);
+            m_impl->m_audioTrackId = kInvalidAudioTrackId;
+        }
+        // Dormant file routes discarded audio during video read-ahead.
+        // Refill from the current clock instead of playing a future packet.
+        if (audible && active(m_impl->m_state) && m_impl->m_seekable && (router || m_impl->fileParkedLocked()))
+            restoreTarget = m_impl->m_clocks.masterTimeSec();
         ++m_impl->m_audioGeneration;
+        m_impl->m_lastAudioSyncSec = kInvalidPts;
+        m_impl->m_lastAudioClockSequence = 0;
         m_impl->m_audible = audible;
         m_impl->m_clockEnabled = audible && m_impl->m_state == PlayerState::Playing;
         m_impl->m_audio.reset();
@@ -1432,7 +1708,10 @@ void PlaybackSession::setAudioAudible(bool audible) noexcept
     }
     if (!audible)
     {
-        output->flush(epoch);
+        if (output)
+            output->flush(epoch);
+        if (router && trackId != kInvalidAudioTrackId)
+            router->unregisterTrack(trackId);
         std::lock_guard lock{m_impl->m_mutex};
         if (!m_impl->m_audible)
             m_impl->m_counters.audioState = AudioActivationState::Dormant;
@@ -1442,6 +1721,12 @@ void PlaybackSession::setAudioAudible(bool audible) noexcept
     if (refill)
         m_impl->m_services->m_fileDemuxPool.wake(refill);
     m_impl->wake(true);
+}
+
+AudioTrackId PlaybackSession::audioTrackId() const noexcept
+{
+    std::lock_guard lock{m_impl->m_mutex};
+    return m_impl->m_audioTrackId;
 }
 
 Status PlaybackSession::switchStreamProfile(StreamProfile profile)
@@ -1473,6 +1758,54 @@ PolledVideoFrame PlaybackSession::pollDueFrame(double steadyNowSec)
 {
     PolledVideoFrame result{};
     bool wakeDecoder{false};
+    AudioRouter* audioRouter{};
+    AudioTrackId audioTrack{kInvalidAudioTrackId};
+    {
+        std::lock_guard lock{m_impl->m_mutex};
+        audioRouter = m_impl->m_audioRouter;
+        audioTrack = m_impl->m_audioTrackId;
+    }
+    if (audioRouter && audioTrack != kInvalidAudioTrackId && std::isfinite(steadyNowSec))
+    {
+        const AudioClockSnapshot snapshot{audioRouter->readTrackClockSnapshot(audioTrack)};
+        bool refill{};
+        {
+            std::lock_guard lock{m_impl->m_mutex};
+            if (!m_impl->m_closing && m_impl->m_state == PlayerState::Playing && audioTrack == m_impl->m_audioTrackId
+                && snapshot.valid && isValidPts(snapshot.ptsSec) && snapshot.streamEpoch == m_impl->m_epoch
+                && snapshot.sequence != m_impl->m_lastAudioClockSequence)
+            {
+                const double audioCurrent{m_impl->m_clocks.m_audioClock.getTimeSec(steadyNowSec)};
+                const double measuredCurrent{isValidPts(audioCurrent) ? audioCurrent :
+                    m_impl->m_clocks.m_externalClock.getTimeSec(steadyNowSec)};
+                const double current{isValidPts(measuredCurrent) ? measuredCurrent : snapshot.ptsSec};
+                const double difference{snapshot.ptsSec - current};
+                double target{snapshot.ptsSec};
+                if (std::abs(difference) >= kAudioSyncThresholdSec)
+                {
+                    const double elapsed{isValidPts(m_impl->m_lastAudioSyncSec)
+                        ? std::max(0.0, steadyNowSec - m_impl->m_lastAudioSyncSec) : 0.0};
+                    const double step{difference * std::min(1.0, elapsed / kAudioSyncWindowSec)};
+                    target = current + std::clamp(step, -kMaxAudioSyncStepSec, kMaxAudioSyncStepSec);
+                }
+                m_impl->m_clocks.m_audioClock.setPts(target, snapshot.streamEpoch);
+                m_impl->m_lastAudioSyncSec = steadyNowSec;
+                m_impl->m_lastAudioClockSequence = snapshot.sequence;
+                ++m_impl->m_audioTicks;
+                refill = m_impl->m_pendingAudioFrame.has_value() || m_impl->m_audio.m_drained;
+            }
+            else if (audioTrack == m_impl->m_audioTrackId && m_impl->m_pendingAudioFrame
+                     && m_impl->m_counters.audioState == AudioActivationState::WarmingUp)
+            {
+                // A seek can fill the ring with stale chunks. Discarding them
+                // frees space without publishing a new audio clock snapshot.
+                m_impl->m_audioBlockedAt.reset();
+                refill = true;
+            }
+        }
+        if (refill)
+            m_impl->wake();
+    }
     {
         std::lock_guard lock{m_impl->m_mutex};
         const bool validTime{std::isfinite(steadyNowSec)};
@@ -1491,7 +1824,7 @@ PolledVideoFrame PlaybackSession::pollDueFrame(double steadyNowSec)
             // Muted VOD has no audio deadline. Preserve individual PTSs
             // across a short poll stall, then catch up on successive pulls.
             // Live, audio-master and seriously late playback skip as usual.
-            const bool bufferedPlayback{m_impl->m_fileSource && !m_impl->m_audible
+            const bool bufferedPlayback{m_impl->m_fileSource && !m_impl->m_live && !m_impl->m_audible
                 && result.masterClockSec - m_impl->m_frames.front().ptsSec <= kVideoDropLateThresholdSec};
             while (!bufferedPlayback && m_impl->m_frames.size() > 1)
             {
@@ -1534,6 +1867,8 @@ PolledVideoFrame PlaybackSession::pollDueFrame(double steadyNowSec)
     }
     if (wakeDecoder)
         m_impl->wake();
+    if (result.result == FramePollResult::FrameReady)
+        result.gpuFrame = result.frame.gpuFrame;
     return result;
 }
 
@@ -1563,6 +1898,8 @@ void PlaybackSession::addRuntimeStats(EngineRuntimeStats& result) const
     ++result.activeSessions;
     if (m_impl->m_visible)
         ++result.visibleSessions;
+    if (m_impl->m_hwTelemetry.state == HwDecodeState::HwActive)
+        ++result.activeHwSessions;
     result.totalQueuedPacketBytes += m_impl->m_video.m_packets.stats().bytes + m_impl->m_audio.m_packets.stats().bytes;
 }
 
@@ -1580,6 +1917,22 @@ PlaybackSessionStats PlaybackSession::stats() const
     result.queuedDurationUs = video.durationUs + audio.durationUs;
     result.droppedStalePackets += video.droppedStaleEpoch + audio.droppedStaleEpoch;
     result.droppedOverflowPackets = video.droppedOverflow + audio.droppedOverflow;
+    return result;
+}
+
+HwDecodeTelemetry PlaybackSession::hwDecodeTelemetry() const
+{
+    std::lock_guard lock{m_impl->m_mutex};
+    HwDecodeTelemetry result{m_impl->m_hwTelemetry};
+    result.requestedMode = m_impl->m_hwPreference;
+    // Client and queue releases occur after the last decoded frame, even at EOF.
+    if (m_impl->m_services)
+    {
+        const HwDeviceContext& device{*m_impl->m_services->m_hwDevice};
+        result.outstandingLeases = device.outstandingLeases();
+        result.peakActiveHwSessions = device.peakActiveHwSessions();
+        result.rejectedOverCapacity = device.rejectedOverCapacity();
+    }
     return result;
 }
 

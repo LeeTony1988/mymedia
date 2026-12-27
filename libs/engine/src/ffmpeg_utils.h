@@ -57,12 +57,21 @@ struct SwsContextDeleter
     }
 };
 
+struct AVBufferRefDeleter
+{
+    void operator()(AVBufferRef* buffer) const noexcept
+    {
+        av_buffer_unref(&buffer);
+    }
+};
+
 using AVFormatContextPtr = std::unique_ptr<AVFormatContext, AVFormatContextDeleter>;
 using AVCodecContextPtr = std::unique_ptr<AVCodecContext, AVCodecContextDeleter>;
 using AVPacketPtr = std::unique_ptr<AVPacket, AVPacketDeleter>;
 using AVFramePtr = std::shared_ptr<AVFrame>;
 using SwrContextPtr = std::unique_ptr<SwrContext, SwrContextDeleter>;
 using SwsContextPtr = std::unique_ptr<SwsContext, SwsContextDeleter>;
+using AVBufferRefPtr = std::unique_ptr<AVBufferRef, AVBufferRefDeleter>;
 
 struct DemuxPacket
 {

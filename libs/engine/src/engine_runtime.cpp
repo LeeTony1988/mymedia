@@ -136,6 +136,7 @@ EngineRuntimeStats EngineRuntime::stats() const
     }
     for (const std::shared_ptr<PlaybackSession>& session : active)
         session->addRuntimeStats(result);
+    result.activeHwSessions = m_impl->m_state->m_hwDevice->activeHwSessions();
     const DecodeSchedulerStats schedulerStats{m_impl->m_state->m_decodeScheduler.stats()};
     result.swQueueWaitP95Ms = schedulerStats.swQueueWaitP95Ms;
     result.processWorkingSetBytes = ResourceGovernor::processWorkingSetBytes();
@@ -166,5 +167,36 @@ void EngineRuntime::shutdown() noexcept
     m_impl->m_state->m_decodeScheduler.shutdown();
     m_impl->m_state->m_closeDispatcher.shutdown();
     m_impl->m_state->m_legacyAudio.shutdown();
+    if (m_impl->m_state->m_audioRouter)
+        m_impl->m_state->m_audioRouter->stop();
+}
+
+void EngineRuntime::configureHostD3D11Device(void* d3d11Device, void* d3d11Context) noexcept
+{
+    if (!m_impl || !m_impl->m_state)
+        return;
+    std::lock_guard lock{m_impl->m_state->m_mutex};
+    if (m_impl->m_state->m_shutdown)
+        return;
+    m_impl->m_state->m_config.hostD3D11Device = d3d11Device;
+    m_impl->m_state->m_hostD3D11Context = d3d11Context;
+}
+
+AudioRouter* EngineRuntime::audioRouter() noexcept
+{
+    return m_impl && m_impl->m_state ? m_impl->m_state->m_audioRouter.get() : nullptr;
+}
+
+base::Status EngineRuntime::attachAudioDevice(IAudioDevice* device)
+{
+    if (!m_impl || !m_impl->m_state || !m_impl->m_state->m_audioRouter)
+        return base::Status::Error(base::ErrorCode::Aborted, "Engine runtime is unavailable");
+    return m_impl->m_state->m_audioRouter->attachDevice(device);
+}
+
+void EngineRuntime::detachAudioDevice() noexcept
+{
+    if (m_impl && m_impl->m_state && m_impl->m_state->m_audioRouter)
+        m_impl->m_state->m_audioRouter->detachDevice();
 }
 } // namespace mymedia::engine

@@ -15,6 +15,8 @@
 #include <vector>
 #include "decode_scheduler.h"
 #include "file_demux_pool.h"
+#include "hw_device_context.h"
+#include <mymedia/engine/audio_router.h>
 #include "resource_governor.h"
 
 namespace mymedia::engine
@@ -49,10 +51,13 @@ struct EngineRuntimeInternal
         : m_config{config},
           m_fileDemuxPool{std::clamp(config.fileDemuxWorkers, kMinimumFileDemuxWorkers, kMaximumFileDemuxWorkers)},
           m_decodeScheduler{config.hwDecodeWorkers, config.swDecodeWorkers},
-          m_resourceGovernor{config.softMemoryBudgetBytes, config.hardMemoryBudgetBytes}
+          m_resourceGovernor{config.softMemoryBudgetBytes, config.hardMemoryBudgetBytes},
+          m_hwDevice{std::make_shared<HwDeviceContext>(config.maxHwDecodeSessions)},
+          m_audioRouter{std::make_unique<AudioRouter>()}
     {
     }
     EngineRuntimeConfig m_config{};
+    void* m_hostD3D11Context{nullptr};
     mutable std::mutex m_mutex{};
     bool m_shutdown{false};
     std::vector<std::weak_ptr<PlaybackSession>> m_sessions{};
@@ -62,6 +67,8 @@ struct EngineRuntimeInternal
     RuntimeDispatcher m_legacyAudio{};
     RuntimeDispatcher m_closeDispatcher{};
     ResourceGovernor m_resourceGovernor;
+    HwDeviceContextPtr m_hwDevice{};
+    std::unique_ptr<AudioRouter> m_audioRouter{};
     std::atomic<std::size_t> m_activeSessions{0};
     std::atomic<uint64_t> m_nextSessionId{1U};
     static constexpr std::chrono::milliseconds kGovernanceInterval{100};

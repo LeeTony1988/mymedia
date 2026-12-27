@@ -3,7 +3,8 @@
 
 namespace mymedia::engine
 {
-Status Codec::open(const AVStream* stream, int threadCount)
+Status Codec::open(const AVStream* stream, int threadCount, AVBufferRef* hwDevice,
+                   AVPixelFormat (*getFormat)(AVCodecContext*, const AVPixelFormat*), void* opaque)
 {
     m_context.reset();
     m_streamIndex = kInvalidStreamIndex;
@@ -19,6 +20,17 @@ Status Codec::open(const AVStream* stream, int threadCount)
     if (ret < 0)
         return ffError(ErrorCode::OpenFailed, ret);
     context->pkt_timebase = stream->time_base;
+    if (hwDevice)
+    {
+        context->hw_device_ctx = av_buffer_ref(hwDevice);
+        if (!context->hw_device_ctx)
+            return Status::Error(ErrorCode::InternalError, "Hardware device reference failed");
+    }
+    if (getFormat)
+    {
+        context->get_format = getFormat;
+        context->opaque = opaque;
+    }
     context->thread_count = threadCount > 0 ? threadCount : ResourceGovernor::codecThreadCount(1U, false);
     ret = avcodec_open2(context.get(), codec, nullptr);
     if (ret < 0)

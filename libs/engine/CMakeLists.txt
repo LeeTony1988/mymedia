@@ -11,6 +11,7 @@ add_library(mymedia_engine_internal STATIC
     src/resource_governor.cpp
     src/decode_scheduler.cpp
     src/file_demux_pool.cpp
+    src/hw_device_context.cpp
     src/ffmpeg_file_source.cpp)
 set_target_properties(mymedia_engine_internal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MYMEDIA_BUILD_SHARED)
@@ -31,13 +32,15 @@ target_link_libraries(mymedia_engine_internal PUBLIC
     FFMPEG::swresample)
 if(WIN32)
     target_link_libraries(mymedia_engine_internal PUBLIC psapi)
+    target_link_libraries(mymedia_engine_internal PRIVATE d3d11)
 endif()
 
 mymedia_library(engine
     src/video_converter.cpp
     src/player.cpp
     src/engine_runtime.cpp
-    src/playback_session.cpp)
+    src/playback_session.cpp
+    src/audio_router.cpp)
 target_link_libraries(mymedia_engine
     PUBLIC mymedia::base
     PRIVATE mymedia_engine_internal FFMPEG::swscale)

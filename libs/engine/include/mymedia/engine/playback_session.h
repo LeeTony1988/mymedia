@@ -7,6 +7,8 @@
 #include <mymedia/engine/media_source.h>
 #include <mymedia/engine/media_types.h>
 #include <mymedia/engine/video_frame.h>
+#include <mymedia/engine/gpu_interop.h>
+#include <mymedia/engine/audio_router.h>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -38,8 +40,14 @@ struct PolledVideoFrame
 {
     FramePollResult result{FramePollResult::NoChange};
     VideoFrame frame{};
+    GpuVideoFrame gpuFrame{};
     uint64_t droppedInPoll{0};
     double masterClockSec{kInvalidPts};
+
+    bool hasGpuFrame() const noexcept
+    {
+        return gpuFrame.valid();
+    }
 };
 
 class MYMEDIA_ENGINE_API PlaybackSession : public std::enable_shared_from_this<PlaybackSession>
@@ -62,13 +70,16 @@ public:
     void setVisible(bool visible) noexcept;
     void setPriority(DecodePriority priority) noexcept;
     void setDecodeTierPolicy(DecodeTierPolicy policy) noexcept;
+    void setHwDecodePreference(HwDecodePreference preference) noexcept;
     void setAudioAudible(bool audible) noexcept;
+    AudioTrackId audioTrackId() const noexcept;
     base::Status switchStreamProfile(StreamProfile profile);
     PolledVideoFrame pollDueFrame(double steadyNowSec);
     PlayerState state() const noexcept;
     bool isFinished() const noexcept;
     MediaInfo mediaInfo() const;
     PlaybackSessionStats stats() const;
+    HwDecodeTelemetry hwDecodeTelemetry() const;
     base::Status status() const;
 
 private:

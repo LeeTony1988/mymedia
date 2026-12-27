@@ -2,6 +2,7 @@
 #define MYMEDIA_ENGINE_VIDEO_FRAME_H
 
 #include <mymedia/engine/media_types.h>
+#include <mymedia/engine/gpu_interop.h>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -24,10 +25,11 @@ struct VideoFrame
     double durationSec{0};
     StreamEpoch epoch{kInitialEpoch};
     std::shared_ptr<void> owner{};
+    GpuVideoFrame gpuFrame{};
 
     bool valid() const
     {
-        return width > 0 && height > 0 && format != PixelFormat::Unknown && data[0];
+        return gpuFrame.valid() || (width > 0 && height > 0 && format != PixelFormat::Unknown && data[0]);
     }
 };
 
