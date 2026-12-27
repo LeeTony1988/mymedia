@@ -44,6 +44,7 @@ class PlayerController final : public QObject
     Q_PROPERTY(PlaylistModel* playlistModel READ playlistModel CONSTANT)
     Q_PROPERTY(int windowWidth READ windowWidth NOTIFY windowSizeChanged)
     Q_PROPERTY(int windowHeight READ windowHeight NOTIFY windowSizeChanged)
+    Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontFamilyChanged)
 
 public:
     enum class LoopMode
@@ -83,6 +84,8 @@ public:
     PlaylistModel* playlistModel();
     int windowWidth() const;
     int windowHeight() const;
+    QString fontFamily() const;
+    void setFontFamily(const QString& family);
 
     Q_INVOKABLE void attachVideoItem(VideoItem* item);
     Q_INVOKABLE void detachVideoItem(VideoItem* item = nullptr);
@@ -120,6 +123,7 @@ signals:
     void osdSummaryChanged();
     void rhiBackendChanged();
     void windowSizeChanged();
+    void fontFamilyChanged();
     void autoExitRequested();
 
 private:

@@ -10,7 +10,7 @@ Window {
     required property I18nManager i18n
 
     readonly property bool fullscreen: root.visibility === Window.FullScreen
-    readonly property bool popupActive: root.contextOpen || root.toolsOpen || root.shortcutsOpen
+    readonly property bool popupActive: root.contextOpen || root.toolsOpen || root.shortcutsOpen || root.fontSettingsOpen
     readonly property bool playbackKeys: !drawer.editing && !root.popupActive && !files.visible
     readonly property bool stageKeys: root.playbackKeys && stage.activeFocus
     readonly property bool canHide: (root.controller.playing || root.fullscreen)
@@ -21,6 +21,7 @@ Window {
     property bool drawerOpen: false
     property bool toolsOpen: false
     property bool shortcutsOpen: false
+    property bool fontSettingsOpen: false
     property real toolsRight: 0
     property bool controlsVisible: true
     property int normalWidth: Math.max(root.minimumWidth, root.controller.windowWidth)
@@ -90,12 +91,18 @@ Window {
             stage.forceActiveFocus()
     }
 
+    Binding {
+        target: Theme
+        property: "preferredFont"
+        value: root.controller.fontFamily
+    }
+
     TitleBar {
         id: titleBar
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        mediaTitle: root.controller.title
+        mediaTitle: root.controller.playing || root.controller.paused ? root.controller.title : ""
         toolsOpen: root.toolsOpen
         onPointerMoved: root.revealControls()
         onOpenRequested: files.open()
@@ -130,11 +137,9 @@ Window {
     }
     ControlBar {
         id: bar
-        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.left: parent.left
+        anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: Theme.controlBarGap
-        width: Math.min(Theme.controlBarWidth, root.width - Theme.space6 * 2)
-        backdrop: stage
         controller: root.controller
         fullscreen: root.fullscreen
         controlsVisible: root.controlsVisible
@@ -183,6 +188,7 @@ Window {
             controller: root.controller
             i18n: root.i18n
             Component.onCompleted: toolsPopup.open()
+            onFontSettingsRequested: root.fontSettingsOpen = true
             onShortcutsRequested: root.shortcutsOpen = true
             onClosed: root.toolsOpen = false
         }
@@ -196,6 +202,19 @@ Window {
             anchors.centerIn: parent
             Component.onCompleted: shortcutsPopup.open()
             onClosed: root.shortcutsOpen = false
+        }
+    }
+
+    Loader {
+        active: root.fontSettingsOpen
+        asynchronous: true
+        sourceComponent: FontSettingsPopup {
+            id: fontSettings
+            parent: root.contentItem
+            anchors.centerIn: parent
+            controller: root.controller
+            Component.onCompleted: fontSettings.open()
+            onClosed: root.fontSettingsOpen = false
         }
     }
 

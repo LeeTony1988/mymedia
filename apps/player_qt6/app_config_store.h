@@ -13,6 +13,7 @@ struct AppConfig
     static constexpr QSize kMinimumWindowSize{640, 400};
 
     QString language{};
+    QString fontFamily{};
     float volume{kMaxVolume};
     bool muted{false};
     int loopMode{kMinLoopMode};

@@ -6,9 +6,11 @@ import MyMedia.Player
 
 Popup {
     id: popup
+    objectName: "toolsPopup"
     required property PlayerController controller
     required property I18nManager i18n
     signal shortcutsRequested()
+    signal fontSettingsRequested()
 
     implicitWidth: Theme.menuWidth
     implicitHeight: column.implicitHeight + popup.topPadding + popup.bottomPadding
@@ -55,7 +57,7 @@ Popup {
                 id: osd
                 Layout.fillWidth: true
                 nextEntry: language
-                glyph: "\u25F4"
+                icon.source: Theme.iconUrl("stats")
                 text: qsTr("Playback statistics")
                 shortcutHint: "O"
                 activeState: popup.controller.osdVisible
@@ -64,10 +66,22 @@ Popup {
             CinemaMenuItem {
                 id: language
                 Layout.fillWidth: true
-                nextEntry: shortcuts
-                glyph: "\u24B6"
+                nextEntry: fonts
+                icon.source: Theme.iconUrl("language")
                 text: popup.i18n.isChinese ? qsTr("Switch to English") : qsTr("Switch to Chinese")
                 onTriggered: popup.i18n.toggleLanguage()
+            }
+            CinemaMenuItem {
+                id: fonts
+                objectName: "fontSettingsEntry"
+                Layout.fillWidth: true
+                nextEntry: shortcuts
+                icon.source: Theme.iconUrl("font")
+                text: qsTr("Font settings")
+                onTriggered: {
+                    popup.fontSettingsRequested()
+                    popup.close()
+                }
             }
             CinemaMenuSeparator { Layout.fillWidth: true }
             CinemaMenuItem {

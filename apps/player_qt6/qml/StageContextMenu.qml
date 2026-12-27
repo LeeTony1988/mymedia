@@ -78,7 +78,7 @@ Popup {
                 Layout.fillWidth: true
                 nextEntry: stop
                 text: contextMenu.controller.playing ? qsTr("Pause") : qsTr("Play")
-                icon.source: Theme.iconUrl(contextMenu.controller.playing ? "pause" : "play")
+                icon.source: Theme.playbackIcon(contextMenu.controller.playing)
                 shortcutHint: qsTr("Space")
                 enabled: contextMenu.controller.hasMedia && !contextMenu.controller.opening
                 onTriggered: {
@@ -150,7 +150,7 @@ Popup {
                 id: statistics
                 Layout.fillWidth: true
                 nextEntry: shortcuts
-                glyph: "\u25F4"
+                icon.source: Theme.iconUrl("stats")
                 text: qsTr("Playback statistics")
                 shortcutHint: "O"
                 activeState: contextMenu.controller.osdVisible

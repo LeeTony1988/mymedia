@@ -49,11 +49,13 @@ Item {
                                             && stage.width < Theme.welcomeWidth + (osd.width + Theme.space6) * 2
                                             && cardArea.height < Theme.welcomeHeight + (osd.height + Theme.space6) * 2
         anchors.fill: parent
-        anchors.bottomMargin: Theme.controlBarHeight + Theme.controlBarGap
+        anchors.bottomMargin: Theme.controlBarHeight
         anchors.rightMargin: cardArea.besideStats ? osd.width + Theme.space3 : stage.drawerInset
     }
 
     AudioCard {
+        id: audioCard
+        hudVisible: hud.visible
         anchors.centerIn: cardArea
         width: Math.min(Theme.audioWidth, cardArea.maxCardWidth)
         visible: stage.presenting && !stage.controller.hasVideo && stage.controller.hasAudio
@@ -133,12 +135,9 @@ Item {
         width: Math.min(Theme.loadingWidth, cardArea.maxCardWidth)
         height: loadingContent.implicitHeight + Theme.space4 * 2
         radius: Theme.radiusCard
-        gradient: Gradient {
-            GradientStop { position: 0; color: Theme.cardTop }
-            GradientStop { position: 1; color: Theme.cardBottom }
-        }
+        color: Theme.surface
         visible: stage.controller.opening
-        border.color: Theme.lineHover
+        border.color: Theme.line
 
         ColumnLayout {
             id: loadingContent
@@ -212,10 +211,7 @@ Item {
                          errorTitle.implicitHeight + errorText.implicitHeight + errorActions.implicitHeight
                          + Theme.space4 * 2 + Theme.space6 * 2)
         radius: Theme.radiusCard
-        gradient: Gradient {
-            GradientStop { position: 0; color: Theme.cardTop }
-            GradientStop { position: 1; color: Theme.cardBottom }
-        }
+        color: Theme.surface
         border.color: Theme.dangerBorder
 
         ColumnLayout {
@@ -268,7 +264,6 @@ Item {
                     onClicked: stage.controller.retryOpen()
                 }
                 CinemaButton {
-                    cornerRadius: height / 2
                     text: qsTr("Open another file")
                     icon.source: Theme.iconUrl("folder")
                     onClicked: stage.openRequested()
@@ -278,8 +273,9 @@ Item {
     }
 
     PauseHudBadge {
+        id: hud
         anchors.horizontalCenter: cardArea.horizontalCenter
-        anchors.verticalCenter: parent.verticalCenter
+        anchors.verticalCenter: audioCard.visible ? cardArea.verticalCenter : parent.verticalCenter
         stateName: stage.presenting ? stage.controller.stateName : ""
     }
 

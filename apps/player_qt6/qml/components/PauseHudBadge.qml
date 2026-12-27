@@ -1,113 +1,62 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Effects
 import MyMedia.Player
 
-Item {
+Image {
     id: badge
+    objectName: "playbackHudIcon"
     required property string stateName
 
-    implicitWidth: Theme.hudSize
-    implicitHeight: width
-    visible: disc.opacity > Theme.hiddenOpacity
+    source: Theme.playbackIcon(badge.stateName === "Playing")
+    sourceSize.width: Theme.hudIconSize
+    sourceSize.height: Theme.hudIconSize
+    opacity: Theme.hiddenOpacity
+    visible: opacity > Theme.hiddenOpacity
+    scale: Theme.hudStartScale
     state: badge.stateName === "Paused" || badge.stateName === "Playing" ? badge.stateName : ""
 
-    Rectangle {
-        id: ripple
-        anchors.fill: parent
-        radius: width / 2
-        color: Theme.transparent
-        border.width: Theme.hairline
-        border.color: Theme.silver
-        opacity: Theme.hiddenOpacity
-    }
-
-    Rectangle {
-        id: disc
-        anchors.fill: parent
-        radius: width / 2
-        gradient: Gradient {
-            GradientStop { position: 0; color: Theme.hudTop }
-            GradientStop { position: 1; color: Theme.hudBackground }
-        }
-        border.width: Theme.hairline
-        border.color: Theme.hudBorder
-        opacity: Theme.hiddenOpacity
-        scale: Theme.hudStartScale
-
-        Image {
-            anchors.centerIn: parent
-            source: Theme.iconUrl(badge.stateName === "Paused" ? "pause" : "play")
-            sourceSize.width: Theme.iconSizeLg
-            sourceSize.height: Theme.iconSizeLg
-        }
-    }
-
-    component RippleAnimation: ParallelAnimation {
-        id: pulse
-        required property Item ring
-
-        NumberAnimation {
-            target: pulse.ring
-            property: "scale"
-            from: 1
-            to: Theme.rippleScale
-            duration: Theme.animSlowMs
-            easing.type: Easing.OutCubic
-        }
-        NumberAnimation {
-            target: pulse.ring
-            property: "opacity"
-            from: Theme.rippleOpacity
-            to: Theme.hiddenOpacity
-            duration: Theme.animSlowMs
-            easing.type: Easing.OutCubic
-        }
+    layer.enabled: badge.visible && GraphicsInfo.api !== GraphicsInfo.Software
+    layer.effect: MultiEffect {
+        shadowEnabled: true
+        shadowColor: Theme.hudShadow
+        shadowVerticalOffset: Theme.hairline
+        blurMax: Theme.hudShadowBlur
+        shadowBlur: Theme.hudShadowStrength
     }
 
     states: [
         State {
             name: "Paused"
             PropertyChanges {
-                disc.opacity: Theme.fullOpacity
-                disc.scale: 1
+                badge.opacity: Theme.fullOpacity
+                badge.scale: 1
             }
         },
         State {
             name: "Playing"
-            PropertyChanges {
-                disc.scale: Theme.hudEndScale
-            }
+            PropertyChanges { badge.scale: Theme.hudEndScale }
         }
     ]
-
     transitions: [
         Transition {
             to: "Paused"
-            RippleAnimation { ring: ripple }
             NumberAnimation {
-                target: disc
-                property: "scale"
-                from: Theme.hudStartScale
-                duration: Theme.animNormalMs
-                easing.type: Easing.OutCubic
-            }
-            NumberAnimation {
-                target: disc
-                property: "opacity"
-                duration: Theme.animNormalMs
+                target: badge
+                properties: "scale,opacity"
+                duration: Theme.animFastMs
                 easing.type: Easing.OutCubic
             }
         },
         Transition {
             from: "Paused"
             to: "Playing"
-            RippleAnimation { ring: ripple }
             SequentialAnimation {
                 PauseAnimation { duration: Theme.animFastMs }
                 NumberAnimation {
-                    target: disc
+                    target: badge
                     properties: "scale,opacity"
-                    duration: Theme.animSlowMs
+                    duration: Theme.animNormalMs
                     easing.type: Easing.OutCubic
                 }
             }

@@ -11,7 +11,7 @@ Button {
     property bool dangerStyle: false
     property bool activeHighlight: false
     property string tooltipText: ""
-    property real cornerRadius: button.light ? button.height / 2 : Theme.radiusLg
+    property real cornerRadius: Theme.radiusLg
     readonly property bool selected: button.activeHighlight || button.checked
     readonly property color foreground: !button.enabled ? Theme.muted : button.light ? Theme.inkOnLight
                                         : button.hovered || button.selected ? Theme.primary : Theme.silver
@@ -46,20 +46,10 @@ Button {
 
     background: Rectangle {
         radius: button.cornerRadius
-        color: button.selected ? Theme.activeSurface : button.ghost ? Theme.transparent : Theme.control
-        border.width: button.light ? (button.visualFocus ? Theme.focusBorderWidth : Theme.hairline)
-                                   : (button.visualFocus || !button.ghost ? Theme.hairline : 0)
-        border.color: button.visualFocus ? Theme.focusLine : Theme.line
-        Rectangle {
-            anchors.fill: parent
-            visible: button.light && button.enabled
-            radius: button.cornerRadius
-            gradient: Gradient {
-                GradientStop { position: 0; color: Theme.primary }
-                GradientStop { position: 1; color: Theme.silver }
-            }
-            border.color: button.visualFocus ? Theme.inkOnLight : Theme.primary
-        }
+        color: button.light && button.enabled ? Theme.silver : button.selected ? Theme.activeSurface
+               : button.ghost ? Theme.transparent : Theme.control
+        border.width: button.visualFocus ? Theme.focusBorderWidth : button.ghost || button.light ? 0 : Theme.hairline
+        border.color: button.visualFocus ? (button.light ? Theme.inkOnLight : Theme.focusLine) : Theme.line
         Rectangle {
             anchors.fill: parent
             radius: button.cornerRadius

@@ -8,7 +8,6 @@ MenuItem {
     id: entry
 
     required property Item nextEntry
-    property string glyph: ""
     property string shortcutHint: ""
     property bool activeState: false
 
@@ -46,18 +45,9 @@ MenuItem {
         spacing: Theme.space2
         opacity: entry.enabled ? Theme.fullOpacity : Theme.dimOpacity
         Image {
-            visible: entry.glyph.length === 0
             source: entry.icon.source
             sourceSize.width: Theme.iconSizeMd
             sourceSize.height: Theme.iconSizeMd
-        }
-        Text {
-            visible: entry.glyph.length > 0
-            Layout.preferredWidth: Theme.iconSizeMd
-            horizontalAlignment: Text.AlignHCenter
-            text: entry.glyph
-            color: Theme.secondary
-            font.pixelSize: Theme.iconSizeMd
         }
         Text {
             Layout.fillWidth: true
@@ -71,12 +61,11 @@ MenuItem {
             font.features: ({ "tnum": 1 })
             elide: Text.ElideRight
         }
-        Text {
+        Image {
             visible: entry.activeState
-            text: "\u2713"
-            color: Theme.silver
-            font.pixelSize: Theme.fontSizeSm
-            font.bold: true
+            source: Theme.iconUrl("check")
+            sourceSize.width: Theme.iconSizeSm
+            sourceSize.height: Theme.iconSizeSm
         }
         Text {
             visible: entry.shortcutHint.length > 0

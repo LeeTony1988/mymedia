@@ -7,40 +7,24 @@ Rectangle {
     id: card
     required property string title
     required property bool playing
+    required property bool hudVisible
 
     implicitWidth: Theme.audioWidth
     implicitHeight: Theme.audioHeight
     radius: Theme.radiusCard
-    gradient: Gradient {
-        GradientStop { position: 0; color: Theme.cardTop }
-        GradientStop { position: 1; color: Theme.cardBottom }
-    }
+    color: Theme.surface
     border.width: Theme.hairline
-    border.color: Theme.lineHover
+    border.color: Theme.line
 
     ColumnLayout {
         anchors.centerIn: parent
         width: parent.width - Theme.space6 * 2
-        spacing: Theme.space4
-        Rectangle {
-            Layout.alignment: Qt.AlignHCenter
-            implicitWidth: Theme.audioIconSize
-            implicitHeight: Theme.audioIconSize
-            radius: width / 2
-            color: Theme.ghostActive
-            border.width: Theme.hairline
-            border.color: Theme.lineHover
-
-            Image {
-                anchors.centerIn: parent
-                source: Theme.iconUrl("high")
-                sourceSize.width: Theme.space6
-                sourceSize.height: Theme.space6
-            }
-        }
+        spacing: Theme.space2
         Text {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
+            Layout.preferredHeight: Theme.iconSizeLg
+            verticalAlignment: Text.AlignVCenter
             text: card.title
             textFormat: Text.PlainText
             horizontalAlignment: Text.AlignHCenter
@@ -50,6 +34,18 @@ Rectangle {
             font.pixelSize: Theme.fontSizeLg
             font.weight: Font.Medium
             font.features: ({ "tnum": 1 })
+        }
+        Item {
+            Layout.alignment: Qt.AlignHCenter
+            implicitWidth: Theme.hudSize
+            implicitHeight: Theme.hudSize
+            Image {
+                anchors.centerIn: parent
+                visible: !card.hudVisible
+                source: Theme.iconUrl("high")
+                sourceSize.width: Theme.iconSizeLg
+                sourceSize.height: Theme.iconSizeLg
+            }
         }
         Row {
             Layout.alignment: Qt.AlignHCenter

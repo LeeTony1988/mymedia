@@ -15,6 +15,7 @@ TEST(AppConfigStoreTest, SavesAndLoadsAllFieldsAndCreatesDirectory)
     AppConfigStore store{directory};
     AppConfig expected{};
     expected.language = QStringLiteral("zh_CN");
+    expected.fontFamily = QStringLiteral("Test Font");
     expected.volume = 0.42F;
     expected.muted = true;
     expected.loopMode = 2;
@@ -24,6 +25,7 @@ TEST(AppConfigStoreTest, SavesAndLoadsAllFieldsAndCreatesDirectory)
     EXPECT_TRUE(QFile::exists(store.filePath()));
     const AppConfig actual{store.load()};
     EXPECT_EQ(actual.language, expected.language);
+    EXPECT_EQ(actual.fontFamily, expected.fontFamily);
     EXPECT_FLOAT_EQ(actual.volume, expected.volume);
     EXPECT_EQ(actual.muted, expected.muted);
     EXPECT_EQ(actual.loopMode, expected.loopMode);
@@ -38,6 +40,7 @@ TEST(AppConfigStoreTest, HandlesMissingCorruptAndOutOfRangeData)
     const QString directory{root.filePath(QStringLiteral("config"))};
     AppConfigStore missing{directory};
     const AppConfig defaults{missing.load()};
+    EXPECT_TRUE(defaults.fontFamily.isEmpty());
     EXPECT_EQ(defaults.volume, AppConfig::kMaxVolume);
     EXPECT_EQ(defaults.windowSize, AppConfig::kDefaultWindowSize);
 

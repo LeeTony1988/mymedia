@@ -239,10 +239,6 @@ RHI: %14</source>
 <context>
     <name>TitleBar</name>
     <message>
-        <source>MyMedia</source>
-        <translation>MyMedia</translation>
-    </message>
-    <message>
         <source>Open local file</source>
         <translation>打开本地文件</translation>
     </message>
@@ -272,7 +268,42 @@ RHI: %14</source>
     </message>
 </context>
 <context>
+    <name>FontSettingsPopup</name>
+    <message>
+        <source>Font settings</source>
+        <translation>字体设置</translation>
+    </message>
+    <message>
+        <source>System default</source>
+        <translation>跟随系统</translation>
+    </message>
+    <message>
+        <source>Search installed fonts</source>
+        <translation>搜索已安装的字体</translation>
+    </message>
+    <message>
+        <source>No matching fonts</source>
+        <translation>没有匹配的字体</translation>
+    </message>
+    <message>
+        <source>Now playing   MyMedia   01:23 / 45:06</source>
+        <translation>正在播放   MyMedia   01:23 / 45:06</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>取消</translation>
+    </message>
+    <message>
+        <source>Apply</source>
+        <translation>应用</translation>
+    </message>
+</context>
+<context>
     <name>ToolsPopup</name>
+    <message>
+        <source>Font settings</source>
+        <translation>字体设置</translation>
+    </message>
     <message>
         <source>Playback statistics</source>
         <translation>播放统计</translation>
@@ -320,16 +351,8 @@ RHI: %14</source>
         <translation>MyMedia</translation>
     </message>
     <message>
-        <source>A quiet space for video and music</source>
-        <translation>静享影音时光</translation>
-    </message>
-    <message>
-        <source>Drop files here or press</source>
-        <translation>将文件拖到此处，或按</translation>
-    </message>
-    <message>
-        <source>Ctrl+O</source>
-        <translation>Ctrl+O</translation>
+        <source>Drop media here or press Ctrl+O</source>
+        <translation>将媒体拖放到此处，或按 Ctrl+O</translation>
     </message>
     <message>
         <source>Open local file</source>

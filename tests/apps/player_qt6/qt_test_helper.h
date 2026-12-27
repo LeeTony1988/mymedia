@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <memory>
+#include "system_fonts.h"
 
 namespace
 {
@@ -15,6 +16,7 @@ inline QGuiApplication* ensureGuiApplication()
     if (!QCoreApplication::instance())
     {
         qputenv("QT_QPA_PLATFORM", qgetenv("QT_QPA_PLATFORM").isEmpty() ? QByteArray{"offscreen"} : qgetenv("QT_QPA_PLATFORM"));
+        SystemFonts::preparePlatform();
         static int argc{kGuiApplicationArgumentCount};
         static char appName[]{"mymedia_tests"};
         static char* argv[]{appName, nullptr};

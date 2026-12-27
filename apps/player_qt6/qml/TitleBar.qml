@@ -16,7 +16,7 @@ Rectangle {
     signal pointerMoved()
 
     height: Theme.titleBarHeight
-    color: Theme.titleOverlay
+    color: Theme.surface
     visible: bar.hostWindow === null || bar.hostWindow.visibility !== Window.FullScreen
 
     function toggleMaximized(): void {
@@ -50,32 +50,22 @@ Rectangle {
         }
     }
 
-    RowLayout {
-        id: brand
+    Image {
         anchors.left: parent.left
         anchors.leftMargin: Theme.space3
         anchors.verticalCenter: parent.verticalCenter
-        spacing: Theme.space2
-        Image {
-            source: Theme.iconUrl("emblem")
-            sourceSize.width: Theme.iconSizeBar
-            sourceSize.height: Theme.iconSizeBar
-        }
-        Text {
-            text: qsTr("MyMedia")
-            color: Theme.primary
-            font.family: Theme.fontBrand
-            font.pixelSize: Theme.fontSizeBase
-            font.weight: Font.DemiBold
-        }
+        source: Theme.iconUrl("emblem")
+        sourceSize.width: Theme.iconSizeMd
+        sourceSize.height: Theme.iconSizeMd
     }
     Text {
+        objectName: "mediaTitle"
         anchors.centerIn: parent
-        width: Math.max(0, bar.width - 2 * (Math.max(brand.width, actions.width) + Theme.space6))
+        width: Math.max(0, bar.width - 2 * (actions.width + Theme.space6))
         horizontalAlignment: Text.AlignHCenter
         text: bar.mediaTitle
         textFormat: Text.PlainText
-        color: Theme.secondary
+        color: Theme.primary
         font.family: Theme.fontUi
         font.pixelSize: Theme.fontSizeMd
         font.features: ({ "tnum": 1 })

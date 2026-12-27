@@ -45,9 +45,9 @@ FocusScope {
     Rectangle {
         anchors.fill: parent
         radius: Theme.radiusCard
-        color: Theme.overlay
+        color: Theme.surface
         border.width: Theme.hairline
-        border.color: Theme.lineHover
+        border.color: Theme.line
         TapHandler {
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             gesturePolicy: TapHandler.WithinBounds
@@ -75,7 +75,7 @@ FocusScope {
             Rectangle {
                 implicitWidth: countLabel.implicitWidth + Theme.space4
                 implicitHeight: Theme.space5
-                radius: height / 2
+                radius: Theme.radiusMd
                 color: Theme.activeSurface
                 Text {
                     id: countLabel
@@ -195,7 +195,7 @@ FocusScope {
 
                     width: list.width - (scrollbar.visible ? scrollbar.width + Theme.space1 : 0)
                     height: Theme.playlistRowHeight
-                    radius: height / 2
+                    radius: Theme.radiusMd
                     color: entry.current ? Theme.activeSurface : Theme.transparent
                     border.width: Theme.hairline
                     border.color: entry.selected ? Theme.focusLine : Theme.transparent
@@ -273,7 +273,6 @@ FocusScope {
                             icon.height: Theme.iconSizeSm
                             tooltipText: qsTr("Remove from playlist")
                             dangerStyle: true
-                            cornerRadius: height / 2
                             focusPolicy: Qt.NoFocus
                             activeFocusOnTab: false
                             opacity: rowHover.hovered || entry.selected ? Theme.fullOpacity : Theme.dimOpacity

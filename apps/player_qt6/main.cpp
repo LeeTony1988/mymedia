@@ -13,11 +13,13 @@
 #include "cli_options.h"
 #include "i18n_manager.h"
 #include "player_controller.h"
+#include "system_fonts.h"
 
 Q_IMPORT_QML_PLUGIN(MyMediaPlayerPlugin)
 
 int main(int argc, char* argv[])
 {
+    SystemFonts::preparePlatform();
     QGuiApplication app{argc, argv};
     QCoreApplication::setOrganizationName(QStringLiteral("MyMedia"));
     QCoreApplication::setApplicationName(QStringLiteral("MyMedia Player"));

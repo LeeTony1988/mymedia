@@ -1,4 +1,5 @@
 #include "player_controller.h"
+#include "system_fonts.h"
 #include <mymedia/audio_sdl/sdl_audio_output.h>
 #include <mymedia/base/log.h>
 #include <QFileInfo>
@@ -51,6 +52,8 @@ PlayerController::PlayerController(QObject* parent) : PlayerController{nullptr, 
 PlayerController::PlayerController(AppConfigStore* store, I18nManager* i18n, bool autoExit, QObject* parent)
     : QObject{parent}, m_store{store}, m_i18n{i18n}, m_config{store ? store->load() : AppConfig{}}, m_audio{std::make_unique<mymedia::audio_sdl::SdlAudioOutput>()}, m_player{std::make_unique<mymedia::engine::Player>()}, m_autoExit{autoExit}
 {
+    if (!m_config.fontFamily.isEmpty() && !SystemFonts::selectableFamilies().contains(m_config.fontFamily))
+        m_config.fontFamily.clear();
     m_playlist.setPaths(m_config.playlist);
     m_audio->setVolume(m_config.volume);
     m_audio->setMuted(m_config.muted);
@@ -596,6 +599,19 @@ void PlayerController::setOsdVisible(bool value)
     if (value)
         refresh();
     emit osdVisibleChanged();
+}
+
+QString PlayerController::fontFamily() const
+{
+    return m_config.fontFamily;
+}
+
+void PlayerController::setFontFamily(const QString& family)
+{
+    if (family == m_config.fontFamily || (!family.isEmpty() && !SystemFonts::selectableFamilies().contains(family)))
+        return;
+    m_config.fontFamily = family;
+    emit fontFamilyChanged();
 }
 
 void PlayerController::saveWindowSize(int width, int height)

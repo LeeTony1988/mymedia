@@ -7,8 +7,11 @@ Q_IMPORT_QML_PLUGIN(MyMediaPlayerPlugin)
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFontMetrics>
 #include <QProcess>
 #include <QQmlApplicationEngine>
+#include <QQmlProperty>
+#include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrl>
@@ -22,6 +25,7 @@ Q_IMPORT_QML_PLUGIN(MyMediaPlayerPlugin)
 #include "i18n_manager.h"
 #include "player_controller.h"
 #include "qt_test_helper.h"
+#include "system_fonts.h"
 
 #ifndef MYMEDIA_FFMPEG_EXECUTABLE
 #error MYMEDIA_FFMPEG_EXECUTABLE must be defined for player controller tests
@@ -228,9 +232,125 @@ TEST_F(PlayerControllerTest, PersistsControlsAndReportsMissingMediaError)
     EXPECT_EQ(restored.stateName(), QStringLiteral("Error"));
 }
 
+TEST_F(PlayerControllerTest, KeepsTransportCenteredAndPlaybackIconsInSync)
+{
+    AppConfigStore store{m_directory.filePath(QStringLiteral("cfg"))};
+    I18nManager i18n{nullptr};
+    PlayerController controller{&store, &i18n};
+    QQmlApplicationEngine engine{};
+    engine.setInitialProperties({{QStringLiteral("controller"), QVariant::fromValue(&controller)},
+        {QStringLiteral("i18n"), QVariant::fromValue(&i18n)}});
+    engine.loadFromModule(QStringLiteral("MyMedia.Player"), QStringLiteral("Main"));
+    ASSERT_FALSE(engine.rootObjects().isEmpty());
+    QQuickWindow* window{qobject_cast<QQuickWindow*>(engine.rootObjects().constFirst())};
+    ASSERT_NE(window, nullptr);
+    QQuickItem* elapsedTime{window->findChild<QQuickItem*>(QStringLiteral("playbackTime"))};
+    QQuickItem* transport{window->findChild<QQuickItem*>(QStringLiteral("transportControls"))};
+    QQuickItem* options{window->findChild<QQuickItem*>(QStringLiteral("playbackOptions"))};
+    QQuickItem* play{window->findChild<QQuickItem*>(QStringLiteral("btnPlay"))};
+    QQuickItem* hud{window->findChild<QQuickItem*>(QStringLiteral("playbackHudIcon"))};
+    QQuickItem* title{window->findChild<QQuickItem*>(QStringLiteral("mediaTitle"))};
+    ASSERT_NE(elapsedTime, nullptr);
+    ASSERT_NE(transport, nullptr);
+    ASSERT_NE(options, nullptr);
+    ASSERT_NE(play, nullptr);
+    ASSERT_NE(hud, nullptr);
+    ASSERT_NE(title, nullptr);
+    EXPECT_TRUE(title->property("text").toString().isEmpty());
+
+    for (const QSize& size : {AppConfig::kDefaultWindowSize, AppConfig::kMinimumWindowSize})
+    {
+        window->resize(size);
+        ASSERT_TRUE(waitFor([window, size] { return window->contentItem()->size() == size; }));
+        EXPECT_LT(elapsedTime->x() + elapsedTime->width(), transport->x());
+        EXPECT_LT(transport->x() + transport->width(), options->x());
+        EXPECT_EQ(transport->mapToScene(transport->boundingRect().center()).x(), size.width() / 2);
+    }
+    window->hide();
+
+    const auto checkIcons{[play, hud](const QString& file) {
+        const QUrl source{QQmlProperty::read(play, QStringLiteral("icon.source")).toUrl()};
+        EXPECT_EQ(source.fileName(), file);
+        EXPECT_EQ(hud->property("source").toUrl(), source);
+    }};
+    ASSERT_TRUE(controller.openFile(m_audioPath));
+    ASSERT_TRUE(waitFor([&controller] { return controller.playing(); }));
+    EXPECT_EQ(title->property("text").toString(), controller.title());
+    controller.togglePlayPause();
+    ASSERT_TRUE(waitFor([&controller] { return controller.paused(); }));
+    EXPECT_EQ(title->property("text").toString(), controller.title());
+    checkIcons(QStringLiteral("play.svg"));
+    controller.togglePlayPause();
+    ASSERT_TRUE(waitFor([&controller] { return controller.playing(); }));
+    checkIcons(QStringLiteral("pause.svg"));
+    controller.stop();
+    EXPECT_TRUE(title->property("text").toString().isEmpty());
+}
+
+TEST_F(PlayerControllerTest, AppliesInstalledFontAndFallsBackWhenUnavailable)
+{
+    AppConfigStore store{m_directory.filePath(QStringLiteral("cfg"))};
+    AppConfig config{};
+    config.fontFamily = QStringLiteral("Unavailable Font For MyMedia Test");
+    ASSERT_TRUE(store.save(config));
+    I18nManager i18n{nullptr};
+    PlayerController controller{&store, &i18n};
+    EXPECT_TRUE(controller.fontFamily().isEmpty());
+    ASSERT_TRUE(i18n.setLanguage(QStringLiteral("zh")));
+    QQmlApplicationEngine engine{};
+    engine.setInitialProperties({{QStringLiteral("controller"), QVariant::fromValue(&controller)},
+        {QStringLiteral("i18n"), QVariant::fromValue(&i18n)}});
+    engine.loadFromModule(QStringLiteral("MyMedia.Player"), QStringLiteral("Main"));
+    ASSERT_FALSE(engine.rootObjects().isEmpty());
+    QQuickWindow* window{qobject_cast<QQuickWindow*>(engine.rootObjects().constFirst())};
+    ASSERT_NE(window, nullptr);
+    QQuickItem* title{window->findChild<QQuickItem*>(QStringLiteral("mediaTitle"))};
+    ASSERT_NE(title, nullptr);
+    const QFont initialFont{title->property("font").value<QFont>()};
+    EXPECT_TRUE(QFontMetrics{initialFont}.inFont(QLatin1Char('0')));
+    QStringList fonts{SystemFonts::selectableFamilies()};
+    fonts.removeAll(initialFont.family());
+    ASSERT_FALSE(fonts.isEmpty());
+    const QString family{fonts.constFirst()};
+    ASSERT_FALSE(family.trimmed().isEmpty());
+
+    window->setProperty("toolsOpen", true);
+    ASSERT_TRUE(waitFor([window] {
+        QObject* tools{window->findChild<QObject*>(QStringLiteral("toolsPopup"))};
+        return tools && tools->property("opened").toBool();
+    }));
+    QObject* entry{window->findChild<QObject*>(QStringLiteral("fontSettingsEntry"))};
+    ASSERT_NE(entry, nullptr);
+    ASSERT_TRUE(QMetaObject::invokeMethod(entry, "triggered"));
+    ASSERT_TRUE(waitFor([window] {
+        QObject* settings{window->findChild<QObject*>(QStringLiteral("fontSettingsPopup"))};
+        return settings && settings->property("opened").toBool();
+    }));
+    EXPECT_FALSE(window->property("toolsOpen").toBool());
+    QObject* search{window->findChild<QObject*>(QStringLiteral("fontSearch"))};
+    QObject* apply{window->findChild<QObject*>(QStringLiteral("applyFont"))};
+    ASSERT_NE(search, nullptr);
+    ASSERT_NE(apply, nullptr);
+    search->setProperty("text", family);
+    ASSERT_TRUE(QMetaObject::invokeMethod(search, "accepted"));
+    EXPECT_TRUE(controller.fontFamily().isEmpty());
+    ASSERT_TRUE(QMetaObject::invokeMethod(apply, "clicked"));
+    EXPECT_EQ(controller.fontFamily(), family);
+    EXPECT_EQ(title->property("font").value<QFont>().family(), family);
+    QQuickItem* timeRow{window->findChild<QQuickItem*>(QStringLiteral("playbackTime"))};
+    ASSERT_NE(timeRow, nullptr);
+    ASSERT_FALSE(timeRow->childItems().isEmpty());
+    EXPECT_EQ(timeRow->childItems().constFirst()->property("font").value<QFont>().family(), family);
+    controller.shutdown();
+    EXPECT_EQ(store.load().fontFamily, family);
+    PlayerController restored{&store, &i18n};
+    EXPECT_EQ(restored.fontFamily(), family);
+    restored.setFontFamily({});
+    EXPECT_TRUE(restored.fontFamily().isEmpty());
+}
+
 TEST_F(PlayerControllerTest, LoadsQmlModuleWithoutWarnings)
 {
-    qputenv("QT_QPA_FONTDIR", QByteArray{"C:/Windows/Fonts"});
     qputenv("QSG_RHI_BACKEND", QByteArray{"software"});
     AppConfigStore store{m_directory.filePath(QStringLiteral("cfg"))};
     I18nManager i18n{nullptr};

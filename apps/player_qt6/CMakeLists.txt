@@ -8,6 +8,7 @@ qt_add_library(mymedia_player_qt6_core STATIC
     i18n_manager.cpp i18n_manager.h
     player_controller.cpp player_controller.h
     playlist_model.cpp playlist_model.h
+    system_fonts.cpp system_fonts.h
     video_geometry.cpp video_geometry.h
     video_item.cpp video_item.h
 )
@@ -36,6 +37,7 @@ qt_add_qml_module(mymedia_player_qt6_core
         qml/ControlBar.qml
         qml/PlaylistDrawer.qml
         qml/ToolsPopup.qml
+        qml/FontSettingsPopup.qml
         qml/ShortcutsPopup.qml
         qml/StageContextMenu.qml
         qml/ResizeHandles.qml
@@ -50,13 +52,16 @@ qt_add_qml_module(mymedia_player_qt6_core
         qml/components/OsdPanel.qml
     RESOURCES
         resources/imgs/add.svg
+        resources/imgs/check.svg
         resources/imgs/close.svg
         resources/imgs/emblem.svg
         resources/imgs/exit.svg
         resources/imgs/folder.svg
+        resources/imgs/font.svg
         resources/imgs/fullscreen.svg
         resources/imgs/high.svg
         resources/imgs/keyboard.svg
+        resources/imgs/language.svg
         resources/imgs/loop.svg
         resources/imgs/low.svg
         resources/imgs/maximize.svg
@@ -69,6 +74,7 @@ qt_add_qml_module(mymedia_player_qt6_core
         resources/imgs/playlist.svg
         resources/imgs/prev.svg
         resources/imgs/restore.svg
+        resources/imgs/stats.svg
         resources/imgs/stop.svg
         resources/imgs/trash.svg
 )

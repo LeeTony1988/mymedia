@@ -44,6 +44,7 @@ AppConfig AppConfigStore::load() const
     const QJsonObject object{document.object()};
     AppConfig config{};
     config.language = object.value("language").toString();
+    config.fontFamily = object.value("fontFamily").toString();
     config.volume = static_cast<float>(object.value("volume").toDouble(config.volume));
     config.muted = object.value("muted").toBool(config.muted);
     config.loopMode = object.value("loopMode").toInt(config.loopMode);
@@ -62,7 +63,10 @@ bool AppConfigStore::save(const AppConfig& config) const
         return false;
     const AppConfig safe{sanitized(config)};
     const QJsonObject object{
-        {"language", safe.language}, {"volume", safe.volume}, {"muted", safe.muted}, {"loopMode", safe.loopMode}, {"width", safe.windowSize.width()}, {"height", safe.windowSize.height()}, {"playlist", QJsonArray::fromStringList(safe.playlist)}};
+        {"language", safe.language}, {"fontFamily", safe.fontFamily},
+        {"volume", safe.volume}, {"muted", safe.muted}, {"loopMode", safe.loopMode},
+        {"width", safe.windowSize.width()}, {"height", safe.windowSize.height()},
+        {"playlist", QJsonArray::fromStringList(safe.playlist)}};
     QSaveFile file{filePath()};
     if (!file.open(QIODevice::WriteOnly))
         return false;
