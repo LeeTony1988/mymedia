@@ -1,0 +1,49 @@
+#ifndef MYMEDIA_ENGINE_FFMPEG_FILE_SOURCE_H
+#define MYMEDIA_ENGINE_FFMPEG_FILE_SOURCE_H
+
+#include <mymedia/engine/media_source.h>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include "demuxer.h"
+
+namespace mymedia::engine
+{
+inline constexpr std::size_t kFileDemuxBatchSize{6};
+
+class FFmpegFileSource final : public IMediaSource
+{
+public:
+    FFmpegFileSource() = default;
+    ~FFmpegFileSource() override;
+
+    base::Status open(const std::string& url);
+    SourceCapabilities capabilities() const noexcept override;
+    MediaInfo mediaInfo() const override;
+    base::Status attachSink(IMediaPacketSink* sink, StreamEpoch initialEpoch) override;
+    void detachSink() noexcept override;
+    base::Status pullBatch(std::size_t maxPackets, StreamEpoch epoch, bool& reachedEof) override;
+    base::Status requestSeek(double targetSec, SeekMode mode, StreamEpoch newEpoch) override;
+    base::Status switchProfile(StreamProfile profile, StreamEpoch newEpoch) override;
+    void setDemandActive(bool active) noexcept override;
+    bool demandActive() const noexcept;
+    StreamEpoch currentEpoch() const noexcept;
+    const AVStream* videoStream() const;
+    const AVStream* audioStream() const;
+    void cancel() noexcept override;
+
+private:
+    mutable std::mutex m_mutex{};
+    Demuxer m_demuxer{};
+    std::optional<MediaPacket> m_pendingPacket{};
+    IMediaPacketSink* m_sink{nullptr};
+    std::atomic<StreamEpoch> m_epoch{kInitialEpoch};
+    std::atomic<bool> m_demandActive{true};
+    std::atomic<bool> m_cancelled{false};
+    MediaInfo m_info{};
+};
+} // namespace mymedia::engine
+
+#endif // MYMEDIA_ENGINE_FFMPEG_FILE_SOURCE_H

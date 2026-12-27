@@ -13,13 +13,26 @@ void VideoDecoder::close()
     m_frameDuration = 0;
 }
 
-Status VideoDecoder::open(const AVStream* stream, double fps)
+Status VideoDecoder::open(const AVStream* stream, double fps, int threadCount)
 {
     close();
     if (stream && stream->codecpar && stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
         return Status::Error(ErrorCode::InvalidArgument, "Expected a video stream");
     m_frameDuration = fps > 0 ? 1 / fps : 0;
-    return m_codec.open(stream);
+    return m_codec.open(stream, threadCount);
+}
+
+void VideoDecoder::setDecodeTier(DecodeTier tier)
+{
+    if (!m_codec.m_context)
+        return;
+    switch (tier)
+    {
+    case DecodeTier::Full: m_codec.m_context->skip_frame = AVDISCARD_DEFAULT; break;
+    case DecodeTier::DropNonRef: m_codec.m_context->skip_frame = AVDISCARD_NONREF; break;
+    case DecodeTier::KeyFrameOnly: m_codec.m_context->skip_frame = AVDISCARD_NONKEY; break;
+    case DecodeTier::Suspended: m_codec.m_context->skip_frame = AVDISCARD_ALL; break;
+    }
 }
 
 Status VideoDecoder::sendPacket(const AVPacket* packet)

@@ -1,8 +1,9 @@
 #include "codec.h"
+#include "resource_governor.h"
 
 namespace mymedia::engine
 {
-Status Codec::open(const AVStream* stream)
+Status Codec::open(const AVStream* stream, int threadCount)
 {
     m_context.reset();
     m_streamIndex = kInvalidStreamIndex;
@@ -18,6 +19,7 @@ Status Codec::open(const AVStream* stream)
     if (ret < 0)
         return ffError(ErrorCode::OpenFailed, ret);
     context->pkt_timebase = stream->time_base;
+    context->thread_count = threadCount > 0 ? threadCount : ResourceGovernor::codecThreadCount(1U, false);
     ret = avcodec_open2(context.get(), codec, nullptr);
     if (ret < 0)
         return ffError(ErrorCode::OpenFailed, ret);

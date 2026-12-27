@@ -11,7 +11,7 @@ struct Codec
     AVCodecContextPtr m_context{};
     int m_streamIndex{kInvalidStreamIndex};
 
-    Status open(const AVStream* stream);
+    Status open(const AVStream* stream, int threadCount = 0);
     Status send(const AVPacket* packet);
     void flush();
 };
