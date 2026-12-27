@@ -20,6 +20,9 @@ struct SeekRequest
     SeekMode m_mode{SeekMode::Accurate};
 };
 
+/**
+ * @brief 	某代次对应的执行计划, 下游需根据执行计划中的状态运行
+ */
 struct EpochPlan
 {
     StreamEpoch m_epoch{kInitialEpoch};
@@ -29,12 +32,16 @@ struct EpochPlan
     bool m_previewPending{false};
 };
 
+/**
+ * @brief 	由 PlayerControler::requestSetPaused() 处理暂停请求后生成,
+ *          而后 pipeline 根据 transition 执行暂停处理
+ */
 struct PauseTransition
 {
-    base::Status m_status{};
-    bool m_changed{false};
-    bool m_triggeredReplay{false};
-    bool m_paused{false};
+    base::Status m_status{};        // 记录本次暂停请求处理状态是否为OK或失败
+    bool m_changed{false};          // 是否实际发生了 Playing ↔ Paused 状态切换
+    bool m_triggeredReplay{false};  // 记录本次暂停请求是否在 EndOfFile 状态下触发了 replay
+    bool m_paused{false};           // 记录本次暂停请求是否真的暂停, true 暂停; false 不暂停
 };
 
 struct SeekCommitResult
@@ -92,6 +99,11 @@ public:
 
 private:
     bool interruptedLocked(StreamEpoch epoch) const;
+
+    /**
+     * @brief 	当前是否有未完成的 seek 操作
+     * @return 	true - 有 seek 尚未完成; false - 没有
+     */
     bool hasOutstandingSeekLocked() const;
     void postSeekLocked(double targetSec, SeekMode mode);
     void enqueueStateLocked();
@@ -110,13 +122,14 @@ private:
     bool m_hasAudio{false};
     bool m_stopRequested{false};
     bool m_startNotified{false};
-    bool m_wantPlaying{false};
+    bool m_wantPlaying{false};                      // 用户最新的意图, true 表示想播放; false 表示想停止播放
     bool m_paused{false};
     bool m_videoEof{false};
     bool m_audioEof{false};
 
-    StreamEpoch m_activeEpoch{kInvalidEpoch};
-    StreamEpoch m_requestedEpoch{kInitialEpoch};
+    StreamEpoch m_activeEpoch{kInvalidEpoch};       // 当前正式生效的代次号
+    StreamEpoch m_requestedEpoch{kInitialEpoch};    // Demux 已接手、正在切往的目标代次。表示在途
+                                                    // 在 Phase 1 到 Phase 2 提交前， 恒有 m_requestedEpoch > m_activeEpoch
     EpochPlan m_epochPlan{};
     bool m_epochPresentedFirstFrame{false};
     bool m_postingSeek{false};

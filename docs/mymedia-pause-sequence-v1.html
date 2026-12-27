@@ -1,0 +1,1305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>mymedia 暂停机制完整时序图</title>
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background, #ffffff);
+    color: var(--foreground, #171717);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 0 12px 0;
+    border-bottom: 1px solid var(--border, #e5e7eb);
+  }
+
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tab-btn {
+    appearance: none;
+    border: 1px solid var(--border, #e5e7eb);
+    background: var(--secondary, #f4f4f5);
+    color: var(--secondary-foreground, #27272a);
+    border-radius: var(--radius, 6px);
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .tab-btn:hover {
+    background: var(--accent, #e4e4e7);
+    color: var(--accent-foreground, #18181b);
+  }
+
+  .tab-btn.active {
+    background: var(--primary, #18181b);
+    color: var(--primary-foreground, #fafafa);
+    border-color: var(--primary, #18181b);
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--muted-foreground, #71717a);
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .legend-line {
+    width: 18px;
+    height: 2px;
+    display: inline-block;
+  }
+
+  .legend-line.sync {
+    background: var(--chart-1, #2563eb);
+  }
+
+  .legend-line.async {
+    border-top: 2px dashed var(--chart-2, #16a34a);
+    height: 0;
+  }
+
+  .legend-line.backpressure {
+    border-top: 2px dotted var(--chart-4, #9333ea);
+    height: 0;
+  }
+
+  .legend-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    display: inline-block;
+    border: 1px solid var(--chart-3, #d97706);
+    background: color-mix(in srgb, var(--chart-3, #d97706) 16%, transparent);
+  }
+
+  .scenario-desc {
+    margin: 10px 0 10px 0;
+    padding: 10px 14px;
+    border-radius: var(--radius, 8px);
+    background: var(--muted, #f4f4f5);
+    color: var(--foreground, #171717);
+    font-size: 12px;
+    border: 1px solid var(--border, #e5e7eb);
+  }
+
+  .scenario-desc strong {
+    font-weight: 600;
+  }
+
+  .scenario-desc code {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--card, #ffffff);
+    border: 1px solid var(--border, #e5e7eb);
+  }
+
+  .diagram-scroll {
+    width: 100%;
+    overflow-x: auto;
+    padding-bottom: 6px;
+  }
+
+  .diagram-svg {
+    display: block;
+    width: 100%;
+    min-width: 820px;
+    height: auto;
+    user-select: none;
+  }
+
+  .step-group {
+    transition: opacity 0.15s ease;
+    cursor: default;
+  }
+
+  .diagram-svg.has-hover .step-group {
+    opacity: 0.42;
+  }
+
+  .diagram-svg.has-hover .step-group.hovered {
+    opacity: 1;
+  }
+
+  .step-badge {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .actor-title {
+    font-size: 12px;
+    font-weight: 600;
+    fill: var(--card-foreground, #171717);
+  }
+
+  .actor-sub {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 10px;
+    fill: var(--muted-foreground, #71717a);
+  }
+
+  .msg-label {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 11px;
+    font-weight: 500;
+    fill: var(--foreground, #171717);
+  }
+
+  .msg-note {
+    font-size: 10.5px;
+    fill: var(--muted-foreground, #71717a);
+  }
+
+  .block-tag {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .block-title {
+    font-size: 11px;
+    font-weight: 600;
+    fill: var(--foreground, #171717);
+  }
+
+  .note-text {
+    font-size: 11px;
+    fill: var(--foreground, #171717);
+  }
+
+  .note-mono {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 10.5px;
+    fill: var(--foreground, #171717);
+  }
+
+  .inspector {
+    margin-top: 8px;
+    padding: 10px 14px;
+    border-radius: var(--radius, 8px);
+    background: var(--card, #ffffff);
+    border: 1px solid var(--border, #e5e7eb);
+    font-size: 12px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-height: 40px;
+  }
+
+  .inspector-tag {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--secondary, #f4f4f5);
+    color: var(--secondary-foreground, #27272a);
+    white-space: nowrap;
+  }
+
+  .inspector-body {
+    color: var(--foreground, #171717);
+  }
+
+  .inspector-body code {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--muted, #f4f4f5);
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="tabs" id="tabs"></div>
+    <div class="legend">
+      <span class="legend-item"><span class="legend-line sync"></span>同步调用</span>
+      <span class="legend-item"><span class="legend-line async"></span>返回 / 唤醒 / 回调</span>
+      <span class="legend-item"><span class="legend-line backpressure"></span>队列背压传递</span>
+      <span class="legend-item"><span class="legend-dot"></span>锁 / 并发块</span>
+    </div>
+  </div>
+
+  <div class="scenario-desc" id="scenarioDesc"></div>
+
+  <div class="diagram-scroll">
+    <svg id="diagramSvg" class="diagram-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+  </div>
+
+  <div class="inspector" id="inspector">
+    <span class="inspector-tag">提示</span>
+    <span class="inspector-body">鼠标悬停任意时序步骤，可高亮该交互并查看对应源码细节与线程行为。</span>
+  </div>
+
+<script>
+(function () {
+  const NS = "http://www.w3.org/2000/svg";
+
+  function el(tag, attrs, text) {
+    const node = document.createElementNS(NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, String(v));
+      }
+    }
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  const SCENARIOS = [
+    {
+      id: "pause-resume",
+      label: "1. 暂停与恢复主流程",
+      desc: "<strong>主路径（Playing ↔ Paused）</strong>：<code>PlayerControl</code> 持锁完成状态迁移并通过 <code>m_controlCv.notify_all()</code> 唤醒渲染线程；释锁后 <code>PlayerPipeline</code> 依次收敛时钟、暂停/恢复 SDL 音频设备；解码与解封装线程靠有界队列背压自然停下/恢复。",
+      actors: [
+        { id: "caller", title: "Caller / UI", sub: "Player::pause/resume", tone: 1 },
+        { id: "pipeline", title: "PlayerPipeline", sub: "setPaused()", tone: 1 },
+        { id: "control", title: "PlayerControl", sub: "m_controlMutex + Cv", tone: 3 },
+        { id: "clock", title: "SyncClockSet", sub: "Audio + External", tone: 2 },
+        { id: "audio", title: "SdlAudioOutput", sub: "SDL 回调 + m_slots", tone: 5 },
+        { id: "present", title: "presentThread", sub: "视频渲染线程", tone: 2 },
+        { id: "upstream", title: "decode & demux", sub: "解码/解封装线程", tone: 4 }
+      ],
+      items: [
+        {
+          type: "section",
+          tag: "PHASE A",
+          title: "暂停流程：Player::pause() → setPaused(true)",
+          tone: 1
+        },
+        {
+          type: "msg",
+          step: "1",
+          from: "caller",
+          to: "pipeline",
+          style: "sync",
+          label: "setPaused(true)",
+          sub: "UI / 控制线程入口",
+          detail: "<code>Player::pause()</code> 直接转发到 <code>PlayerPipeline::setPaused(true)</code>，整个过程在调用者线程执行。"
+        },
+        {
+          type: "msg",
+          step: "2",
+          from: "pipeline",
+          to: "control",
+          style: "sync",
+          label: "requestSetPaused(true)",
+          sub: "进入控制面决策",
+          detail: "加锁 <code>m_controlMutex</code>：校验状态为 <code>Playing</code>，设置 <code>m_wantPlaying=false</code>、<code>m_paused=true</code>、<code>m_state=Paused</code>，按需计算 <code>m_previewPending</code> 并入队 <code>StateChanged</code>。"
+        },
+        {
+          type: "block",
+          tag: "LOCK",
+          title: "m_controlMutex 内原子改态 + 广播唤醒，释锁后派发 StateChanged 给 Observer",
+          fromActor: "control",
+          toActor: "present",
+          tone: 3,
+          inner: [
+            {
+              type: "msg",
+              step: "3",
+              from: "control",
+              to: "present",
+              style: "async",
+              label: "m_controlCv.notify_all()",
+              sub: "立刻打断 waitForSlice(≤10ms)",
+              detail: "若 <code>presentThread</code> 正在 <code>waitForSlice()</code> 等 PTS 到点，<code>m_paused</code> 变为 true 会立刻满足谓词并提前醒来，不会等满 10ms 切片。"
+            },
+            {
+              type: "self",
+              step: "4",
+              actor: "present",
+              style: "block",
+              label: "命中 isPausedOrEof() → waitWhilePaused()",
+              sub: "保留当前帧不渲染不丢弃，挂起在 m_controlCv",
+              detail: "渲染线程进入 <code>waitWhilePaused(epoch)</code>（即 <code>waitForPresentation</code>），等待 <code>!m_paused || m_previewPending || interrupted</code>；已经 pop 出的帧继续握在手里等待恢复。"
+            }
+          ]
+        },
+        {
+          type: "msg",
+          step: "5",
+          from: "control",
+          to: "pipeline",
+          style: "async",
+          label: "return PauseTransition{Ok, changed=true, replay=false, paused=true}",
+          sub: "此时已释放 m_controlMutex（避免持锁调设备）",
+          detail: "释锁前已完成 <code>drainEvents()</code> 通知观察者；<code>PauseTransition</code> 将状态变更结果安全传出给数据面。"
+        },
+        {
+          type: "msg",
+          step: "6",
+          from: "pipeline",
+          to: "clock",
+          style: "sync",
+          label: "syncClockPause(true) → setPaused(true)",
+          sub: "冻结 m_pausedPts = runningTimeSec()，屏蔽 setPts()",
+          detail: "循环执行 <code>m_clocks.setPaused(p)</code> 并回读 <code>m_control.isPausedOrEof()</code> 直到两者一致。冻结期间音频回调即使滞后上报 <code>setPts</code> 也会被 <code>if (m_paused) return</code> 忽略。"
+        },
+        {
+          type: "msg",
+          step: "7",
+          from: "pipeline",
+          to: "audio",
+          style: "sync",
+          label: "m_audioOutput->setPaused(true)",
+          sub: "m_paused=true; SDL_PauseAudioDevice(dev, 1)",
+          detail: "先在 <code>m_mutex</code> 内设 <code>m_paused=true</code>，再调 <code>SDL_PauseAudioDevice(device, 1)</code>。若此时恰好有在途音频回调，<code>fill()</code> 检测到 <code>m_paused</code> 直接输出静音并返回。"
+        },
+        {
+          type: "block",
+          tag: "BACKPRESSURE",
+          title: "上游线程无需显式感知暂停：缓冲区填满后自然阻塞在 push",
+          fromActor: "audio",
+          toActor: "upstream",
+          tone: 4,
+          inner: [
+            {
+              type: "msg",
+              step: "8a",
+              from: "present",
+              to: "upstream",
+              style: "backpressure",
+              label: "m_videoFrames(6) 满 → m_videoPackets(32) 满",
+              sub: "decodeVideo 阻塞在 push → demux 阻塞",
+              detail: "渲染停止消费后，视频帧队列很快攒满 6 帧预解码缓存，接着视频包队列满 32 个，<code>decodeVideo</code> 与 <code>demux</code> 自动挂起，不消耗 CPU。"
+            },
+            {
+              type: "msg",
+              step: "8b",
+              from: "audio",
+              to: "upstream",
+              style: "backpressure",
+              label: "SdlAudioOutput m_slots 满 → m_audioPackets(64) 满",
+              sub: "decodeAudio 阻塞在 pushFrame() → demux 阻塞",
+              detail: "音频设备暂停后不再消费 <code>m_slots</code> 环形缓冲，<code>decodeAudio</code> 阻塞在 <code>m_changed.wait(...)</code>，进而背压 <code>m_audioPackets</code>。"
+            }
+          ]
+        },
+        {
+          type: "section",
+          tag: "PHASE B",
+          title: "恢复流程：Player::resume() → setPaused(false)",
+          tone: 2
+        },
+        {
+          type: "msg",
+          step: "9",
+          from: "caller",
+          to: "pipeline",
+          style: "sync",
+          label: "setPaused(false)",
+          sub: "用户点击继续播放",
+          detail: "若当前为 <code>Paused</code> 状态则走正常恢复；若当前为 <code>EndOfFile</code> 则改走「场景 3：EOF Replay」。"
+        },
+        {
+          type: "msg",
+          step: "10",
+          from: "pipeline",
+          to: "control",
+          style: "sync",
+          label: "requestSetPaused(false)",
+          sub: "m_wantPlaying=true, m_paused=false, state=Playing",
+          detail: "持锁切换回 <code>Playing</code>，清除 <code>m_previewPending</code>，入队 <code>StateChanged</code>，并调用 <code>m_controlCv.notify_all()</code>。"
+        },
+        {
+          type: "msg",
+          step: "11",
+          from: "control",
+          to: "present",
+          style: "async",
+          label: "m_controlCv.notify_all() 唤醒渲染线程",
+          sub: "离开 waitWhilePaused()，重新计算 delay",
+          detail: "<code>presentThread</code> 醒来后进入下一轮 sync 循环，基于恢复后的主时钟重新计算 <code>delay = pts - masterTimeSec()</code>，无缝显示之前暂存的那一帧。"
+        },
+        {
+          type: "msg",
+          step: "12",
+          from: "pipeline",
+          to: "clock",
+          style: "sync",
+          label: "syncClockPause(false) → setPaused(false)",
+          sub: "m_pts = m_pausedPts; m_anchor = Clock::now()",
+          detail: "主时钟从暂停瞬间冻结的 <code>m_pausedPts</code> 重新锚定当前墙上时间，消除整个暂停期间的时间差，避免恢复时画面快进或丢帧。"
+        },
+        {
+          type: "msg",
+          step: "13",
+          from: "pipeline",
+          to: "audio",
+          style: "sync",
+          label: "m_audioOutput->setPaused(false)",
+          sub: "m_paused=false; SDL_PauseAudioDevice(dev, 0)",
+          detail: "SDL 音频设备立刻恢复拉取预存的 PCM 槽位，回调通过 <code>m_changed.notify_all()</code> 唤醒 <code>decodeAudio</code>，并通过 <code>onClockUpdate</code> 持续校准 <code>m_audioClock</code>。"
+        },
+        {
+          type: "msg",
+          step: "14",
+          from: "audio",
+          to: "clock",
+          style: "async",
+          label: "onClockUpdate(pts, epoch) → m_audioClock.setPts()",
+          sub: "恢复音画同步主时钟驱动",
+          detail: "SDL 回调按 <code>endPts - (length + written) / bytesPerSec</code> 估算正在发声的准确时间并更新音频时钟；视频渲染与上游队列同步解除背压，恢复全速流水线。"
+        }
+      ]
+    },
+    {
+      id: "seek-preview-race",
+      label: "2. 暂停态 Seek 预览与竞态收敛",
+      desc: "<strong>暂停态 Seek + 并发 Resume 竞态</strong>：在暂停时执行 Seek，<code>PlayerControl</code> 会置位 <code>m_previewPending=true</code> 放行 1 帧预览；渲染线程重锚时钟后会调用 <code>syncClockPause(true)</code>，专门解决与并发 <code>resume()</code> 交错覆盖时钟的问题。",
+      actors: [
+        { id: "caller", title: "Caller / UI", sub: "seek() & resume()", tone: 1 },
+        { id: "demux", title: "demuxThread", sub: "performSeek()", tone: 4 },
+        { id: "control", title: "PlayerControl", sub: "EpochPlan / Cv", tone: 3 },
+        { id: "clock", title: "SyncClockSet", sub: "Audio + External", tone: 2 },
+        { id: "audio", title: "SdlAudioOutput", sub: "flush / setPaused", tone: 5 },
+        { id: "present", title: "presentThread", sub: "presentEpoch()", tone: 2 }
+      ],
+      items: [
+        {
+          type: "section",
+          tag: "STEP 1",
+          title: "暂停状态下发起 Seek，提交新 Epoch 并武装 m_previewPending",
+          tone: 4
+        },
+        {
+          type: "msg",
+          step: "1",
+          from: "caller",
+          to: "control",
+          style: "sync",
+          label: "seek(targetSec) → requestSeek() + wakeDemux()",
+          sub: "保持 m_wantPlaying = false（仍想暂停）",
+          detail: "<code>requestSeek</code> 登记 <code>m_pendingSeek</code> 并唤醒 <code>demuxThread</code>，暂停意图 <code>m_wantPlaying=false</code> 保持不变。"
+        },
+        {
+          type: "block",
+          tag: "LOOP",
+          title: "performSeek 提交循环：防止配置设备期间用户突然点击 Resume",
+          fromActor: "demux",
+          toActor: "audio",
+          tone: 3,
+          inner: [
+            {
+              type: "msg",
+              step: "2",
+              from: "demux",
+              to: "clock",
+              style: "sync",
+              label: "resetForEpoch(newEpoch, targetSec, targetPaused=true)",
+              sub: "按暂停态初始化新代次时钟",
+              detail: "先清空音频时钟、将外部时钟锚定到 <code>targetSec</code> 且 <code>m_paused=true</code>。"
+            },
+            {
+              type: "msg",
+              step: "3",
+              from: "demux",
+              to: "audio",
+              style: "sync",
+              label: "setPaused(targetPaused=true)",
+              sub: "确保音频设备维持暂停",
+              detail: "因为 Phase 1 已 <code>flush(newEpoch)</code>，此处同步音频设备的目标暂停态。"
+            },
+            {
+              type: "msg",
+              step: "4",
+              from: "demux",
+              to: "control",
+              style: "sync",
+              label: "tryCommitSeekEpoch(req, newEpoch, configuredPaused=true)",
+              sub: "若期间 m_wantPlaying 变了则 committed=false 重试！",
+              detail: "关键一致性校验：若 <code>!m_wantPlaying != configuredPaused</code>，拒绝提交并返回最新 <code>targetPaused</code> 让 <code>demux</code> 重配时钟和音频设备；一致时提交 <code>m_activeEpoch</code>，并设置 <code>m_epochPlan.m_previewPending = wantPaused && m_hasVideo (true)</code>。"
+            }
+          ]
+        },
+        {
+          type: "msg",
+          step: "5",
+          from: "demux",
+          to: "present",
+          style: "async",
+          label: "releasePhase2(newEpoch) 放行所有工作线程",
+          sub: "presentThread 拿到新 EpochPlan(previewPending=true)",
+          detail: "<code>presentThread</code> 离开 <code>enterNextEpoch</code> 后进入 <code>presentEpoch(plan)</code>，虽然 <code>m_paused==true</code>，但因为 <code>m_previewPending==true</code>，<code>waitForPresentation()</code> 放行取帧。"
+        },
+        {
+          type: "section",
+          tag: "STEP 2",
+          title: "首帧预览与并发 Resume 交错时的 syncClockPause 收敛",
+          tone: 3
+        },
+        {
+          type: "msg",
+          step: "6",
+          from: "present",
+          to: "control",
+          style: "sync",
+          label: "consumePreviewPending(newEpoch) → true",
+          sub: "原子清零 m_previewPending = false",
+          detail: "拿到目标位置首帧后，<code>presentThread</code> 在锁内将 <code>m_previewPending</code> 消费掉并释放 <code>m_controlMutex</code>。"
+        },
+        {
+          type: "block",
+          tag: "RACE",
+          title: "并发竞态窗口：用户恰好在 consumePreviewPending 之后、resetForEpoch 之前点 Resume！",
+          fromActor: "caller",
+          toActor: "present",
+          tone: 1,
+          inner: [
+            {
+              type: "msg",
+              step: "7",
+              from: "caller",
+              to: "control",
+              style: "sync",
+              label: "resume() → requestSetPaused(false)",
+              sub: "m_paused=false, state=Playing",
+              detail: "控制线程将 <code>PlayerControl</code> 切回播放态。"
+            },
+            {
+              type: "msg",
+              step: "8",
+              from: "caller",
+              to: "clock",
+              style: "sync",
+              label: "syncClockPause(false) → m_clocks.setPaused(false)",
+              sub: "时钟刚恢复运行",
+              detail: "此时控制线程已把时钟设为运行态并准备继续播放。"
+            },
+            {
+              type: "msg",
+              step: "9",
+              from: "present",
+              to: "clock",
+              style: "sync",
+              label: "m_clocks.resetForEpoch(newEpoch, pts, true)",
+              sub: "⚠ 危险：把刚恢复的时钟覆盖回了 paused=true！",
+              detail: "如果没有下一步 <code>syncClockPause(true)</code>，这里会导致状态机是 <code>Playing</code> 而主时钟永久卡在 <code>paused=true</code>，后续画面全部冻住！"
+            },
+            {
+              type: "msg",
+              step: "10",
+              from: "present",
+              to: "control",
+              style: "sync",
+              label: "syncClockPause(true)：回读 isPausedOrEof() → false",
+              sub: "检测到期望状态(false) != 刚写入的(true)",
+              detail: "<code>syncClockPause</code> 发现最新状态已是播放态，进入下一轮 <code>for(;;)</code>。"
+            },
+            {
+              type: "msg",
+              step: "11",
+              from: "present",
+              to: "clock",
+              style: "sync",
+              label: "m_clocks.setPaused(false) → 收敛退出",
+              sub: "时钟与控制面最终一致！",
+              detail: "再次确认 <code>isPausedOrEof() == false</code> 后返回，随后渲染该首帧并触发 <code>notifySeekCompleted</code>；若未发生并发 Resume，则保持 <code>paused=true</code>，下一轮循环挂起在 <code>waitForPresentation</code>。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      id: "eof-replay",
+      label: "3. EOF 重播与暂停期 EOF 保护",
+      desc: "<strong>两个容易忽略的边界机制</strong>：(A) 暂停时若解码线程提前把文件尾部全部塞进音频缓冲，<code>SdlAudioOutput::setEof</code> 与 <code>PlayerControl::markTrackEof</code> 双重兜底防止误报 EOF；(B) 已进入 <code>EndOfFile</code> 后点击恢复播放，通过 <code>PauseTransition::m_triggeredReplay</code> 转译成一次回到起点的 Seek。",
+      actors: [
+        { id: "caller", title: "Caller / UI", sub: "resume()", tone: 1 },
+        { id: "pipeline", title: "PlayerPipeline", sub: "setPaused / markTrackEof", tone: 1 },
+        { id: "control", title: "PlayerControl", sub: "State / Cv", tone: 3 },
+        { id: "audio", title: "SdlAudioOutput", sub: "setEof() 排空等待", tone: 5 },
+        { id: "workers", title: "decodeAudio / present", sub: "音视频尾帧结束", tone: 2 },
+        { id: "demux", title: "demuxThread", sub: "waitOrTakeDemuxSeek", tone: 4 }
+      ],
+      items: [
+        {
+          type: "section",
+          tag: "CASE A",
+          title: "暂停期间到达文件尾部：防止在 Paused 状态提前误报 EndOfFile",
+          tone: 5
+        },
+        {
+          type: "msg",
+          step: "1",
+          from: "workers",
+          to: "audio",
+          style: "sync",
+          label: "decodeAudio: m_audioOutput->setEof(epoch)",
+          sub: "等待 (!m_count && !m_pendingPeriods)",
+          detail: "若文件尾部很短，暂停时音频解码器可能已把最后几帧全部推入 <code>m_slots</code>。由于 SDL 设备处于暂停，缓冲不会被播完，<code>setEof()</code> 会阻塞在此直到恢复播放并播空（或被 seek/abort 打断）。"
+        },
+        {
+          type: "msg",
+          step: "2",
+          from: "workers",
+          to: "control",
+          style: "sync",
+          label: "markTrackEof(isVideo, epoch)",
+          sub: "当 m_videoEof && m_audioEof 同时为 true 时",
+          detail: "即使某个自定义音频后端未在 <code>setEof</code> 阻塞，<code>PlayerControl::markTrackEof</code> 在切换为 <code>EndOfFile</code> 前仍有第二道保险。"
+        },
+        {
+          type: "self",
+          step: "3",
+          actor: "control",
+          style: "block",
+          label: "m_controlCv.wait(!m_paused || interrupted)",
+          sub: "若仍处于暂停态，阻塞在此不切 EndOfFile",
+          detail: "代码注释：<code>A paused output may buffer the entire audio tail before playback resumes.</code> 只有恢复播放后（<code>!m_paused</code>）才会真正切入 <code>EndOfFile</code>，并把时钟置为 paused、派发 <code>StateChanged(EndOfFile)</code>。"
+        },
+        {
+          type: "section",
+          tag: "CASE B",
+          title: "EndOfFile 状态下按下恢复播放（setPaused(false)）→ 触发 Replay",
+          tone: 2
+        },
+        {
+          type: "msg",
+          step: "4",
+          from: "caller",
+          to: "pipeline",
+          style: "sync",
+          label: "resume() → setPaused(false)",
+          sub: "当前 m_state == PlayerState::EndOfFile",
+          detail: "播完后用户再次点击播放按钮。"
+        },
+        {
+          type: "msg",
+          step: "5",
+          from: "pipeline",
+          to: "control",
+          style: "sync",
+          label: "requestSetPaused(false)",
+          sub: "设置 m_wantPlaying = true",
+          detail: "命中 <code>if (!paused && m_state == PlayerState::EndOfFile)</code> 分支。"
+        },
+        {
+          type: "block",
+          tag: "ALT",
+          title: "分支判断：是否存在在途 Seek（hasOutstandingSeekLocked()）",
+          fromActor: "pipeline",
+          toActor: "demux",
+          tone: 3,
+          inner: [
+            {
+              type: "msg",
+              step: "6a",
+              from: "control",
+              to: "pipeline",
+              style: "async",
+              label: "[无在途 Seek] postSeekLocked(startSec) → return {changed=false, triggeredReplay=true}",
+              sub: "投递回到媒体起点的精准 Seek",
+              detail: "设置 <code>m_pendingSeek = {++m_seekSeq, startSec, Accurate}</code> 且 <code>m_postingSeek=true</code>，返回 <code>m_triggeredReplay=true</code>。"
+            },
+            {
+              type: "msg",
+              step: "7a",
+              from: "pipeline",
+              to: "demux",
+              style: "sync",
+              label: "wakeDemux() → beginFlush(queues) + finishSeekPosting()",
+              sub: "清零 m_postingSeek 并 notify_all 唤醒阻塞在 EOF 的 demux",
+              detail: "<code>demuxThread</code> 从 <code>waitOrTakeDemuxSeek(localEpoch, reachedEof=true)</code> 醒来，执行 <code>performSeek(startSec)</code>；因 <code>m_wantPlaying==true</code>，新代次直接以 <code>Playing</code> 启动。"
+            },
+            {
+              type: "msg",
+              step: "6b",
+              from: "control",
+              to: "pipeline",
+              style: "async",
+              label: "[已有在途 Seek] notify_all() → return {changed=false, triggeredReplay=false}",
+              sub: "不覆盖在途 Seek，仅把意图改成想播放",
+              detail: "例如用户刚在 EOF 拖了进度条还没提交，紧接着按播放：<code>performSeek</code> 的 <code>tryCommitSeekEpoch</code> 会看到 <code>m_wantPlaying==true</code>，直接把这次 Seek 提交为 <code>Playing</code> 态，不会错误跳回起点。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      id: "full-overview",
+      label: "4. 全景状态与线程协作总览",
+      desc: "<strong>一图看全</strong>：整合 <code>PlayerPipeline::setPaused</code> 的全部分支决策（非法/幂等/EOF Replay/正常切态）以及 4 条工作线程 + 音频回调线程在暂停时的协同机制。",
+      actors: [
+        { id: "caller", title: "Caller", sub: "pause / resume", tone: 1 },
+        { id: "pipeline", title: "PlayerPipeline", sub: "调度层", tone: 1 },
+        { id: "control", title: "PlayerControl", sub: "状态机 + Cv", tone: 3 },
+        { id: "clock", title: "SyncClockSet", sub: "主时钟", tone: 2 },
+        { id: "audio", title: "IAudioOutput", sub: "音频设备线程", tone: 5 },
+        { id: "present", title: "presentThread", sub: "渲染线程", tone: 2 },
+        { id: "workers", title: "decode / demux", sub: "3 条上游线程", tone: 4 }
+      ],
+      items: [
+        {
+          type: "msg",
+          step: "1",
+          from: "caller",
+          to: "pipeline",
+          style: "sync",
+          label: "setPaused(paused)",
+          sub: "统一入口",
+          detail: "<code>Player::pause()</code> 传 <code>true</code>，<code>Player::resume()</code> 传 <code>false</code>。"
+        },
+        {
+          type: "msg",
+          step: "2",
+          from: "pipeline",
+          to: "control",
+          style: "sync",
+          label: "PauseTransition t = requestSetPaused(paused)",
+          sub: "持 m_controlMutex 做唯一状态决策",
+          detail: "所有状态合法性、幂等性、EOF 重播和 <code>m_previewPending</code> 计算都收敛在此处，释锁前仅入队事件，释锁后 <code>drainEvents()</code>。"
+        },
+        {
+          type: "block",
+          tag: "ALT",
+          title: "按 PauseTransition 字段分流执行（此时均不持有 m_controlMutex）",
+          fromActor: "pipeline",
+          toActor: "workers",
+          tone: 3,
+          inner: [
+            {
+              type: "self",
+              step: "A",
+              actor: "pipeline",
+              style: "block",
+              label: "[!t.m_status.ok()] 直接返回错误",
+              sub: "Idle / Opened / Stopped / Error 不可暂停",
+              detail: "无任何副作用。"
+            },
+            {
+              type: "msg",
+              step: "B",
+              from: "pipeline",
+              to: "workers",
+              style: "sync",
+              label: "[t.m_triggeredReplay] wakeDemux() → demux 执行 Replay Seek",
+              sub: "EOF + resume 且无在途 Seek",
+              detail: "中断 packet 队列并置 <code>m_postingSeek=false</code>，唤醒 <code>demux</code> 从 <code>startSec</code> 开启新代次播放。"
+            },
+            {
+              type: "self",
+              step: "C",
+              actor: "pipeline",
+              style: "block",
+              label: "[!t.m_changed] 直接返回 Ok（幂等 / EOF 已有在途 Seek）",
+              sub: "跳过重复的时钟与音频设备调用",
+              detail: "若 EOF 时已有在途 Seek，<code>m_wantPlaying=true</code> 已写入，等待 <code>tryCommitSeekEpoch</code> 生效即可。"
+            },
+            {
+              type: "msg",
+              step: "D1",
+              from: "control",
+              to: "present",
+              style: "async",
+              label: "[t.m_changed] m_controlCv.notify_all()",
+              sub: "暂停→阻塞在 waitForPresentation/waitWhilePaused；恢复→唤醒续播",
+              detail: "渲染线程是唯一直接挂在 <code>m_controlCv</code> 上响应 <code>m_paused</code> 的内部线程。"
+            },
+            {
+              type: "msg",
+              step: "D2",
+              from: "pipeline",
+              to: "clock",
+              style: "sync",
+              label: "[t.m_changed] syncClockPause(t.m_paused)",
+              sub: "循环 setPaused() + 回读 isPausedOrEof() 直到一致",
+              detail: "消除与暂停态 Seek 预览 <code>resetForEpoch(..., true)</code> 及并发切态的时钟竞态。"
+            },
+            {
+              type: "msg",
+              step: "D3",
+              from: "pipeline",
+              to: "audio",
+              style: "sync",
+              label: "[t.m_changed] m_audioOutput->setPaused(t.m_paused)",
+              sub: "停/启 SDL 音频设备回调线程",
+              detail: "暂停时停回调、保缓冲；恢复时续播缓冲并恢复 <code>onClockUpdate</code>。"
+            },
+            {
+              type: "msg",
+              step: "D4",
+              from: "present",
+              to: "workers",
+              style: "backpressure",
+              label: "有界队列背压自动联动（m_videoFrames / m_slots / packets）",
+              sub: "暂停时攒满缓冲自动休眠；恢复后瞬间零延迟出帧",
+              detail: "<code>decodeVideo</code>、<code>decodeAudio</code>、<code>demux</code> 全部通过阻塞队列容量上限自然停/启，逻辑极简且恢复无卡顿。"
+            }
+          ]
+        }
+      ]
+    }
+  ];
+
+  const TONE_VARS = {
+    1: "var(--chart-1, #2563eb)",
+    2: "var(--chart-2, #16a34a)",
+    3: "var(--chart-3, #d97706)",
+    4: "var(--chart-4, #9333ea)",
+    5: "var(--chart-5, #dc2626)"
+  };
+
+  function renderScenario(scenario) {
+    document.getElementById("scenarioDesc").innerHTML = scenario.desc;
+    const svg = document.getElementById("diagramSvg");
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+    const actors = scenario.actors;
+    const count = actors.length;
+    const padX = 24;
+    const colW = Math.max(132, Math.floor(960 / count));
+    const totalW = padX * 2 + colW * count;
+    const actorX = {};
+    actors.forEach((a, i) => {
+      actorX[a.id] = padX + colW * i + colW / 2;
+    });
+
+    const headerY = 14;
+    const headerH = 48;
+    const startY = headerY + headerH + 22;
+
+    // Defs for arrowheads
+    const defs = el("defs");
+    function addMarker(id, color, open) {
+      const m = el("marker", {
+        id,
+        viewBox: "0 0 10 10",
+        refX: "9",
+        refY: "5",
+        markerWidth: "7",
+        markerHeight: "7",
+        orient: "auto-start-reverse"
+      });
+      if (open) {
+        m.appendChild(el("path", {
+          d: "M 1 1.5 L 9 5 L 1 8.5",
+          fill: "none",
+          stroke: color,
+          "stroke-width": "1.6",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round"
+        }));
+      } else {
+        m.appendChild(el("path", {
+          d: "M 1 1.5 L 9 5 L 1 8.5 Z",
+          fill: color
+        }));
+      }
+      defs.appendChild(m);
+    }
+    addMarker("arrow-sync", TONE_VARS[1], false);
+    addMarker("arrow-async", TONE_VARS[2], true);
+    addMarker("arrow-bp", TONE_VARS[4], true);
+    svg.appendChild(defs);
+
+    const bgLayer = el("g");
+    const lifelineLayer = el("g");
+    const contentLayer = el("g");
+    const headerLayer = el("g");
+    svg.appendChild(bgLayer);
+    svg.appendChild(lifelineLayer);
+    svg.appendChild(contentLayer);
+    svg.appendChild(headerLayer);
+
+    // Measure layout first
+    let y = startY;
+    const rowGap = 52;
+    const selfGap = 56;
+    const secGap = 40;
+
+    function measureText(node) {
+      try {
+        return node.getComputedTextLength();
+      } catch (_) {
+        return (node.textContent || "").length * 7.5;
+      }
+    }
+
+    function layoutItems(items, targetLayer) {
+      for (const item of items) {
+        if (item.type === "section") {
+          y += 6;
+          const tone = TONE_VARS[item.tone || 1];
+          const barY = y;
+          const barH = 26;
+          bgLayer.appendChild(el("rect", {
+            x: 12,
+            y: barY,
+            width: totalW - 24,
+            height: barH,
+            rx: 5,
+            fill: `color-mix(in srgb, ${tone} 11%, var(--card, #ffffff))`,
+            stroke: `color-mix(in srgb, ${tone} 35%, var(--border, #e5e7eb))`,
+            "stroke-width": 1
+          }));
+          bgLayer.appendChild(el("rect", {
+            x: 12,
+            y: barY,
+            width: 66,
+            height: barH,
+            rx: 5,
+            fill: tone
+          }));
+          const tagTxt = el("text", {
+            x: 45,
+            y: barY + 17,
+            "text-anchor": "middle",
+            class: "block-tag",
+            fill: "#ffffff"
+          }, item.tag);
+          bgLayer.appendChild(tagTxt);
+          const titleTxt = el("text", {
+            x: 88,
+            y: barY + 17,
+            class: "block-title"
+          }, item.title);
+          bgLayer.appendChild(titleTxt);
+          y += barH + 22;
+        } else if (item.type === "block") {
+          const tone = TONE_VARS[item.tone || 3];
+          const x1 = Math.min(actorX[item.fromActor], actorX[item.toActor]) - colW * 0.45;
+          const x2 = Math.max(actorX[item.fromActor], actorX[item.toActor]) + colW * 0.45;
+          let bx = Math.max(14, x1);
+          let br = Math.min(totalW - 14, x2);
+          const topY = y - 6;
+          y += 28;
+          layoutItems(item.inner, targetLayer);
+          const botY = y - 8;
+
+          const tagW = Math.max(54, item.tag.length * 7.5 + 16);
+          const titleNode = el("text", {
+            x: bx + tagW + 8,
+            y: topY + 14,
+            class: "block-title"
+          }, item.title);
+          bgLayer.appendChild(titleNode);
+          const titleLen = measureText(titleNode);
+          const neededW = tagW + 18 + titleLen;
+          if (br - bx < neededW) {
+            br = Math.min(totalW - 14, Math.max(br, bx + neededW));
+            if (br - bx < neededW) {
+              bx = Math.max(14, br - neededW);
+            }
+          }
+          titleNode.setAttribute("x", String(bx + tagW + 8));
+
+          const rect = el("rect", {
+            x: bx,
+            y: topY,
+            width: br - bx,
+            height: botY - topY,
+            rx: 6,
+            fill: `color-mix(in srgb, ${tone} 6%, transparent)`,
+            stroke: tone,
+            "stroke-width": 1.2,
+            "stroke-dasharray": "5 3"
+          });
+          bgLayer.insertBefore(rect, titleNode);
+
+          const tagRect = el("rect", {
+            x: bx,
+            y: topY,
+            width: tagW,
+            height: 20,
+            rx: 4,
+            fill: tone
+          });
+          bgLayer.insertBefore(tagRect, titleNode);
+          const tagText = el("text", {
+            x: bx + tagW / 2,
+            y: topY + 13.5,
+            "text-anchor": "middle",
+            class: "block-tag",
+            fill: "#ffffff"
+          }, item.tag);
+          bgLayer.insertBefore(tagText, titleNode);
+          y += 14;
+        } else if (item.type === "msg") {
+          const g = el("g", { class: "step-group" });
+          const x1 = actorX[item.from];
+          const x2 = actorX[item.to];
+          const midX = (x1 + x2) / 2;
+          const dir = x2 >= x1 ? 1 : -1;
+          const lineY = y + 14;
+
+          let color = TONE_VARS[1];
+          let dash = "";
+          let marker = "url(#arrow-sync)";
+          if (item.style === "async") {
+            color = TONE_VARS[2];
+            dash = "6 4";
+            marker = "url(#arrow-async)";
+          } else if (item.style === "backpressure") {
+            color = TONE_VARS[4];
+            dash = "3 3";
+            marker = "url(#arrow-bp)";
+          }
+
+          g.appendChild(el("rect", {
+            x: Math.min(x1, x2) - 18,
+            y: y - 12,
+            width: Math.abs(x2 - x1) + 36,
+            height: 48,
+            fill: "transparent"
+          }));
+
+          g.appendChild(el("rect", {
+            x: x1 - 3.5,
+            y: lineY - 7,
+            width: 7,
+            height: 14,
+            rx: 2,
+            fill: color,
+            opacity: 0.25
+          }));
+          g.appendChild(el("rect", {
+            x: x2 - 3.5,
+            y: lineY - 7,
+            width: 7,
+            height: 14,
+            rx: 2,
+            fill: color,
+            opacity: 0.45
+          }));
+
+          const lineAttrs = {
+            x1: x1 + dir * 4,
+            y1: lineY,
+            x2: x2 - dir * 5,
+            y2: lineY,
+            stroke: color,
+            "stroke-width": 1.8,
+            "marker-end": marker
+          };
+          if (dash) lineAttrs["stroke-dasharray"] = dash;
+          g.appendChild(el("line", lineAttrs));
+
+          targetLayer.appendChild(g);
+
+          const labelText = `[${item.step}] ${item.label}`;
+          const labelNode = el("text", {
+            x: midX,
+            y: lineY - 8,
+            "text-anchor": "middle",
+            class: "msg-label"
+          }, labelText);
+          g.appendChild(labelNode);
+          const lblW = Math.min(totalW - 28, Math.ceil(measureText(labelNode)) + 14);
+          const labelX = Math.max(lblW / 2 + 14, Math.min(totalW - lblW / 2 - 14, midX));
+          labelNode.setAttribute("x", String(labelX));
+          g.insertBefore(el("rect", {
+            x: labelX - lblW / 2,
+            y: lineY - 21,
+            width: lblW,
+            height: 17,
+            rx: 3,
+            fill: "var(--background, #ffffff)",
+            opacity: 0.94
+          }), labelNode);
+
+          if (item.sub) {
+            const subNode = el("text", {
+              x: midX,
+              y: lineY + 15,
+              "text-anchor": "middle",
+              class: "msg-note"
+            }, item.sub);
+            g.appendChild(subNode);
+            const subW = Math.min(totalW - 28, Math.ceil(measureText(subNode)) + 14);
+            const subX = Math.max(subW / 2 + 14, Math.min(totalW - subW / 2 - 14, midX));
+            subNode.setAttribute("x", String(subX));
+            g.insertBefore(el("rect", {
+              x: subX - subW / 2,
+              y: lineY + 4,
+              width: subW,
+              height: 15,
+              rx: 3,
+              fill: "var(--background, #ffffff)",
+              opacity: 0.9
+            }), subNode);
+          }
+
+          bindHover(g, item);
+          y += rowGap;
+        } else if (item.type === "self") {
+          const g = el("g", { class: "step-group" });
+          targetLayer.appendChild(g);
+
+          const ax = actorX[item.actor];
+          const by = y - 2;
+          const bh = 40;
+          const tone = TONE_VARS[3];
+
+          const mainNode = el("text", {
+            x: ax,
+            y: by + 16,
+            "text-anchor": "middle",
+            class: "note-mono"
+          }, `[${item.step}] ${item.label}`);
+          g.appendChild(mainNode);
+
+          let subNode = null;
+          let maxW = measureText(mainNode);
+          if (item.sub) {
+            subNode = el("text", {
+              x: ax,
+              y: by + 32,
+              "text-anchor": "middle",
+              class: "msg-note"
+            }, item.sub);
+            g.appendChild(subNode);
+            maxW = Math.max(maxW, measureText(subNode));
+          }
+
+          const boxW = Math.min(totalW - 36, Math.max(200, Math.ceil(maxW) + 28));
+          const bx = Math.max(18, Math.min(totalW - boxW - 18, ax - boxW / 2));
+          const cx = bx + boxW / 2;
+          mainNode.setAttribute("x", String(cx));
+          if (subNode) subNode.setAttribute("x", String(cx));
+
+          g.insertBefore(el("rect", {
+            x: bx,
+            y: by,
+            width: boxW,
+            height: bh,
+            rx: 6,
+            fill: "var(--card, #ffffff)",
+            stroke: tone,
+            "stroke-width": 1.3
+          }), mainNode);
+
+          bindHover(g, item);
+          y += selfGap;
+        }
+      }
+    }
+
+    function bindHover(group, item) {
+      group.addEventListener("mouseenter", () => {
+        svg.classList.add("has-hover");
+        group.classList.add("hovered");
+        const ins = document.getElementById("inspector");
+        ins.innerHTML = `<span class="inspector-tag">步骤 ${item.step}</span><span class="inspector-body">${item.detail}</span>`;
+      });
+      group.addEventListener("mouseleave", () => {
+        svg.classList.remove("has-hover");
+        group.classList.remove("hovered");
+      });
+    }
+
+    layoutItems(scenario.items, contentLayer);
+
+    const footerY = y + 6;
+    const totalH = footerY + headerH + 14;
+    svg.setAttribute("viewBox", `0 0 ${totalW} ${totalH}`);
+
+    // Draw actor headers, lifelines, and bottom mirrors
+    actors.forEach((a) => {
+      const cx = actorX[a.id];
+      const boxW = colW - 14;
+      const tone = TONE_VARS[a.tone || 1];
+
+      lifelineLayer.appendChild(el("line", {
+        x1: cx,
+        y1: headerY + headerH,
+        x2: cx,
+        y2: footerY,
+        stroke: "var(--border, #d4d4d8)",
+        "stroke-width": 1.4,
+        "stroke-dasharray": "4 4"
+      }));
+
+      function drawActorBox(topY) {
+        headerLayer.appendChild(el("rect", {
+          x: cx - boxW / 2,
+          y: topY,
+          width: boxW,
+          height: headerH,
+          rx: 7,
+          fill: "var(--card, #ffffff)",
+          stroke: "var(--border, #d4d4d8)",
+          "stroke-width": 1.2
+        }));
+        headerLayer.appendChild(el("rect", {
+          x: cx - boxW / 2,
+          y: topY,
+          width: boxW,
+          height: 4,
+          rx: 2,
+          fill: tone
+        }));
+        headerLayer.appendChild(el("text", {
+          x: cx,
+          y: topY + 23,
+          "text-anchor": "middle",
+          class: "actor-title"
+        }, a.title));
+        headerLayer.appendChild(el("text", {
+          x: cx,
+          y: topY + 38,
+          "text-anchor": "middle",
+          class: "actor-sub"
+        }, a.sub));
+      }
+
+      drawActorBox(headerY);
+      drawActorBox(footerY);
+    });
+  }
+
+  // Build tabs
+  const tabsEl = document.getElementById("tabs");
+  SCENARIOS.forEach((sc, idx) => {
+    const btn = document.createElement("button");
+    btn.className = "tab-btn" + (idx === 0 ? " active" : "");
+    btn.textContent = sc.label;
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderScenario(sc);
+      document.getElementById("inspector").innerHTML =
+        `<span class="inspector-tag">提示</span><span class="inspector-body">鼠标悬停任意时序步骤，可高亮该交互并查看对应源码细节与线程行为。</span>`;
+    });
+    tabsEl.appendChild(btn);
+  });
+
+  renderScenario(SCENARIOS[0]);
+})();
+</script>
+</body>
+</html>

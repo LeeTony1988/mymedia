@@ -125,6 +125,8 @@ Status PlayerPipeline::setPaused(bool paused)
         return transition.m_status;
     if (transition.m_triggeredReplay)
     {
+        // 如果是已经播放到结尾停止的情况, 按下暂停/播放按键会 replay,
+        // 所以需要 wakeDemux flush 可能存在的缓存然后重新播放
         wakeDemux();
         return Status::Ok();
     }
@@ -278,9 +280,14 @@ bool PlayerPipeline::enterNextEpoch(EpochPlan& plan)
 void PlayerPipeline::syncClockPause(bool paused)
 {
     // A preview may re-anchor the clock concurrently with resume().
+    // 状态机改完 m_paused 后就已经释放了 m_controlMutex，写时钟的操作与其他线程可能交错,
+    // 例如渲染线程 present 调用 syncClockPause 之前, 用户就有可能点击 resume 更改了
+    // control 里的状态, 这时需要循环重新更新 paused, 避免卡死在这
     for (;;)
     {
         m_clocks.setPaused(paused);
+
+        // 所有状态都以 control 为唯一事实
         const bool desiredPaused{m_control.isPausedOrEof()};
         if (paused == desiredPaused)
             return;
@@ -303,6 +310,7 @@ void PlayerPipeline::demux()
     bool reachedEof{false};
     for (;;)
     {
+        // 获取 pending seek 操作
         const std::optional<SeekRequest> request{m_control.waitOrTakeDemuxSeek(localEpoch, reachedEof)};
         if (m_control.isStopRequested())
             return;
@@ -337,11 +345,15 @@ void PlayerPipeline::demux()
 template <typename Frame, typename Decoder, typename Consume>
 bool PlayerPipeline::decodeEpoch(Decoder& decoder, base::BoundedQueue<DemuxPacket>& queue, StreamEpoch epoch, Consume consume)
 {
+    // 记录在 eof 时是否已发送过 null 包给 ffmpeg
     bool drainSent{false};
     while (!m_control.isInterrupted(epoch))
     {
         DemuxPacket packet{};
+
+        // 从阻塞队列获取编码帧, 准备进行解码
         const bool hasPacket{queue.pop(packet)};
+        // 获取编码帧有可能阻塞, 阻塞期间解码代次可能变化, 成功获取后需要再次检查
         if (m_control.isInterrupted(epoch))
             return false;
 
@@ -350,6 +362,8 @@ bool PlayerPipeline::decodeEpoch(Decoder& decoder, base::BoundedQueue<DemuxPacke
         {
             if (!queue.isEof())
                 continue;
+            // 处理 queue.isEof() 的情况
+            // 若已发送过 null package, 则直接返回
             if (drainSent)
                 return true;
             drainSent = true;
@@ -368,6 +382,7 @@ bool PlayerPipeline::decodeEpoch(Decoder& decoder, base::BoundedQueue<DemuxPacke
             fail(status);
             return false;
         }
+
         while (!m_control.isInterrupted(epoch))
         {
             Frame frame{};
@@ -382,6 +397,7 @@ bool PlayerPipeline::decodeEpoch(Decoder& decoder, base::BoundedQueue<DemuxPacke
             if (!frame.valid())
                 break;
             frame.epoch = epoch;
+
             if (!consume(std::move(frame)))
             {
                 if (!m_control.isInterrupted(epoch))
@@ -476,6 +492,8 @@ void PlayerPipeline::presentEpoch(const EpochPlan& plan)
 {
     double nextPts{plan.m_targetSec};
     bool seekEventSent{!plan.m_isSeek};
+
+    // 如果有暂停, 线程会在 waitForPresentation 内部挂起等待
     while (m_control.waitForPresentation(plan.m_epoch))
     {
         VideoFrame frame{};

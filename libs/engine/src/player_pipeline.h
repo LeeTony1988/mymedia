@@ -42,8 +42,18 @@ private:
     void syncClockPause(bool paused);
     void markTrackEof(bool isVideo, StreamEpoch epoch);
 
+    // 工作流定义
     void demux();
     template <typename Frame, typename Decoder, typename Consume>
+
+    /**
+     * @brief 	解码代次
+     * @param 	decoder
+     * @param 	queue
+     * @param 	epoch
+     * @param 	consume
+     * @return 	true - 成功; false - 失败
+     */
     bool decodeEpoch(Decoder& decoder, base::BoundedQueue<DemuxPacket>& queue, StreamEpoch epoch, Consume consume);
     void decodeVideo();
     void decodeAudio();

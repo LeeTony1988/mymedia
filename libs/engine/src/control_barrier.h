@@ -31,11 +31,11 @@ private:
 
     mutable std::mutex m_mutex{};
     std::condition_variable m_cv{};
-    std::size_t m_participantCount{};
-    StreamEpoch m_requestedEpoch{kInitialEpoch};
-    StreamEpoch m_releasedEpoch{kInitialEpoch};
-    std::size_t m_ackedCount{kEmptyAckCount};
-    bool m_aborted{false};
+    std::size_t m_participantCount{};               // 需要报到的工作线程数（音视频都有时为 3，纯视频为 2，纯音频为 1）
+    StreamEpoch m_requestedEpoch{kInitialEpoch};    // Leader 发起 Phase 1 时宣告的目标代次号
+    StreamEpoch m_releasedEpoch{kInitialEpoch};     // Leader 发起 Phase 2 后已正式放行的代次号
+    std::size_t m_ackedCount{kEmptyAckCount};       // 已完成本地清理、向屏障报到的参与者计数
+    bool m_aborted{false};                          // 停播/报错中止标记，防止退出时线程永久卡死在屏障里
 };
 } // namespace mymedia::engine
 

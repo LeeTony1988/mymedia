@@ -1,0 +1,1233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>mymedia Seek 机制完整时序图</title>
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background, #ffffff);
+    color: var(--foreground, #171717);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 0 12px 0;
+    border-bottom: 1px solid var(--border, #e5e7eb);
+  }
+
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tab-btn {
+    appearance: none;
+    border: 1px solid var(--border, #e5e7eb);
+    background: var(--secondary, #f4f4f5);
+    color: var(--secondary-foreground, #27272a);
+    border-radius: var(--radius, 6px);
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .tab-btn:hover {
+    background: var(--accent, #e4e4e7);
+    color: var(--accent-foreground, #18181b);
+  }
+
+  .tab-btn.active {
+    background: var(--primary, #18181b);
+    color: var(--primary-foreground, #fafafa);
+    border-color: var(--primary, #18181b);
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--muted-foreground, #71717a);
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .legend-line {
+    width: 18px;
+    height: 2px;
+    display: inline-block;
+  }
+
+  .legend-line.sync {
+    background: var(--chart-1, #2563eb);
+  }
+
+  .legend-line.async {
+    border-top: 2px dashed var(--chart-2, #16a34a);
+    height: 0;
+  }
+
+  .legend-line.barrier {
+    border-top: 2px dotted var(--chart-4, #9333ea);
+    height: 0;
+  }
+
+  .legend-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    display: inline-block;
+    border: 1px solid var(--chart-3, #d97706);
+    background: color-mix(in srgb, var(--chart-3, #d97706) 16%, transparent);
+  }
+
+  .scenario-desc {
+    margin: 10px 0 10px 0;
+    padding: 10px 14px;
+    border-radius: var(--radius, 8px);
+    background: var(--muted, #f4f4f5);
+    color: var(--foreground, #171717);
+    font-size: 12px;
+    border: 1px solid var(--border, #e5e7eb);
+  }
+
+  .scenario-desc strong {
+    font-weight: 600;
+  }
+
+  .scenario-desc code {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--card, #ffffff);
+    border: 1px solid var(--border, #e5e7eb);
+  }
+
+  .diagram-scroll {
+    width: 100%;
+    overflow-x: auto;
+    padding-bottom: 6px;
+  }
+
+  .diagram-svg {
+    display: block;
+    width: 100%;
+    min-width: 840px;
+    height: auto;
+    user-select: none;
+  }
+
+  .step-group {
+    transition: opacity 0.15s ease;
+    cursor: default;
+  }
+
+  .diagram-svg.has-hover .step-group {
+    opacity: 0.42;
+  }
+
+  .diagram-svg.has-hover .step-group.hovered {
+    opacity: 1;
+  }
+
+  .actor-title {
+    font-size: 12px;
+    font-weight: 600;
+    fill: var(--card-foreground, #171717);
+  }
+
+  .actor-sub {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 10px;
+    fill: var(--muted-foreground, #71717a);
+  }
+
+  .msg-label {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 11px;
+    font-weight: 500;
+    fill: var(--foreground, #171717);
+  }
+
+  .msg-note {
+    font-size: 10.5px;
+    fill: var(--muted-foreground, #71717a);
+  }
+
+  .block-tag {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .block-title {
+    font-size: 11px;
+    font-weight: 600;
+    fill: var(--foreground, #171717);
+  }
+
+  .note-mono {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 10.5px;
+    fill: var(--foreground, #171717);
+  }
+
+  .inspector {
+    margin-top: 8px;
+    padding: 10px 14px;
+    border-radius: var(--radius, 8px);
+    background: var(--card, #ffffff);
+    border: 1px solid var(--border, #e5e7eb);
+    font-size: 12px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-height: 40px;
+  }
+
+  .inspector-tag {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--secondary, #f4f4f5);
+    color: var(--secondary-foreground, #27272a);
+    white-space: nowrap;
+  }
+
+  .inspector-body {
+    color: var(--foreground, #171717);
+  }
+
+  .inspector-body code {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--muted, #f4f4f5);
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="tabs" id="tabs"></div>
+    <div class="legend">
+      <span class="legend-item"><span class="legend-line sync"></span>同步调用</span>
+      <span class="legend-item"><span class="legend-line async"></span>唤醒 / 放行 / 事件</span>
+      <span class="legend-item"><span class="legend-line barrier"></span>屏障握手 / Flush</span>
+      <span class="legend-item"><span class="legend-dot"></span>阶段 / 并发块</span>
+    </div>
+  </div>
+
+  <div class="scenario-desc" id="scenarioDesc"></div>
+
+  <div class="diagram-scroll">
+    <svg id="diagramSvg" class="diagram-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+  </div>
+
+  <div class="inspector" id="inspector">
+    <span class="inspector-tag">提示</span>
+    <span class="inspector-body">鼠标悬停任意时序步骤，可高亮该交互并查看对应的源码逻辑、代次号（Epoch）变化与并发保证。</span>
+  </div>
+
+<script>
+(function () {
+  const NS = "http://www.w3.org/2000/svg";
+
+  function el(tag, attrs, text) {
+    const node = document.createElementNS(NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, String(v));
+      }
+    }
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  const SCENARIOS = [
+    {
+      id: "seek-main",
+      label: "1. Seek 两阶段屏障主流程",
+      desc: "<strong>核心机制（Coordinator + 2-Phase Barrier）</strong>：以 <code>demuxThread</code> 为唯一协调者，通过 <code>ControlBarrier</code> 的 <strong>Phase 1（全员停步并清空解码器）→ 执行 av_seek_frame &amp; 提交新 Epoch → Phase 2（解封队列并全员放行）</strong>，确保新旧代次数据零混杂。",
+      actors: [
+        { id: "caller", title: "Caller / Pipeline", sub: "seek() / wakeDemux()", tone: 1 },
+        { id: "control", title: "PlayerControl", sub: "SeekSeq & EpochPlan", tone: 3 },
+        { id: "queues", title: "Queues / AudioOut", sub: "BoundedQueue & SDL", tone: 5 },
+        { id: "demux", title: "demuxThread", sub: "Coordinator / FFmpeg", tone: 4 },
+        { id: "barrier", title: "ControlBarrier", sub: "Phase 1 / Phase 2", tone: 4 },
+        { id: "workers", title: "3 Workers", sub: "decodeV/A & present", tone: 2 }
+      ],
+      items: [
+        {
+          type: "section",
+          tag: "STAGE 0",
+          title: "请求登记与打断 Demux（m_postingSeek 保护窗口）",
+          tone: 1
+        },
+        {
+          type: "msg",
+          step: "1",
+          from: "caller",
+          to: "control",
+          style: "sync",
+          label: "requestSeek(targetSec, mode)",
+          sub: "clamp 目标时间；++m_seekSeq；m_postingSeek=true；notify_all()",
+          detail: "校验状态为 <code>Playing/Paused/EndOfFile</code>，将 <code>targetSec</code> 钳位到 <code>[startSec, startSec+duration]</code>。<code>postSeekLocked</code> 递增 <code>m_seekSeq</code> 并立刻广播 <code>m_controlCv</code>，所有工作线程的 <code>isInterrupted(epoch)</code> 立即变为 <code>true</code>。"
+        },
+        {
+          type: "msg",
+          step: "2",
+          from: "caller",
+          to: "queues",
+          style: "barrier",
+          label: "wakeDemux(): videoPackets & audioPackets beginFlush()",
+          sub: "清空包队列并唤醒阻塞在 queue.push() 的 demux",
+          detail: "如果 <code>demux</code> 之前因队列满阻塞在 <code>push()</code>，<code>beginFlush()</code> 置 <code>m_flushing=true</code>、清空队列并唤醒它，让它立刻回到主循环顶部接手 Seek。"
+        },
+        {
+          type: "msg",
+          step: "3",
+          from: "caller",
+          to: "control",
+          style: "sync",
+          label: "finishSeekPosting() → m_postingSeek = false; notify_all()",
+          sub: "现在才允许 demux 取出 SeekRequest",
+          detail: "防止竞态：保证两路 packet 队列的 <code>beginFlush()</code> 全部完成后，<code>demux</code> 才能取走 Seek 并执行后续 <code>endFlush()</code>，杜绝 <code>wakeDemux</code> 晚于 <code>endFlush</code> 导致队列卡死。"
+        },
+        {
+          type: "section",
+          tag: "PHASE 1",
+          title: "排空旧代次：全员中断、清空解码器并在 Barrier 汇合",
+          tone: 4
+        },
+        {
+          type: "msg",
+          step: "4",
+          from: "demux",
+          to: "control",
+          style: "sync",
+          label: "waitOrTakeDemuxSeek() → 取走 SeekRequest",
+          sub: "m_handledSeekSeq = m_seq; m_requestedEpoch = localEpoch + 1",
+          detail: "进入在途状态：此时 <code>m_requestedEpoch &gt; m_activeEpoch</code>，代表新代次 <code>newEpoch = localEpoch + 1</code> 正在切换途中。"
+        },
+        {
+          type: "msg",
+          step: "5",
+          from: "demux",
+          to: "queues",
+          style: "barrier",
+          label: "3 队列 beginFlush() + m_audioOutput->flush(newEpoch)",
+          sub: "清空 videoFrames 与 SDL 环形缓冲，唤醒所有阻塞在 pop/push/setEof 的线程",
+          detail: "<code>m_videoPackets</code> / <code>m_audioPackets</code> / <code>m_videoFrames</code> 全部进入 flushing 状态；<code>SdlAudioOutput::flush(newEpoch)</code> 清空 <code>m_slots</code>、推进 <code>m_epoch</code> 并唤醒阻塞在 <code>pushFrame</code> 或 <code>setEof</code> 的音频解码线程。"
+        },
+        {
+          type: "msg",
+          step: "6",
+          from: "demux",
+          to: "barrier",
+          style: "barrier",
+          label: "beginPhase1(newEpoch)",
+          sub: "m_requestedEpoch=newEpoch; m_ackedCount=0; 等待 acked >= participantCount",
+          detail: "<code>participantCount = (hasVideo ? 2 : 0) + (hasAudio ? 1 : 0)</code>（音视频俱全时为 3：<code>decodeVideo</code>、<code>decodeAudio</code>、<code>present</code>）。"
+        },
+        {
+          type: "block",
+          tag: "PAR",
+          title: "3 条下游工作线程各自退出旧代次、清理本地状态并在 Barrier 报到",
+          fromActor: "barrier",
+          toActor: "workers",
+          tone: 2,
+          inner: [
+            {
+              type: "self",
+              step: "7a",
+              actor: "workers",
+              style: "block",
+              label: "decodeVideo/Audio 退出 decodeEpoch → decoder.flush()",
+              sub: "present 退出 presentEpoch；3 线程均通过 waitForSeek(epoch)",
+              detail: "解码线程调用 <code>avcodec_flush_buffers()</code> 丢弃 FFmpeg 内部参考帧/重采样残留；渲染线程放弃当前旧帧。所有线程此时不再访问队列和时钟。"
+            },
+            {
+              type: "msg",
+              step: "7b",
+              from: "workers",
+              to: "barrier",
+              style: "barrier",
+              label: "enterNextEpoch(): ackAndWait(plan.m_epoch + 1)",
+              sub: "++m_ackedCount；最后到达者唤醒 demux，随后等待 Phase 2",
+              detail: "每个参与者在本地清理完毕后只 ack 一次，随后统一阻塞在 <code>m_releasedEpoch &gt;= targetEpoch</code>。"
+            }
+          ]
+        },
+        {
+          type: "section",
+          tag: "PHASE 2",
+          title: "Demuxer 跳转 + 提交新代次 + 解封队列与全员放行",
+          tone: 3
+        },
+        {
+          type: "self",
+          step: "8",
+          actor: "demux",
+          style: "block",
+          label: "m_demuxer.seek(request.m_targetSec)",
+          sub: "av_seek_frame(..., AVSEEK_FLAG_BACKWARD)（失败回退主轨 time_base）",
+          detail: "此时全管线静默，无任何并发读写。FFmpeg 会跳到目标时间点之前（或正好）的关键帧位置。"
+        },
+        {
+          type: "block",
+          tag: "LOOP",
+          title: "原子提交循环：保证时钟、音频设备与最新用户暂停意图完全一致",
+          fromActor: "control",
+          toActor: "demux",
+          tone: 3,
+          inner: [
+            {
+              type: "msg",
+              step: "9a",
+              from: "demux",
+              to: "queues",
+              style: "sync",
+              label: "m_clocks.resetForEpoch(newEpoch, targetSec, targetPaused) + audio->setPaused()",
+              sub: "按 desiredPaused() 锚定新代次时钟并同步音频设备暂停态",
+              detail: "清空 <code>m_audioClock</code>（设为 <code>kInvalidPts</code>），将 <code>m_externalClock</code> 锚定到 <code>targetSec</code>。"
+            },
+            {
+              type: "msg",
+              step: "9b",
+              from: "demux",
+              to: "control",
+              style: "sync",
+              label: "tryCommitSeekEpoch(request, newEpoch, targetPaused)",
+              sub: "若期间用户切了暂停/恢复则重试；一致则提交 m_activeEpoch 与 EpochPlan",
+              detail: "提交时写入 <code>m_activeEpoch=newEpoch</code>、重置 <code>m_videoEof/m_audioEof</code>、<code>m_epochPresentedFirstFrame=false</code>、<code>m_epochPlan={newEpoch, isSeek=true, targetSec, mode, previewPending}</code>。"
+            }
+          ]
+        },
+        {
+          type: "msg",
+          step: "10",
+          from: "demux",
+          to: "queues",
+          style: "barrier",
+          label: "3 队列 endFlush()",
+          sub: "m_flushing = false，重新允许 push / pop",
+          detail: "必须在 <code>releasePhase2</code> 之前解除队列 flushing 状态，确保工作线程醒来就能直接消费新代次数据。"
+        },
+        {
+          type: "msg",
+          step: "11",
+          from: "demux",
+          to: "barrier",
+          style: "async",
+          label: "releasePhase2(newEpoch) + drainEvents()",
+          sub: "m_releasedEpoch = newEpoch; m_cv.notify_all() 放行全员",
+          detail: "<code>demux</code> 更新 <code>localEpoch = newEpoch</code>、<code>reachedEof = false</code>，开始读取并投递打上 <code>packet.epoch = newEpoch</code> 的新数据包。"
+        },
+        {
+          type: "msg",
+          step: "12",
+          from: "barrier",
+          to: "workers",
+          style: "async",
+          label: "3 Workers 醒来 → currentPlan() 获取新 EpochPlan 并开始新代次",
+          sub: "进入精准 Preroll 解码与首帧渲染阶段（见 Tab 2）",
+          detail: "所有工作线程拿到完全一致的 <code>EpochPlan</code>，正式开启 <code>newEpoch</code> 流水线。"
+        }
+      ]
+    },
+    {
+      id: "seek-preroll",
+      label: "2. 精准 Seek Preroll 与首帧完成通知",
+      desc: "<strong>为什么需要 Preroll？</strong>：FFmpeg <code>AVSEEK_FLAG_BACKWARD</code> 只能落到目标前的关键帧。在 <code>SeekMode::Accurate</code> 下，音视频解码线程会解码但静默丢弃 <code>frameEnd &lt; targetSec - 1ms</code> 的过渡帧，直到到达目标时刻再送显并派发 <code>SeekCompleted</code>。",
+      actors: [
+        { id: "demux", title: "demuxThread", sub: "packet.epoch=N", tone: 4 },
+        { id: "decV", title: "decodeVideo", sub: "视频解码 + Preroll", tone: 1 },
+        { id: "decA", title: "decodeAudio", sub: "音频解码 + Preroll", tone: 5 },
+        { id: "present", title: "presentThread", sub: "渲染 + 时钟同步", tone: 2 },
+        { id: "control", title: "PlayerControl", sub: "SeekCompleted 事件", tone: 3 },
+        { id: "sink", title: "VideoSink / Observer", sub: "画面输出 & UI 回调", tone: 1 }
+      ],
+      items: [
+        {
+          type: "section",
+          tag: "PREROLL",
+          title: "SeekMode::Accurate 下的音视频预滚丢帧（kSeekPrerollToleranceSec = 1ms）",
+          tone: 1
+        },
+        {
+          type: "msg",
+          step: "1",
+          from: "demux",
+          to: "decV",
+          style: "sync",
+          label: "m_videoPackets.push(pkt{epoch=N})",
+          sub: "从 targetSec 之前的关键帧开始送入解码器",
+          detail: "<code>decodeEpoch</code> 校验 <code>packet.epoch == epoch</code>，屏蔽任何残余旧代次包。"
+        },
+        {
+          type: "msg",
+          step: "2",
+          from: "demux",
+          to: "decA",
+          style: "sync",
+          label: "m_audioPackets.push(pkt{epoch=N})",
+          sub: "音频流同步从关键点开始送包",
+          detail: "音频流与视频流独立执行各自的 Preroll 判断。"
+        },
+        {
+          type: "block",
+          tag: "ALT",
+          title: "decodeVideo 预滚过滤（Fast 模式跳过此步，直接输出首个关键帧）",
+          fromActor: "decV",
+          toActor: "present",
+          tone: 1,
+          inner: [
+            {
+              type: "self",
+              step: "3a",
+              actor: "decV",
+              style: "block",
+              label: "[frameEnd < targetSec - 1ms] 缓存 lastDropped = frame，不入队",
+              sub: "frameEnd = ptsSec + max(0, durationSec)",
+              detail: "静默解码推进参考帧状态，但不送给渲染层。额外保留 <code>lastDropped</code> 是为了防止目标点恰好超出最后一帧时画面一片空白——若提前遇到 EOF，会把 <code>*lastDropped</code> 推入 <code>m_videoFrames</code> 兜底显示。"
+            },
+            {
+              type: "msg",
+              step: "3b",
+              from: "decV",
+              to: "present",
+              style: "sync",
+              label: "[frameEnd >= targetSec - 1ms] prerolling=false → m_videoFrames.push(frame)",
+              sub: "清空 lastDropped，输出目标位置首帧",
+              detail: "从此帧起关闭 <code>prerolling</code>，后续视频帧全部正常入队。"
+            }
+          ]
+        },
+        {
+          type: "block",
+          tag: "ALT",
+          title: "decodeAudio 预滚过滤（仅纯音频文件由音频线程发 SeekCompleted）",
+          fromActor: "decA",
+          toActor: "control",
+          tone: 5,
+          inner: [
+            {
+              type: "self",
+              step: "4a",
+              actor: "decA",
+              style: "block",
+              label: "[frameEnd < targetSec - 1ms] 直接丢弃过渡 PCM 帧",
+              sub: "frameEnd = pts + sampleCount / sampleRate",
+              detail: "不写入 <code>SdlAudioOutput</code>，避免听到 Seek 目标时间点之前的杂音。"
+            },
+            {
+              type: "msg",
+              step: "4b",
+              from: "decA",
+              to: "control",
+              style: "async",
+              label: "[无视频轨 && 首帧入音频缓冲] notifySeekCompleted(epoch, pts)",
+              sub: "有视频轨时 seekEventSent 初始为 true，交由 presentThread 统一通知",
+              detail: "当存在视频轨时，以画面真正显示出目标首帧作为 Seek 完成标志；纯音频文件则以首帧送入音频输出（或 EOF 兜底）作为完成标志。"
+            }
+          ]
+        },
+        {
+          type: "section",
+          tag: "FIRST FRAME",
+          title: "视频首帧送显与 SeekCompleted 上报",
+          tone: 2
+        },
+        {
+          type: "self",
+          step: "5",
+          actor: "present",
+          style: "block",
+          label: "首帧不触发迟到丢帧（drop 要求 seekEventSent == true）",
+          sub: "若为暂停态预览：consumePreviewPending() → 重锚时钟 → 立刻渲染",
+          detail: "<code>drop = seekEventSent && delay &lt; -max(0.1s, 2*dur) && queue.size() &gt; 0</code>：因为首帧时 <code>seekEventSent</code> 为 <code>false</code>，保证了 Seek 后的第一帧绝对不会被误丢！"
+        },
+        {
+          type: "msg",
+          step: "6",
+          from: "present",
+          to: "sink",
+          style: "sync",
+          label: "m_videoSink->onVideoFrame(std::move(frame))",
+          sub: "画面真正切换到目标位置",
+          detail: "调用渲染后端（如 SDL / Qt 纹理）把新位置首帧呈现到屏幕。"
+        },
+        {
+          type: "msg",
+          step: "7",
+          from: "present",
+          to: "control",
+          style: "sync",
+          label: "notifySeekCompleted(plan.m_epoch, pts)",
+          sub: "若未被更新的 Seek 打断：m_epochPresentedFirstFrame=true; 入队事件",
+          detail: "检查 <code>interruptedLocked(epoch)</code>：若此时已有更新的 Seek 正在路上，则静默丢弃旧的完成事件，避免 UI 进度条回跳。"
+        },
+        {
+          type: "msg",
+          step: "8",
+          from: "control",
+          to: "sink",
+          style: "async",
+          label: "drainEvents() → observer->onEvent(SeekCompleted, epoch, pts)",
+          sub: "通知上层 UI：本次 Seek 已精准落点并出图",
+          detail: "在 <code>m_notifyMutex</code> 保护下按 FIFO 顺序回调观察者，同时确保不持有 <code>m_controlMutex</code>。"
+        }
+      ]
+    },
+    {
+      id: "seek-edge-cases",
+      label: "3. 并发竞态与边界场景",
+      desc: "<strong>高鲁棒性设计细节</strong>：覆盖日常拖动进度条最容易出 Bug 的 4 个场景——① 连续快速 Seek 自动合并与打断；② <code>m_postingSeek</code> 防队列卡死；③ Seek 中途切换暂停/恢复；④ EOF 状态发起 Seek。",
+      actors: [
+        { id: "caller", title: "Caller / UI", sub: "连续 seek / pause", tone: 1 },
+        { id: "pipeline", title: "PlayerPipeline", sub: "wakeDemux()", tone: 1 },
+        { id: "control", title: "PlayerControl", sub: "Seq / WantPlaying", tone: 3 },
+        { id: "demux", title: "demuxThread", sub: "performSeek()", tone: 4 },
+        { id: "workers", title: "Workers", sub: "decode & present", tone: 2 }
+      ],
+      items: [
+        {
+          type: "section",
+          tag: "CASE A",
+          title: "连续快速拖动进度条：未取走前自动合并（Coalescing），取走后立刻打断旧代次",
+          tone: 1
+        },
+        {
+          type: "msg",
+          step: "1",
+          from: "caller",
+          to: "control",
+          style: "sync",
+          label: "seek(10s) → m_pendingSeek={seq=1, 10s}; m_postingSeek=true",
+          sub: "第 1 次拖动",
+          detail: "此时若 <code>demux</code> 还在 Phase 1 或尚未取走 <code>seq=1</code>。"
+        },
+        {
+          type: "msg",
+          step: "2",
+          from: "caller",
+          to: "control",
+          style: "sync",
+          label: "seek(25s) → 覆盖 m_pendingSeek={seq=2, 25s}",
+          sub: "第 2 次拖动直接覆盖未消费的请求（天然合并，不排队）",
+          detail: "<code>m_pendingSeek</code> 是单槽最新值而非队列：快速连续拖 10 次进度条，<code>demux</code> 只会执行最后一次 <code>25s</code>，大幅降低无效 I/O 与解码开销。"
+        },
+        {
+          type: "msg",
+          step: "3",
+          from: "control",
+          to: "workers",
+          style: "async",
+          label: "若 10s 已放行进入 Preroll：m_seekSeq(2) != m_handledSeekSeq(1)",
+          sub: "isInterrupted(epoch) 立刻为 true，终止旧 Preroll 且屏蔽旧 SeekCompleted",
+          detail: "工作线程立刻跳过剩余解码直奔下一代次屏障；即使旧首帧刚巧到 <code>notifySeekCompleted</code> 也会被 <code>interruptedLocked(epoch)</code> 拦下。"
+        },
+        {
+          type: "section",
+          tag: "CASE B",
+          title: "为什么必须有 m_postingSeek 窗口？（防 wakeDemux 与 endFlush 交错死锁）",
+          tone: 5
+        },
+        {
+          type: "block",
+          tag: "GUARD",
+          title: "waitOrTakeDemuxSeek 必须满足 !m_postingSeek 才允许接手 Seek",
+          fromActor: "pipeline",
+          toActor: "demux",
+          tone: 3,
+          inner: [
+            {
+              type: "msg",
+              step: "4",
+              from: "pipeline",
+              to: "control",
+              style: "sync",
+              label: "requestSeek() 置 m_postingSeek = true",
+              sub: "demux 即使立刻醒来也无法取走 m_pendingSeek",
+              detail: "假如没有此标志，<code>demux</code> 可能抢先跑完整个 <code>performSeek</code> 并调完 <code>endFlush()</code>，随后主线程才执行 <code>wakeDemux()</code> 的 <code>beginFlush()</code>，导致队列被永久锁死在 flushing 状态！"
+            },
+            {
+              type: "msg",
+              step: "5",
+              from: "pipeline",
+              to: "demux",
+              style: "barrier",
+              label: "wakeDemux(): 两路 packet 队列 beginFlush() → finishSeekPosting()",
+              sub: "m_postingSeek=false 后 demux 才开始 performSeek 与最终 endFlush()",
+              detail: "严格建立 <code>wakeDemux::beginFlush happens-before performSeek::endFlush</code> 的全序关系。"
+            }
+          ]
+        },
+        {
+          type: "section",
+          tag: "CASE C",
+          title: "Seek 期间并发 pause()/resume() + EOF 状态下发起 Seek",
+          tone: 4
+        },
+        {
+          type: "msg",
+          step: "6",
+          from: "caller",
+          to: "control",
+          style: "sync",
+          label: "[EOF 态 seek(t)] requestSeek() 自动将 m_wantPlaying 置为 false",
+          sub: "前提：!hasOutstandingSeekLocked()（不覆盖在途 Seek 期间的 resume 意图）",
+          detail: "文件播完停在结尾时拖进度条，默认以暂停态落到新位置并渲染预览首帧；不会突兀地自动开播。"
+        },
+        {
+          type: "msg",
+          step: "7",
+          from: "demux",
+          to: "control",
+          style: "sync",
+          label: "[中途点 pause/resume] tryCommitSeekEpoch(req, newEpoch, configuredPaused)",
+          sub: "检测 wantPaused != configuredPaused → 返回 committed=false 触发重试",
+          detail: "如果用户在 <code>demux</code> 配完时钟与音频设备之后、提交之前改变了播放意图，<code>tryCommitSeekEpoch</code> 拒绝提交并返回最新 <code>targetPaused</code>，<code>demux</code> 重新配置时钟与音频设备后再提交，零竞态！"
+        }
+      ]
+    },
+    {
+      id: "seek-epoch-overview",
+      label: "4. Epoch 代次演进全景",
+      desc: "<strong>从数据模型理解 Seek</strong>：整个 Seek 机制围绕 4 个单调递增计数器协作——<code>m_seekSeq</code>（已请求序号）、<code>m_handledSeekSeq</code>（Demux 已接手序号）、<code>m_requestedEpoch</code>（正在切往的代次）、<code>m_activeEpoch</code>（已正式生效的代次）。",
+      actors: [
+        { id: "ui", title: "UI / Caller", sub: "m_seekSeq", tone: 1 },
+        { id: "ctrl", title: "PlayerControl", sub: "handled / req / active", tone: 3 },
+        { id: "demux", title: "demuxThread", sub: "localEpoch", tone: 4 },
+        { id: "barrier", title: "ControlBarrier", sub: "reqEpoch / relEpoch", tone: 4 },
+        { id: "dec", title: "decode V/A", sub: "plan.m_epoch", tone: 5 },
+        { id: "pres", title: "presentThread", sub: "plan.m_epoch", tone: 2 }
+      ],
+      items: [
+        {
+          type: "self",
+          step: "T0",
+          actor: "ctrl",
+          style: "block",
+          label: "稳态运行（Epoch = 1）",
+          sub: "seekSeq=0, handled=0 | requestedEpoch=1, activeEpoch=1",
+          detail: "所有线程与数据包均携带 <code>epoch=1</code>，<code>isInterrupted(1) == false</code>。"
+        },
+        {
+          type: "msg",
+          step: "T1",
+          from: "ui",
+          to: "ctrl",
+          style: "sync",
+          label: "requestSeek() → seekSeq: 0 → 1（m_postingSeek=true）",
+          sub: "isInterrupted(1) 立即变 true（因 seekSeq != handled）",
+          detail: "所有工作线程第一时间感知中断，开始收尾旧代次；同时 <code>wakeDemux()</code> 清包队列并置 <code>m_postingSeek=false</code>。"
+        },
+        {
+          type: "msg",
+          step: "T2",
+          from: "demux",
+          to: "ctrl",
+          style: "sync",
+          label: "waitOrTakeDemuxSeek() → handled: 0 → 1; requestedEpoch: 1 → 2",
+          sub: "此时 requestedEpoch(2) > activeEpoch(1)，hasOutstandingSeek 为 true",
+          detail: "即便 <code>seekSeq == handled</code>，由于 <code>requestedEpoch &gt; epoch(1)</code>，工作线程的 <code>isInterrupted(1)</code> 依然保持 <code>true</code>。"
+        },
+        {
+          type: "msg",
+          step: "T3",
+          from: "demux",
+          to: "barrier",
+          style: "barrier",
+          label: "beginPhase1(2) ← dec & pres 各自 flush 后 ackAndWait(2)",
+          sub: "Phase 1 汇合完成：整个流水线彻底静止在 Epoch 1 与 2 之间",
+          detail: "所有解码器已 <code>avcodec_flush_buffers</code>，3 个队列处于 <code>flushing</code>，音频设备缓冲已清空。"
+        },
+        {
+          type: "msg",
+          step: "T4",
+          from: "demux",
+          to: "ctrl",
+          style: "sync",
+          label: "demuxer.seek() → resetClocks(2) → tryCommitSeekEpoch(2)",
+          sub: "activeEpoch: 1 → 2；EpochPlan 更新为代次 2",
+          detail: "此时新代次在控制面正式生效，<code>m_requestedEpoch == m_activeEpoch == 2</code>。"
+        },
+        {
+          type: "msg",
+          step: "T5",
+          from: "barrier",
+          to: "dec",
+          style: "async",
+          label: "endFlush() → releasePhase2(2) 放行 decode V/A（plan.m_epoch=2）",
+          sub: "开始解码代次 2 数据包并执行 Accurate Preroll",
+          detail: "任何旧代次残留对象都会被 <code>packet.epoch != 2</code> / <code>frame.epoch != 2</code> 拦截。"
+        },
+        {
+          type: "msg",
+          step: "T6",
+          from: "barrier",
+          to: "pres",
+          style: "async",
+          label: "releasePhase2(2) 放行 presentThread（plan.m_epoch=2）",
+          sub: "渲染目标首帧 → notifySeekCompleted(2, pts)",
+          detail: "若此时没有新的 <code>seekSeq=2</code> 抢占，则向 Observer 发出 <code>SeekCompleted(epoch=2, pts)</code>，系统回到代次 2 稳态运行！"
+        }
+      ]
+    }
+  ];
+
+  const TONE_VARS = {
+    1: "var(--chart-1, #2563eb)",
+    2: "var(--chart-2, #16a34a)",
+    3: "var(--chart-3, #d97706)",
+    4: "var(--chart-4, #9333ea)",
+    5: "var(--chart-5, #dc2626)"
+  };
+
+  function renderScenario(scenario) {
+    document.getElementById("scenarioDesc").innerHTML = scenario.desc;
+    const svg = document.getElementById("diagramSvg");
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+    const actors = scenario.actors;
+    const count = actors.length;
+    const padX = 24;
+    const colW = Math.max(142, Math.floor(960 / count));
+    const totalW = padX * 2 + colW * count;
+    const actorX = {};
+    actors.forEach((a, i) => {
+      actorX[a.id] = padX + colW * i + colW / 2;
+    });
+
+    const headerY = 14;
+    const headerH = 48;
+    const startY = headerY + headerH + 22;
+
+    const defs = el("defs");
+    function addMarker(id, color, open) {
+      const m = el("marker", {
+        id,
+        viewBox: "0 0 10 10",
+        refX: "9",
+        refY: "5",
+        markerWidth: "7",
+        markerHeight: "7",
+        orient: "auto-start-reverse"
+      });
+      if (open) {
+        m.appendChild(el("path", {
+          d: "M 1 1.5 L 9 5 L 1 8.5",
+          fill: "none",
+          stroke: color,
+          "stroke-width": "1.6",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round"
+        }));
+      } else {
+        m.appendChild(el("path", {
+          d: "M 1 1.5 L 9 5 L 1 8.5 Z",
+          fill: color
+        }));
+      }
+      defs.appendChild(m);
+    }
+    addMarker("arrow-sync", TONE_VARS[1], false);
+    addMarker("arrow-async", TONE_VARS[2], true);
+    addMarker("arrow-barrier", TONE_VARS[4], true);
+    svg.appendChild(defs);
+
+    const bgLayer = el("g");
+    const lifelineLayer = el("g");
+    const contentLayer = el("g");
+    const headerLayer = el("g");
+    svg.appendChild(bgLayer);
+    svg.appendChild(lifelineLayer);
+    svg.appendChild(contentLayer);
+    svg.appendChild(headerLayer);
+
+    let y = startY;
+    const rowGap = 52;
+    const selfGap = 56;
+
+    function measureText(node) {
+      try {
+        return node.getComputedTextLength();
+      } catch (_) {
+        return (node.textContent || "").length * 7.5;
+      }
+    }
+
+    function bindHover(group, item) {
+      group.addEventListener("mouseenter", () => {
+        svg.classList.add("has-hover");
+        group.classList.add("hovered");
+        const ins = document.getElementById("inspector");
+        ins.innerHTML = `<span class="inspector-tag">步骤 ${item.step}</span><span class="inspector-body">${item.detail}</span>`;
+      });
+      group.addEventListener("mouseleave", () => {
+        svg.classList.remove("has-hover");
+        group.classList.remove("hovered");
+      });
+    }
+
+    function layoutItems(items, targetLayer) {
+      for (const item of items) {
+        if (item.type === "section") {
+          y += 6;
+          const tone = TONE_VARS[item.tone || 1];
+          const barY = y;
+          const barH = 26;
+          const tagW = Math.max(66, item.tag.length * 7.5 + 18);
+          bgLayer.appendChild(el("rect", {
+            x: 12,
+            y: barY,
+            width: totalW - 24,
+            height: barH,
+            rx: 5,
+            fill: `color-mix(in srgb, ${tone} 11%, var(--card, #ffffff))`,
+            stroke: `color-mix(in srgb, ${tone} 35%, var(--border, #e5e7eb))`,
+            "stroke-width": 1
+          }));
+          bgLayer.appendChild(el("rect", {
+            x: 12,
+            y: barY,
+            width: tagW,
+            height: barH,
+            rx: 5,
+            fill: tone
+          }));
+          bgLayer.appendChild(el("text", {
+            x: 12 + tagW / 2,
+            y: barY + 17,
+            "text-anchor": "middle",
+            class: "block-tag",
+            fill: "#ffffff"
+          }, item.tag));
+          bgLayer.appendChild(el("text", {
+            x: 12 + tagW + 10,
+            y: barY + 17,
+            class: "block-title"
+          }, item.title));
+          y += barH + 22;
+        } else if (item.type === "block") {
+          const tone = TONE_VARS[item.tone || 3];
+          const x1 = Math.min(actorX[item.fromActor], actorX[item.toActor]) - colW * 0.45;
+          const x2 = Math.max(actorX[item.fromActor], actorX[item.toActor]) + colW * 0.45;
+          let bx = Math.max(14, x1);
+          let br = Math.min(totalW - 14, x2);
+          const topY = y - 6;
+          y += 28;
+          layoutItems(item.inner, targetLayer);
+          const botY = y - 8;
+
+          const tagW = Math.max(54, item.tag.length * 7.5 + 16);
+          const titleNode = el("text", {
+            x: bx + tagW + 8,
+            y: topY + 14,
+            class: "block-title"
+          }, item.title);
+          bgLayer.appendChild(titleNode);
+          const titleLen = measureText(titleNode);
+          const neededW = tagW + 18 + titleLen;
+          if (br - bx < neededW) {
+            br = Math.min(totalW - 14, Math.max(br, bx + neededW));
+            if (br - bx < neededW) {
+              bx = Math.max(14, br - neededW);
+            }
+          }
+          titleNode.setAttribute("x", String(bx + tagW + 8));
+
+          bgLayer.insertBefore(el("rect", {
+            x: bx,
+            y: topY,
+            width: br - bx,
+            height: botY - topY,
+            rx: 6,
+            fill: `color-mix(in srgb, ${tone} 6%, transparent)`,
+            stroke: tone,
+            "stroke-width": 1.2,
+            "stroke-dasharray": "5 3"
+          }), titleNode);
+
+          bgLayer.insertBefore(el("rect", {
+            x: bx,
+            y: topY,
+            width: tagW,
+            height: 20,
+            rx: 4,
+            fill: tone
+          }), titleNode);
+
+          bgLayer.insertBefore(el("text", {
+            x: bx + tagW / 2,
+            y: topY + 13.5,
+            "text-anchor": "middle",
+            class: "block-tag",
+            fill: "#ffffff"
+          }, item.tag), titleNode);
+
+          y += 14;
+        } else if (item.type === "msg") {
+          const g = el("g", { class: "step-group" });
+          const x1 = actorX[item.from];
+          const x2 = actorX[item.to];
+          const midX = (x1 + x2) / 2;
+          const dir = x2 >= x1 ? 1 : -1;
+          const lineY = y + 14;
+
+          let color = TONE_VARS[1];
+          let dash = "";
+          let marker = "url(#arrow-sync)";
+          if (item.style === "async") {
+            color = TONE_VARS[2];
+            dash = "6 4";
+            marker = "url(#arrow-async)";
+          } else if (item.style === "barrier") {
+            color = TONE_VARS[4];
+            dash = "3 3";
+            marker = "url(#arrow-barrier)";
+          }
+
+          g.appendChild(el("rect", {
+            x: Math.min(x1, x2) - 18,
+            y: y - 12,
+            width: Math.abs(x2 - x1) + 36,
+            height: 48,
+            fill: "transparent"
+          }));
+
+          g.appendChild(el("rect", {
+            x: x1 - 3.5,
+            y: lineY - 7,
+            width: 7,
+            height: 14,
+            rx: 2,
+            fill: color,
+            opacity: 0.25
+          }));
+          g.appendChild(el("rect", {
+            x: x2 - 3.5,
+            y: lineY - 7,
+            width: 7,
+            height: 14,
+            rx: 2,
+            fill: color,
+            opacity: 0.45
+          }));
+
+          const lineAttrs = {
+            x1: x1 + dir * 4,
+            y1: lineY,
+            x2: x2 - dir * 5,
+            y2: lineY,
+            stroke: color,
+            "stroke-width": 1.8,
+            "marker-end": marker
+          };
+          if (dash) lineAttrs["stroke-dasharray"] = dash;
+          g.appendChild(el("line", lineAttrs));
+
+          targetLayer.appendChild(g);
+
+          const labelNode = el("text", {
+            x: midX,
+            y: lineY - 8,
+            "text-anchor": "middle",
+            class: "msg-label"
+          }, `[${item.step}] ${item.label}`);
+          g.appendChild(labelNode);
+          const lblW = Math.min(totalW - 28, Math.ceil(measureText(labelNode)) + 14);
+          const labelX = Math.max(lblW / 2 + 14, Math.min(totalW - lblW / 2 - 14, midX));
+          labelNode.setAttribute("x", String(labelX));
+          g.insertBefore(el("rect", {
+            x: labelX - lblW / 2,
+            y: lineY - 21,
+            width: lblW,
+            height: 17,
+            rx: 3,
+            fill: "var(--background, #ffffff)",
+            opacity: 0.94
+          }), labelNode);
+
+          if (item.sub) {
+            const subNode = el("text", {
+              x: midX,
+              y: lineY + 15,
+              "text-anchor": "middle",
+              class: "msg-note"
+            }, item.sub);
+            g.appendChild(subNode);
+            const subW = Math.min(totalW - 28, Math.ceil(measureText(subNode)) + 14);
+            const subX = Math.max(subW / 2 + 14, Math.min(totalW - subW / 2 - 14, midX));
+            subNode.setAttribute("x", String(subX));
+            g.insertBefore(el("rect", {
+              x: subX - subW / 2,
+              y: lineY + 4,
+              width: subW,
+              height: 15,
+              rx: 3,
+              fill: "var(--background, #ffffff)",
+              opacity: 0.9
+            }), subNode);
+          }
+
+          bindHover(g, item);
+          y += rowGap;
+        } else if (item.type === "self") {
+          const g = el("g", { class: "step-group" });
+          targetLayer.appendChild(g);
+
+          const ax = actorX[item.actor];
+          const by = y - 2;
+          const bh = 40;
+          const tone = TONE_VARS[3];
+
+          const mainNode = el("text", {
+            x: ax,
+            y: by + 16,
+            "text-anchor": "middle",
+            class: "note-mono"
+          }, `[${item.step}] ${item.label}`);
+          g.appendChild(mainNode);
+
+          let subNode = null;
+          let maxW = measureText(mainNode);
+          if (item.sub) {
+            subNode = el("text", {
+              x: ax,
+              y: by + 32,
+              "text-anchor": "middle",
+              class: "msg-note"
+            }, item.sub);
+            g.appendChild(subNode);
+            maxW = Math.max(maxW, measureText(subNode));
+          }
+
+          const boxW = Math.min(totalW - 36, Math.max(210, Math.ceil(maxW) + 28));
+          const bx = Math.max(18, Math.min(totalW - boxW - 18, ax - boxW / 2));
+          const cx = bx + boxW / 2;
+          mainNode.setAttribute("x", String(cx));
+          if (subNode) subNode.setAttribute("x", String(cx));
+
+          g.insertBefore(el("rect", {
+            x: bx,
+            y: by,
+            width: boxW,
+            height: bh,
+            rx: 6,
+            fill: "var(--card, #ffffff)",
+            stroke: tone,
+            "stroke-width": 1.3
+          }), mainNode);
+
+          bindHover(g, item);
+          y += selfGap;
+        }
+      }
+    }
+
+    layoutItems(scenario.items, contentLayer);
+
+    const footerY = y + 6;
+    const totalH = footerY + headerH + 14;
+    svg.setAttribute("viewBox", `0 0 ${totalW} ${totalH}`);
+
+    actors.forEach((a) => {
+      const cx = actorX[a.id];
+      const boxW = colW - 14;
+      const tone = TONE_VARS[a.tone || 1];
+
+      lifelineLayer.appendChild(el("line", {
+        x1: cx,
+        y1: headerY + headerH,
+        x2: cx,
+        y2: footerY,
+        stroke: "var(--border, #d4d4d8)",
+        "stroke-width": 1.4,
+        "stroke-dasharray": "4 4"
+      }));
+
+      function drawActorBox(topY) {
+        headerLayer.appendChild(el("rect", {
+          x: cx - boxW / 2,
+          y: topY,
+          width: boxW,
+          height: headerH,
+          rx: 7,
+          fill: "var(--card, #ffffff)",
+          stroke: "var(--border, #d4d4d8)",
+          "stroke-width": 1.2
+        }));
+        headerLayer.appendChild(el("rect", {
+          x: cx - boxW / 2,
+          y: topY,
+          width: boxW,
+          height: 4,
+          rx: 2,
+          fill: tone
+        }));
+        headerLayer.appendChild(el("text", {
+          x: cx,
+          y: topY + 23,
+          "text-anchor": "middle",
+          class: "actor-title"
+        }, a.title));
+        headerLayer.appendChild(el("text", {
+          x: cx,
+          y: topY + 38,
+          "text-anchor": "middle",
+          class: "actor-sub"
+        }, a.sub));
+      }
+
+      drawActorBox(headerY);
+      drawActorBox(footerY);
+    });
+  }
+
+  const tabsEl = document.getElementById("tabs");
+  SCENARIOS.forEach((sc, idx) => {
+    const btn = document.createElement("button");
+    btn.className = "tab-btn" + (idx === 0 ? " active" : "");
+    btn.textContent = sc.label;
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderScenario(sc);
+      document.getElementById("inspector").innerHTML =
+        `<span class="inspector-tag">提示</span><span class="inspector-body">鼠标悬停任意时序步骤，可高亮该交互并查看对应的源码逻辑、代次号（Epoch）变化与并发保证。</span>`;
+    });
+    tabsEl.appendChild(btn);
+  });
+
+  renderScenario(SCENARIOS[0]);
+})();
+</script>
+</body>
+</html>

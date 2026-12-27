@@ -174,11 +174,16 @@ PauseTransition PlayerControl::requestSetPaused(bool paused)
         if (!paused && m_state == PlayerState::EndOfFile)
         {
             m_wantPlaying = true;
+
+            // 判断此次暂停/恢复操作是否触发 replay 重新播放, 
+            // 如果没有在途的 seek 操作，且当前 m_state == eof 播放至结尾, 
+            // 按下恢复键重头开始播放
             const bool triggerReplay{!hasOutstandingSeekLocked()};
             if (triggerReplay)
                 postSeekLocked(m_mediaInfo.startSec, SeekMode::Accurate);
             else
                 m_controlCv.notify_all();
+
             return {Status::Ok(), false, triggerReplay, false};
         }
         if (m_state == nextState && m_wantPlaying == !paused)
@@ -222,6 +227,9 @@ SeekCommitResult PlayerControl::tryCommitSeekEpoch(const SeekRequest& request, S
     std::lock_guard lock{m_controlMutex};
     if (m_stopRequested)
         return {};
+
+    // 这里确保用户最新意图必须一致才提交更改, 否则可能处理提交前
+    // 用户改变过状态, 这时候此次提交的状态是旧的, 不允许覆盖
     const bool wantPaused{!m_wantPlaying};
     if (wantPaused != configuredPaused)
         return {false, wantPaused};

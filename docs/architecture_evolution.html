@@ -176,6 +176,7 @@ footer { padding-block:0 22px; text-align:right; color:var(--sub) }
     <a href="#sync">播放与同步</a>
     <a href="#stop">排空与停机</a>
     <a href="#seek">Seek 刷新屏障</a>
+    <a href="#epoch">代次控制</a>
   </nav>
 </header>
 <main>
@@ -379,6 +380,42 @@ const zhCN = {
           [5,2,"AudioDecode Preroll：丢弃 < targetSec 的 PCM|达标帧预填进 IAudioOutput（Paused 态声卡暂停、零发声）"],
           [6,6,"Paused 预览：重锚冻结时钟至首帧 PTS · 立即送 IVideoSink 上屏|Playing 态：按主时钟节拍同步上屏（首帧不丢帧）"],
           [6,7,"首帧上屏后锁外通知|onEvent(SeekCompleted, newEpoch, pts)"]
+        ]]
+      ]
+    },
+    {
+      id:"epoch",stage:0,mark:"M2",live:true,title:"StreamEpoch 代次推进与全链路陈旧数据防火墙",
+      actors:["PlayerControl","Demux","ControlBarrier","Decode & Present","SdlAudioOutput","SDL 音频回调","MediaClock"],
+      phases:[
+        ["seq","① 初始代次建立（Open / Start · 全链路对齐 Epoch = 1）",0,[
+          [0,0,"markOpened() / beginStart()|m_activeEpoch = 1 · m_requestedEpoch = 1 · m_epochPlan.m_epoch = 1"],
+          [0,2,"reset(participants, 1)|Barrier.m_requestedEpoch = 1 · m_releasedEpoch = 1"],
+          [0,6,"SyncClockSet::resetForEpoch(1, startSec)|audioClock.m_epoch = 1 · externalClock.m_epoch = 1"],
+          [0,4,"SdlAudioOutput::open()|AudioOutput.m_epoch = 1"],
+          [1,3,"Demux 读包贴 packet.epoch = 1|Decode 产帧贴 VideoFrame / AudioFrame.epoch = 1"],
+          [5,6,"SDL 回调快照 callbackEpoch = 1|MediaClock::setPts(pts, 1) -> 1 == m_epoch 接收更新"]
+        ]],
+        ["par","② Seek 触发代次抬升（Epoch 1 → 2 · 识别在途与打断旧代次）",2,[
+          [0,1,"waitOrTakeDemuxSeek(localEpoch=1)|PlayerControl.m_requestedEpoch = 2（> m_activeEpoch = 1）"],
+          [0,0,"hasOutstandingSeekLocked() = true|interruptedLocked(1) 立刻为 true，拦截旧代次 EOF / SeekCompleted"],
+          [1,4,"SdlAudioOutput::flush(2)|AudioOutput.m_epoch: 1 → 2（清空旧 PCM，打断旧代次 pushFrame / setEof）"],
+          [1,2,"beginPhase1(2)|Barrier.m_requestedEpoch: 1 → 2（等待 3 路下游 ACK）"],
+          [3,2,"下游退出 Epoch 1 · flush 解码器与 swr|ackAndWait(2) 停泊在安全点",true],
+          [4,3,"陈旧 pushFrame(epoch=1) / setEof(1)|1 != AudioOutput.m_epoch(2) -> 立即返回不阻塞",true]
+        ]],
+        ["critical","③ Phase 2 原子提交新代次（Epoch 2 正式生效）",1,[
+          [2,1,"3 路 ACK 齐备 · 全下游静止",true],
+          [1,6,"SyncClockSet::resetForEpoch(2, targetSec)|audioClock.m_epoch: 1 → 2 · externalClock.m_epoch: 1 → 2"],
+          [1,0,"tryCommitSeekEpoch(req, newEpoch=2)|m_activeEpoch: 1 → 2 · m_epochPlan.m_epoch = 2"],
+          [1,2,"releasePhase2(2)|Barrier.m_releasedEpoch: 1 → 2（放行全部下游）"],
+          [2,3,"enterNextEpoch() 加载新 EpochPlan|下游 plan.m_epoch: 1 → 2（Demux localEpoch = 2）",true]
+        ]],
+        ["alt","④ 跨线程陈旧数据防火墙（旧回调 / 旧包 / 旧帧自动丢弃）",3,[
+          [5,6,"[竞态] 切代瞬间仍在途的旧 SDL 回调上报 (oldPts, callbackEpoch=1)|MediaClock::setPts(oldPts, 1): 1 != m_epoch(2) -> 静默丢弃"],
+          [3,3,"decodeEpoch / presentEpoch 兜底核对|packet.epoch != 2 或 frame.epoch != 2 -> 直接丢弃"],
+          [3,4,"新代次帧 pushFrame(epoch=2) 入队|2 == AudioOutput.m_epoch(2) -> 正常消费"],
+          [5,6,"新代次 SDL 回调快照 callbackEpoch = 2|MediaClock::setPts(newPts, 2) -> 2 == m_epoch(2) 正常推进"],
+          [3,0,"首帧上屏通知 notifySeekCompleted(2, pts)|stats().epoch / PlayerEvent.epoch 对外统一为 2"]
         ]]
       ]
     }
