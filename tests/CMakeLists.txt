@@ -9,10 +9,11 @@ endif()
 find_program(MYMEDIA_FFMPEG_EXECUTABLE ffmpeg HINTS "${FFMPEG_ROOT}/bin" REQUIRED)
 
 add_library(mymedia_tests_whitebox OBJECT
-    libs/engine/case_control_barrier.cpp
     libs/engine/case_media_clock.cpp
     libs/engine/case_player_control_unit.cpp
     libs/engine/case_demux_decode.cpp
+    libs/engine/case_decode_scheduler.cpp
+    libs/engine/case_resource_governor.cpp
     integration/case_m0_smoke.cpp)
 target_link_libraries(mymedia_tests_whitebox PRIVATE
     mymedia_engine_internal
@@ -32,6 +33,8 @@ file(GLOB _public_cases CONFIGURE_DEPENDS
 set(_public_test_sources
     ${_public_cases}
     libs/engine/case_video_converter.cpp
+    libs/engine/case_epoch_fence.cpp
+    integration/case_multistream_headless.cpp
     integration/case_player.cpp
     integration/case_player_control.cpp)
 if(MYMEDIA_BUILD_QT6_PLAYER)
@@ -64,7 +67,12 @@ endif()
 foreach(target IN ITEMS mymedia_tests_whitebox mymedia_tests_public)
     target_compile_definitions(${target} PRIVATE SDL_MAIN_HANDLED)
 endforeach()
-set(_test_sources_with_definitions libs/engine/case_demux_decode.cpp integration/case_player.cpp integration/case_player_control.cpp)
+set(_test_sources_with_definitions
+    libs/engine/case_demux_decode.cpp
+    libs/engine/case_epoch_fence.cpp
+    integration/case_multistream_headless.cpp
+    integration/case_player.cpp
+    integration/case_player_control.cpp)
 if(MYMEDIA_BUILD_QT6_PLAYER)
     list(APPEND _test_sources_with_definitions apps/player_qt6/case_player_controller.cpp)
 endif()

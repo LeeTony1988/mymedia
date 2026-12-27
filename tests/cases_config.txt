@@ -4,11 +4,15 @@
 
 M0SmokeTest.*
 BoundedQueueTest.*
+BoundedPacketQueueTest.*
 LogAndStatusTest.*
 MediaClockTest.*
-ControlBarrierTest.*
+DecodeSchedulerTest.*
+ResourceGovernorTest.*
 DemuxDecodeTest.*
 VideoConverterTest.*
+EpochFenceTest.*
+MultiStreamHeadlessTest.*
 PlayerTest.*
 PlayerControlTest.*
 PlayerControlUnitTest.*
