@@ -16,6 +16,11 @@ inline QGuiApplication* ensureGuiApplication()
     if (!QCoreApplication::instance())
     {
         qputenv("QT_QPA_PLATFORM", qgetenv("QT_QPA_PLATFORM").isEmpty() ? QByteArray{"offscreen"} : qgetenv("QT_QPA_PLATFORM"));
+        if (qgetenv("QT_QPA_PLATFORM") == "offscreen")
+        {
+            qputenv("QT_QUICK_BACKEND", QByteArray{"rhi"});
+            qputenv("QSG_RHI_BACKEND", QByteArray{"null"});
+        }
         SystemFonts::preparePlatform();
         static int argc{kGuiApplicationArgumentCount};
         static char appName[]{"mymedia_tests"};

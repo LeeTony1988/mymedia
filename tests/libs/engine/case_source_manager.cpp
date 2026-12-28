@@ -1,4 +1,11 @@
 #include "stage_c_test_helpers.h"
+#include "integration/stage_b_media.h"
+#if defined(MYMEDIA_TEST_PROTOCOL) && defined(_WIN32)
+#include "integration/stage_c_loopback_servers.h"
+#include "integration/stage_c_media.h"
+#include <mymedia/protocol/protocol_source_factory.h>
+#include <future>
+#endif
 #include <gtest/gtest.h>
 #include <atomic>
 #include <condition_variable>
@@ -9,6 +16,144 @@
 
 namespace mymedia::tests
 {
+namespace
+{
+void checkFfmpegPacket(const std::string& url)
+{
+    constexpr std::size_t kOnePacket{1};
+    CaptureSink sink{};
+    std::shared_ptr<engine::IMediaSource> source{};
+    const base::Status opened{engine::createFfmpegStreamSourceFactory()->createSource(url, source)};
+    ASSERT_TRUE(opened.ok()) << opened.message;
+    ASSERT_NE(source, nullptr);
+    EXPECT_TRUE(source->mediaInfo().hasVideo());
+    EXPECT_TRUE(source->mediaInfo().hasAudio());
+    ASSERT_TRUE(source->attachSink(&sink, engine::kInitialEpoch).ok());
+    bool eof{};
+    const base::Status read{source->pullBatch(kOnePacket, engine::kInitialEpoch, eof)};
+    source->detachSink();
+    ASSERT_TRUE(read.ok()) << read.message;
+    ASSERT_FALSE(sink.m_packets.empty());
+    const engine::MediaPacket& packet{sink.m_packets.front()};
+    EXPECT_TRUE(packet.mediaType == engine::MediaType::Video || packet.mediaType == engine::MediaType::Audio);
+    EXPECT_GT(packet.size, 0U);
+    EXPECT_NE(packet.data, nullptr);
+}
+} // namespace
+
+TEST(SourceManagerTest, TC_ENG_01_LocalFactoryRejectsNetworkProtocols)
+{
+    const auto factory{engine::createLocalFileSourceFactory()};
+    for (const char* url : {"http://127.0.0.1:18080/live.flv", "rtmp://127.0.0.1:1935/live/test",
+             "rtsp://127.0.0.1:8554/stream"})
+    {
+        SCOPED_TRACE(url);
+        std::shared_ptr<engine::IMediaSource> source{};
+        EXPECT_FALSE(factory->createSource(url, source).ok());
+        EXPECT_FALSE(source);
+    }
+#if defined(MYMEDIA_TEST_PROTOCOL) && defined(_WIN32)
+    // A closed port alone would also fail with a permissive whitelist.
+    HttpFlvLoopbackServer server{stage_c::liveFlv(), stage_c::kWaitLimit};
+    ASSERT_TRUE(server.start());
+    std::shared_ptr<engine::IMediaSource> source{};
+    EXPECT_FALSE(factory->createSource(stage_c::liveUrl(server.port()), source).ok());
+    EXPECT_EQ(server.acceptedConnections(), 0U);
+#endif
+}
+
+TEST(SourceManagerTest, TC_ENG_02_FfmpegReadsLocalPacket)
+{
+    checkFfmpegPacket(stage_b::samplePath());
+}
+
+TEST(SourceManagerTest, TC_ENG_04_LocalFileIsSeekable)
+{
+    std::shared_ptr<engine::IMediaSource> source{};
+    ASSERT_TRUE(engine::createFfmpegStreamSourceFactory()->createSource(stage_b::samplePath(), source).ok());
+    ASSERT_NE(source, nullptr);
+    EXPECT_FALSE(source->capabilities().isLive);
+    EXPECT_TRUE(source->capabilities().seekable);
+}
+
+#if defined(MYMEDIA_TEST_PROTOCOL) && defined(_WIN32)
+TEST(SourceManagerTest, TC_ENG_02_FfmpegReadsLivePacket)
+{
+    HttpFlvLoopbackServer server{stage_c::liveFlv(), stage_c::kWaitLimit};
+    ASSERT_TRUE(server.start());
+    checkFfmpegPacket(stage_c::liveUrl(server.port()));
+}
+
+TEST(SourceManagerTest, TC_ENG_03_InterruptsBlockedOpen)
+{
+    constexpr std::chrono::milliseconds kBeforeCancel{150};
+    constexpr std::chrono::milliseconds kCancelLimit{1500};
+    HttpFlvLoopbackServer server{{}, stage_c::kWaitLimit, HttpFlvLoopbackServer::Ending::Silent};
+    ASSERT_TRUE(server.start());
+    auto cancelled{std::make_shared<std::atomic<bool>>(false)};
+    std::future<base::Status> result{std::async(std::launch::async, [cancelled, url = stage_c::liveUrl(server.port())] {
+        std::shared_ptr<engine::IMediaSource> source{};
+        return engine::createFfmpegStreamSourceFactory()->createSource(url, source, cancelled);
+    })};
+    const auto deadline{stage_c::Clock::now() + stage_c::kWaitLimit};
+    while (!server.acceptedConnections() && stage_c::Clock::now() < deadline)
+        std::this_thread::sleep_for(stage_c::kPollDelay);
+    ASSERT_EQ(server.acceptedConnections(), 1U);
+    ASSERT_EQ(result.wait_for(kBeforeCancel), std::future_status::timeout);
+    const auto start{stage_c::Clock::now()};
+    cancelled->store(true, std::memory_order_release);
+    const std::future_status state{result.wait_for(kCancelLimit)};
+    const auto elapsed{stage_c::Clock::now() - start};
+    std::cout << "Blocked open cancellation: "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
+    if (state != std::future_status::ready)
+        server.stop();
+    ASSERT_EQ(state, std::future_status::ready);
+    EXPECT_LT(elapsed, kCancelLimit);
+    const base::Status status{result.get()};
+    EXPECT_EQ(status.code, base::ErrorCode::Aborted) << status.message;
+}
+
+TEST(SourceManagerTest, TC_ENG_04_DurationlessStreamIsLive)
+{
+    HttpFlvLoopbackServer server{stage_c::liveFlv(), stage_c::kWaitLimit};
+    ASSERT_TRUE(server.start());
+    std::shared_ptr<engine::IMediaSource> source{};
+    const base::Status opened{engine::createFfmpegStreamSourceFactory()->createSource(
+        stage_c::liveUrl(server.port()), source)};
+    ASSERT_TRUE(opened.ok()) << opened.message;
+    ASSERT_NE(source, nullptr);
+    EXPECT_LE(source->mediaInfo().durationSec, 0.0);
+    EXPECT_TRUE(source->capabilities().isLive);
+    EXPECT_FALSE(source->capabilities().seekable);
+}
+
+TEST(SourceManagerTest, TC_ENG_05_ProtocolAndFfmpegUseIndependentUpstreams)
+{
+    constexpr std::size_t kIndependentConnections{2};
+    HttpFlvLoopbackServer server{stage_c::liveFlv(), stage_c::kWaitLimit};
+    ASSERT_TRUE(server.start());
+    const std::string url{stage_c::liveUrl(server.port())};
+    engine::SourceManager asio{std::make_shared<protocol::ProtocolSourceFactory>()};
+    engine::SourceManager ffmpeg{engine::createFfmpegStreamSourceFactory()};
+    std::shared_ptr<engine::IMediaSource> first{};
+    std::shared_ptr<engine::IMediaSource> second{};
+    const base::Status opened{asio.acquireSource(url, first)};
+    ASSERT_TRUE(opened.ok()) << opened.message;
+    EXPECT_EQ(asio.stats().totalUpstreamOpens, 1U);
+    EXPECT_EQ(ffmpeg.stats().totalUpstreamOpens, 0U);
+    const base::Status other{ffmpeg.acquireSource(url, second)};
+    ASSERT_TRUE(other.ok()) << other.message;
+    EXPECT_NE(first, second);
+    EXPECT_EQ(server.acceptedConnections(), kIndependentConnections);
+    EXPECT_EQ(asio.stats().totalUpstreamOpens, 1U);
+    EXPECT_EQ(ffmpeg.stats().totalUpstreamOpens, 1U);
+    EXPECT_EQ(asio.stats().activeLiveSubscribers, 1U);
+    second.reset();
+    EXPECT_EQ(asio.stats().activeLiveSubscribers, 1U);
+}
+#endif
+
 TEST(SourceManagerTest, RedactUrlForLogMasksCredentialsAndSensitiveQueryParams)
 {
     const std::string url{"rtmp://admin:supersecret@10.0.0.1:1935/live/ch1?token=abc123&sig=deadbeef&view=hd&key=xyz&password=p1&secret=s1&auth=tok#frag"};

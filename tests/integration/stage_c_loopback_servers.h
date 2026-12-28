@@ -24,7 +24,7 @@ std::size_t processThreadCount() noexcept;
 class HttpFlvLoopbackServer final
 {
 public:
-    enum class Ending { Disconnect, FinalChunk };
+    enum class Ending { Disconnect, FinalChunk, Silent };
     HttpFlvLoopbackServer(std::vector<uint8_t> payload, std::chrono::milliseconds connectionLifetime,
                           Ending ending = Ending::Disconnect)
         : m_payload{std::move(payload)}, m_connectionLifetime{connectionLifetime}, m_ending{ending} {}

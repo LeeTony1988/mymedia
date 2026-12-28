@@ -74,6 +74,16 @@ void HttpFlvLoopbackServer::acceptLoop()
 
 void HttpFlvLoopbackServer::serve(SOCKET client)
 {
+    if (m_ending == Ending::Silent)
+    {
+        constexpr std::chrono::milliseconds kStopPoll{10};
+        const auto deadline{std::chrono::steady_clock::now() + m_connectionLifetime};
+        while (m_running && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(kStopPoll);
+        ::shutdown(client, SD_BOTH);
+        ::closesocket(client);
+        return;
+    }
     const char response[] = "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n";
     ::send(client, response, static_cast<int>(std::strlen(response)), 0);
     const std::string chunkHeader{[](std::size_t size) {

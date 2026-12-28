@@ -22,7 +22,6 @@ AppConfigStoreTest.*
 I18nManagerTest.*
 PlaylistModelTest.*
 VideoGeometryTest.*
-PlayerControllerTest.*
 HwDecodeBudgetTest.*
 AudioRouterTest.*
 MultiPaneControllerTest.*

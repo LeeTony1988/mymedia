@@ -28,15 +28,19 @@ inline std::string pathFor(const std::string& suffix)
             ("stage-c-" + std::to_string(Clock::now().time_since_epoch().count()) + suffix)).string();
 }
 
-inline Bytes generateClip(const std::string& suffix)
+inline Bytes generateClip(const std::string& suffix, bool live = false)
 {
+    // Leave enough media for probing without closing the chunked HTTP stream.
+    constexpr int kLiveDurationSec{7};
+    constexpr int kLiveWidth{128};
+    constexpr int kLiveHeight{72};
     const std::string path{pathFor(suffix)};
     std::string command{"\"" MYMEDIA_FFMPEG_EXECUTABLE "\" -nostdin -y -v error -f lavfi -i \"testsrc2=size="
-        + std::to_string(kWidth) + "x" + std::to_string(kHeight) + ":rate=" + std::to_string(kFps)
+        + std::to_string(live ? kLiveWidth : kWidth) + "x" + std::to_string(live ? kLiveHeight : kHeight) + ":rate=" + std::to_string(kFps)
         + "\" -f lavfi -i \"sine=sample_rate=" + std::to_string(engine::kDefaultAudioSampleRate)
-        + "\" -t " + std::to_string(kDurationSec) + " -c:v libx264 -preset ultrafast -pix_fmt yuv420p"
+        + "\" -t " + std::to_string(live ? kLiveDurationSec : kDurationSec) + " -c:v libx264 -preset ultrafast -pix_fmt yuv420p"
         " -bf 0 -sc_threshold 0 -g " + std::to_string(kGopFrames) + " -c:a aac -ac "
-        + std::to_string(engine::kDefaultAudioChannels) + " \"" + path + "\""};
+        + std::to_string(engine::kDefaultAudioChannels) + (live ? " -flvflags no_duration_filesize" : "") + " \"" + path + "\""};
 #ifdef _WIN32
     command = "\"" + command + "\"";
 #endif
@@ -49,6 +53,17 @@ inline Bytes generateClip(const std::string& suffix)
     std::filesystem::remove(path, error);
     EXPECT_FALSE(error) << error.message();
     return bytes;
+}
+
+inline const Bytes& liveFlv()
+{
+    static const Bytes bytes{generateClip(".flv", true)};
+    return bytes;
+}
+
+inline std::string liveUrl(uint16_t port)
+{
+    return "http://127.0.0.1:" + std::to_string(port) + "/live.flv?token=secret";
 }
 
 inline const Bytes& flv()

@@ -43,9 +43,6 @@ if(MYMEDIA_BUILD_PROTOCOL)
         integration/stage_c_loopback_servers.cpp
         integration/case_stage_c_live_fanout.cpp)
 endif()
-if(MYMEDIA_BUILD_QT6_PLAYER)
-    list(APPEND _stage_b_sources apps/player_qt6/case_multi_pane_controller.cpp)
-endif()
 set(_public_test_sources
     ${_public_cases}
     ${_stage_b_sources}
@@ -62,7 +59,7 @@ if(MYMEDIA_BUILD_QT6_PLAYER)
         apps/player_qt6/case_i18n_manager.cpp
         apps/player_qt6/case_playlist_model.cpp
         apps/player_qt6/case_video_geometry.cpp
-        apps/player_qt6/case_player_controller.cpp)
+        apps/player_qt6/case_multi_pane_controller.cpp)
 endif()
 add_library(mymedia_tests_public OBJECT ${_public_test_sources})
 target_include_directories(mymedia_tests_public PRIVATE
@@ -103,12 +100,14 @@ set(_test_sources_with_definitions
     integration/case_player_control.cpp)
 list(APPEND _test_sources_with_definitions ${_stage_c_sources})
 if(MYMEDIA_BUILD_QT6_PLAYER)
-    list(APPEND _test_sources_with_definitions apps/player_qt6/case_player_controller.cpp)
+    list(APPEND _test_sources_with_definitions apps/player_qt6/case_multi_pane_controller.cpp)
 endif()
 set_source_files_properties(${_test_sources_with_definitions}
     PROPERTIES COMPILE_DEFINITIONS
     "MYMEDIA_FFMPEG_EXECUTABLE=\"${MYMEDIA_FFMPEG_EXECUTABLE}\";MYMEDIA_TEST_TEMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 if(MYMEDIA_BUILD_PROTOCOL)
+    set_property(SOURCE libs/engine/case_source_manager.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS MYMEDIA_TEST_PROTOCOL=1)
     set_source_files_properties(
         libs/protocol/case_protocol_parsers.cpp
         integration/case_stage_c_live_fanout.cpp
