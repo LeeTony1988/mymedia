@@ -27,3 +27,8 @@ HwDecodeBudgetTest.*
 AudioRouterTest.*
 MultiPaneControllerTest.*
 StageBStressTest.*
+LiveStreamHubTest.*
+StreamRecorderTest.*
+SourceManagerTest.*
+ProtocolParsersTest.*
+StageCLiveFanoutTest.*

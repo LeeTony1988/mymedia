@@ -34,6 +34,15 @@ set(_stage_b_sources
     libs/engine/case_hw_decode_budget.cpp
     libs/engine/case_audio_router.cpp
     integration/case_stage_b_stress.cpp)
+set(_stage_c_sources
+    libs/engine/case_live_stream_hub.cpp
+    libs/engine/case_source_manager.cpp)
+if(MYMEDIA_BUILD_PROTOCOL)
+    list(APPEND _stage_c_sources
+        libs/protocol/case_protocol_parsers.cpp
+        integration/stage_c_loopback_servers.cpp
+        integration/case_stage_c_live_fanout.cpp)
+endif()
 if(MYMEDIA_BUILD_QT6_PLAYER)
     list(APPEND _stage_b_sources apps/player_qt6/case_multi_pane_controller.cpp)
 endif()
@@ -45,6 +54,7 @@ set(_public_test_sources
     integration/case_multistream_headless.cpp
     integration/case_player.cpp
     integration/case_player_control.cpp)
+list(APPEND _public_test_sources ${_stage_c_sources})
 if(MYMEDIA_BUILD_QT6_PLAYER)
     list(APPEND _public_test_sources
         apps/player_qt6/case_cli_options.cpp
@@ -68,6 +78,12 @@ target_link_libraries(mymedia_tests_public PRIVATE
     mymedia::base
     SDL2::SDL2
     GTest::gtest)
+if(MYMEDIA_BUILD_PROTOCOL)
+    target_link_libraries(mymedia_tests_public PRIVATE mymedia::protocol)
+    if(WIN32)
+        target_link_libraries(mymedia_tests_public PRIVATE ws2_32)
+    endif()
+endif()
 if(MYMEDIA_BUILD_QT6_PLAYER)
     target_link_libraries(mymedia_tests_public PRIVATE
         mymedia_player_qt6_core
@@ -85,12 +101,20 @@ set(_test_sources_with_definitions
     integration/case_multistream_headless.cpp
     integration/case_player.cpp
     integration/case_player_control.cpp)
+list(APPEND _test_sources_with_definitions ${_stage_c_sources})
 if(MYMEDIA_BUILD_QT6_PLAYER)
     list(APPEND _test_sources_with_definitions apps/player_qt6/case_player_controller.cpp)
 endif()
 set_source_files_properties(${_test_sources_with_definitions}
     PROPERTIES COMPILE_DEFINITIONS
     "MYMEDIA_FFMPEG_EXECUTABLE=\"${MYMEDIA_FFMPEG_EXECUTABLE}\";MYMEDIA_TEST_TEMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+if(MYMEDIA_BUILD_PROTOCOL)
+    set_source_files_properties(
+        libs/protocol/case_protocol_parsers.cpp
+        integration/case_stage_c_live_fanout.cpp
+        PROPERTIES COMPILE_DEFINITIONS
+        "MYMEDIA_TEST_SOURCE_ROOT=\"${PROJECT_SOURCE_DIR}\";MYMEDIA_FFMPEG_EXECUTABLE=\"${MYMEDIA_FFMPEG_EXECUTABLE}\";MYMEDIA_TEST_TEMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+endif()
 
 add_executable(mymedia_tests main.cpp)
 target_compile_definitions(mymedia_tests PRIVATE
@@ -117,6 +141,9 @@ if(WIN32)
     foreach(module IN ITEMS base engine audio_sdl)
         list(APPEND _test_env_mods "PATH=path_list_prepend:$<TARGET_FILE_DIR:mymedia_${module}>")
     endforeach()
+    if(MYMEDIA_BUILD_PROTOCOL)
+        list(APPEND _test_env_mods "PATH=path_list_prepend:$<TARGET_FILE_DIR:mymedia_protocol>")
+    endif()
     set(_mymedia_ffmpeg_bin_dir "")
     if(FFMPEG_ROOT AND EXISTS "${FFMPEG_ROOT}/bin")
         set(_mymedia_ffmpeg_bin_dir "${FFMPEG_ROOT}/bin")
@@ -152,5 +179,5 @@ endif()
 set_tests_properties(mymedia_tests PROPERTIES
     ENVIRONMENT "${_test_environment}"
     ENVIRONMENT_MODIFICATION "${_test_env_mods}"
-    TIMEOUT 120
+    TIMEOUT 240
 )

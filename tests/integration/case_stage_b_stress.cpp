@@ -8,6 +8,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <tlhelp32.h>
 
 namespace
@@ -18,6 +19,8 @@ constexpr std::size_t kRouteCount{16};
 constexpr uint32_t kHardwareBudget{8};
 constexpr std::size_t kThreadLimit{28};
 constexpr uint64_t kWorkingSetLimit{static_cast<uint64_t>(1.2 * 1024 * mymedia::base::kBytesPerMiB)};
+constexpr uint64_t kPriorSuiteFootprint{350ULL * mymedia::base::kBytesPerMiB};
+constexpr SIZE_T kTrimWorkingSet{static_cast<SIZE_T>(-1)};
 constexpr auto kWarmup{1s};
 constexpr auto kHalfWindow{1600ms};
 constexpr auto kSamplePeriod{100ms};
@@ -45,6 +48,20 @@ std::size_t processThreadCount()
 
 TEST(StageBStressTest, SixteenRoutesHwBudgetAndAudioRouterSteadyStress)
 {
+    const HANDLE process{GetCurrentProcess()};
+    PROCESS_MEMORY_COUNTERS memory{};
+    ASSERT_NE(GetProcessMemoryInfo(process, &memory, sizeof(memory)), FALSE) << GetLastError();
+    const SIZE_T entryBytes{memory.WorkingSetSize};
+    // Earlier multi-route tests can leave hundreds of MiB resident in this process.
+    // Trim once before any device or runtime exists. All peak samples remain absolute.
+    if (entryBytes >= kPriorSuiteFootprint)
+    {
+        ASSERT_NE(SetProcessWorkingSetSize(process, kTrimWorkingSet, kTrimWorkingSet), FALSE) << GetLastError();
+        ASSERT_NE(GetProcessMemoryInfo(process, &memory, sizeof(memory)), FALSE) << GetLastError();
+    }
+    std::cout << "[B4] entryMiB=" << static_cast<double>(entryBytes) / mymedia::base::kBytesPerMiB
+              << " preRuntimeMiB=" << static_cast<double>(memory.WorkingSetSize) / mymedia::base::kBytesPerMiB
+              << std::endl;
     const std::size_t baseline{processThreadCount()};
     stage_b::DummyAudio audio{};
     ASSERT_NO_FATAL_FAILURE(audio.initialize());
