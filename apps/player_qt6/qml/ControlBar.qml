@@ -5,7 +5,7 @@ import MyMedia.Player
 
 FocusScope {
     id: bar
-    required property PlayerController controller
+    required property MultiPaneController controller
     required property bool fullscreen
     required property bool controlsVisible
     required property bool drawerOpen
@@ -75,7 +75,7 @@ FocusScope {
         height: Theme.progressHeight
         from: 0
         to: Math.max(0, bar.controller.durationSec)
-        enabled: bar.controller.hasMedia && !bar.controller.opening && progress.to > 0
+        enabled: bar.controller.seekable && !bar.controller.isLive && !bar.controller.opening && progress.to > 0
         Accessible.name: qsTr("Playback position")
         Keys.onLeftPressed: bar.controller.seekRelative(-Theme.seekStepSec)
         Keys.onRightPressed: bar.controller.seekRelative(Theme.seekStepSec)
@@ -120,11 +120,28 @@ FocusScope {
             TimeLabel {
                 text: Theme.formatTime(progress.seeking ? progress.value : bar.controller.positionSec)
             }
+            Rectangle {
+                visible: bar.controller.isLive
+                anchors.verticalCenter: parent.verticalCenter
+                color: Theme.danger
+                radius: Theme.radiusSm
+                width: liveLabel.implicitWidth + Theme.space3
+                height: Theme.liveHeight
+                TimeLabel {
+                    id: liveLabel
+                    anchors.centerIn: parent
+                    text: qsTr("LIVE")
+                    font.bold: true
+                    font.pixelSize: Theme.fontSizeSm
+                }
+            }
             TimeLabel {
+                visible: !bar.controller.isLive
                 text: "/"
                 color: Theme.muted
             }
             TimeLabel {
+                visible: !bar.controller.isLive
                 text: Theme.formatTime(bar.controller.durationSec)
                 color: Theme.muted
             }

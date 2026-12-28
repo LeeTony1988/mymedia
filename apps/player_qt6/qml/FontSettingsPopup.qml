@@ -7,7 +7,7 @@ import MyMedia.Player
 Popup {
     id: popup
     objectName: "fontSettingsPopup"
-    required property PlayerController controller
+    required property MultiPaneController controller
     property string selectedFamily: popup.controller.fontFamily
     readonly property string query: search.text.trim().toLowerCase()
     readonly property list<string> installedFonts: SystemFonts.families

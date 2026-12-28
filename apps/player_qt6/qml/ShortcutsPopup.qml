@@ -45,7 +45,7 @@ Popup {
         Layout.fillWidth: true
         Layout.leftMargin: Theme.space3
         Layout.rightMargin: Theme.space3
-        Layout.preferredHeight: Theme.menuRowHeight
+        Layout.preferredHeight: Theme.shortcutHeight
         spacing: Theme.space3
         Text {
             Layout.fillWidth: true
@@ -116,6 +116,9 @@ Popup {
             }
             CinemaMenuSeparator { Layout.fillWidth: true }
             ShortcutRow { description: qsTr("Open local file"); keys: "Ctrl+O" }
+            ShortcutRow { description: qsTr("Open stream"); keys: "Ctrl+U" }
+            ShortcutRow { description: qsTr("Concurrency console"); keys: "Ctrl+Shift+M" }
+            ShortcutRow { description: qsTr("Switch layout"); keys: "Alt+1..6" }
             ShortcutRow { description: qsTr("Play / Pause"); keys: qsTr("Space") }
             ShortcutRow {
                 description: qsTr("Seek backward / forward %1 s").arg(Theme.seekStepSec)
@@ -128,7 +131,7 @@ Popup {
             ShortcutRow { description: qsTr("Playback statistics"); keys: "O" }
             ShortcutRow {
                 Layout.bottomMargin: Theme.space2
-                description: qsTr("Close panel / Exit full screen")
+                description: qsTr("Close panel / Restore pane / Exit full screen")
                 keys: "Esc"
             }
         }

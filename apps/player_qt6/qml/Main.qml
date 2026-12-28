@@ -6,17 +6,18 @@ import MyMedia.Player
 
 Window {
     id: root
-    required property PlayerController controller
+    required property MultiPaneController controller
     required property I18nManager i18n
-    property MultiPaneController multiPane: null
-    readonly property bool gridActive: root.multiPane !== null && root.multiPane.layoutCount > 1
-
+    property bool streamOpen: false
+    property bool consoleOpen: false
+    property bool fillFromFile: false
+    readonly property bool textEditing: drawer.editing || root.activeFocusItem instanceof TextInput
+                                        || root.activeFocusItem instanceof TextEdit
     readonly property bool fullscreen: root.visibility === Window.FullScreen
-    readonly property bool popupActive: root.contextOpen || root.toolsOpen || root.shortcutsOpen || root.fontSettingsOpen
-    readonly property bool playbackKeys: !drawer.editing && !root.popupActive && !files.visible
-    readonly property bool stageKeys: root.playbackKeys && !root.gridActive && stage.activeFocus
-    readonly property bool canHide: (root.controller.playing || root.fullscreen)
-                                    && !bar.interacting && !root.drawerOpen && !root.popupActive && !files.visible
+    readonly property bool popupActive: root.contextOpen || root.toolsOpen || root.shortcutsOpen
+                                        || root.fontSettingsOpen || root.streamOpen
+    readonly property bool playbackKeys: !root.textEditing && !root.popupActive && !files.visible
+    readonly property bool stageKeys: root.playbackKeys && !bar.activeFocus && !drawer.activeFocus
     property bool contextOpen: false
     property point contextPoint
     property bool restoreMaximized: false
@@ -26,6 +27,8 @@ Window {
     property bool fontSettingsOpen: false
     property real toolsRight: 0
     property bool controlsVisible: true
+    readonly property bool canHide: (root.controller.playing || root.fullscreen)
+                                    && !root.consoleOpen && !bar.interacting && !root.drawerOpen && !root.popupActive && !files.visible
     property int normalWidth: Math.max(root.minimumWidth, root.controller.windowWidth)
     property int normalHeight: Math.max(root.minimumHeight, root.controller.windowHeight)
 
@@ -105,6 +108,8 @@ Window {
         anchors.left: parent.left
         anchors.right: parent.right
         mediaTitle: root.controller.playing || root.controller.paused ? root.controller.title : ""
+        focusPane: root.controller.focusPane
+        layoutCount: root.controller.layoutCount
         toolsOpen: root.toolsOpen
         onPointerMoved: root.revealControls()
         onOpenRequested: files.open()
@@ -113,9 +118,8 @@ Window {
             root.toolsOpen = !root.toolsOpen
         }
     }
-    VideoStage {
+    MultiPaneStage {
         id: stage
-        visible: !root.gridActive
         anchors.top: root.fullscreen ? parent.top : titleBar.bottom
         anchors.bottom: parent.bottom
         anchors.left: parent.left
@@ -136,13 +140,6 @@ Window {
         onContextMenuRequested: function(x: real, y: real): void {
             root.contextPoint = stage.mapToItem(root.contentItem, x, y)
             root.contextOpen = true
-        }
-    }
-    Loader {
-        anchors.fill: stage
-        active: root.gridActive
-        sourceComponent: MultiPaneGrid {
-            controller: root.multiPane
         }
     }
     ControlBar {
@@ -171,6 +168,7 @@ Window {
     ResizeHandles { anchors.fill: parent }
 
     Loader {
+        parent: root.contentItem
         active: root.contextOpen
         asynchronous: true
         sourceComponent: StageContextMenu {
@@ -185,9 +183,12 @@ Window {
             onFullscreenRequested: root.toggleFullscreen()
             onPlaylistRequested: root.drawerOpen = !root.drawerOpen
             onShortcutsRequested: root.shortcutsOpen = true
+            onOpenStreamRequested: root.streamOpen = true
+            onConcurrencyRequested: root.consoleOpen = true
         }
     }
     Loader {
+        parent: root.contentItem
         active: root.toolsOpen
         asynchronous: true
         sourceComponent: ToolsPopup {
@@ -200,10 +201,13 @@ Window {
             Component.onCompleted: toolsPopup.open()
             onFontSettingsRequested: root.fontSettingsOpen = true
             onShortcutsRequested: root.shortcutsOpen = true
+            onOpenStreamRequested: root.streamOpen = true
+            onConcurrencyRequested: root.consoleOpen = true
             onClosed: root.toolsOpen = false
         }
     }
     Loader {
+        parent: root.contentItem
         active: root.shortcutsOpen
         asynchronous: true
         sourceComponent: ShortcutsPopup {
@@ -216,6 +220,7 @@ Window {
     }
 
     Loader {
+        parent: root.contentItem
         active: root.fontSettingsOpen
         asynchronous: true
         sourceComponent: FontSettingsPopup {
@@ -228,6 +233,36 @@ Window {
         }
     }
 
+    Loader {
+        parent: root.contentItem
+        active: root.streamOpen
+        asynchronous: true
+        sourceComponent: OpenStreamDialog {
+            id: streamDialog
+            parent: root.contentItem
+            anchors.centerIn: parent
+            controller: root.controller
+            Component.onCompleted: streamDialog.open()
+            onClosed: root.streamOpen = false
+        }
+    }
+    Loader {
+        parent: root.contentItem
+        active: root.consoleOpen
+        asynchronous: true
+        sourceComponent: ConcurrencyConsole {
+            id: consolePanel
+            parent: root.contentItem
+            controller: root.controller
+            Component.onCompleted: consolePanel.open()
+            onFilesRequested: function(fill: bool): void {
+                root.fillFromFile = fill
+                files.open()
+            }
+            onClosed: root.consoleOpen = false
+        }
+    }
+
     FileDialog {
         id: files
         title: qsTr("Open media files")
@@ -235,19 +270,43 @@ Window {
             if (!files.visible)
                 stage.forceActiveFocus()
         }
-        fileMode: FileDialog.OpenFiles
+        fileMode: root.fillFromFile ? FileDialog.OpenFile : FileDialog.OpenFiles
+        onRejected: root.fillFromFile = false
         nameFilters: [
             qsTr("Media files (*.mp4 *.mkv *.mov *.avi *.flv *.ts *.webm *.m4v *.mpg *.mpeg *.m3u8 *.mp3 *.m4a *.flac *.wav *.ogg *.aac *.opus *.wma)"),
             qsTr("All files (*)")
         ]
         onAccepted: {
-            if (files.selectedFiles.length === 1)
-                root.controller.openFile(files.selectedFile.toString())
-            else if (files.selectedFiles.length > 1)
+            if (root.fillFromFile)
+                root.controller.fillCurrentGrid(files.selectedFile.toString())
+            else
                 root.controller.openFiles(files.selectedFiles)
+            root.fillFromFile = false
         }
     }
 
+    Shortcut {
+        sequence: "Ctrl+U"
+        enabled: !root.popupActive && !files.visible
+        onActivated: root.streamOpen = true
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+M"
+        enabled: !root.popupActive && !files.visible
+        autoRepeat: false
+        onActivated: root.consoleOpen = !root.consoleOpen
+    }
+    Instantiator {
+        model: Theme.layouts
+        delegate: Shortcut {
+            id: layoutKey
+            required property int index
+            required property int modelData
+            sequence: "Alt+" + (layoutKey.index + 1)
+            enabled: root.playbackKeys
+            onActivated: root.controller.layoutCount = layoutKey.modelData
+        }
+    }
     Shortcut {
         sequence: "Ctrl+O"
         enabled: !root.popupActive && !files.visible
@@ -255,10 +314,17 @@ Window {
     }
     Shortcut {
         sequence: "Esc"
-        enabled: !root.popupActive && !files.visible && (root.drawerOpen || root.fullscreen)
+        // Modal popups handle Escape via their own close policy.
+        enabled: !root.popupActive && !files.visible
+                 && (root.drawerOpen || root.consoleOpen || root.controller.zoomedPane >= 0 || root.fullscreen)
+        autoRepeat: false
         onActivated: {
             if (root.drawerOpen)
                 root.drawerOpen = false
+            else if (root.consoleOpen)
+                root.consoleOpen = false
+            else if (root.controller.zoomedPane >= 0)
+                root.controller.toggleZoomPane(root.controller.zoomedPane)
             else if (root.fullscreen)
                 root.toggleFullscreen()
         }

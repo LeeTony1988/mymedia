@@ -6,7 +6,7 @@ import MyMedia.Player
 
 FocusScope {
     id: drawer
-    required property PlayerController controller
+    required property MultiPaneController controller
     required property bool drawerOpen
     readonly property bool editing: pathField.activeFocus
     signal closeRequested()

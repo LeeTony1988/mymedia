@@ -8,6 +8,8 @@ Rectangle {
     id: bar
     required property string mediaTitle
     required property bool toolsOpen
+    property int focusPane: 0
+    property int layoutCount: 1
     readonly property Window hostWindow: bar.Window.window as Window
     readonly property bool maximized: bar.hostWindow !== null && bar.hostWindow.visibility === Window.Maximized
     readonly property bool pinned: bar.hostWindow !== null && (bar.hostWindow.flags & Qt.WindowStaysOnTopHint) !== 0
@@ -63,7 +65,7 @@ Rectangle {
         anchors.centerIn: parent
         width: Math.max(0, bar.width - 2 * (actions.width + Theme.space6))
         horizontalAlignment: Text.AlignHCenter
-        text: bar.mediaTitle
+        text: bar.layoutCount > 1 && bar.mediaTitle.length ? qsTr("[#%1]").arg(bar.focusPane + 1) + " " + bar.mediaTitle : bar.mediaTitle
         textFormat: Text.PlainText
         color: Theme.primary
         font.family: Theme.fontUi

@@ -7,12 +7,14 @@ import MyMedia.Player
 Popup {
     id: popup
     objectName: "toolsPopup"
-    required property PlayerController controller
+    required property MultiPaneController controller
     required property I18nManager i18n
     signal shortcutsRequested()
     signal fontSettingsRequested()
+    signal openStreamRequested()
+    signal concurrencyRequested()
 
-    implicitWidth: Theme.menuWidth
+    implicitWidth: Theme.toolsWidth
     implicitHeight: column.implicitHeight + popup.topPadding + popup.bottomPadding
     padding: Theme.space1
     focus: true
@@ -56,12 +58,52 @@ Popup {
             CinemaMenuItem {
                 id: osd
                 Layout.fillWidth: true
-                nextEntry: language
+                nextEntry: openStream
                 icon.source: Theme.iconUrl("stats")
                 text: qsTr("Playback statistics")
                 shortcutHint: "O"
                 activeState: popup.controller.osdVisible
                 onTriggered: popup.controller.osdVisible = !popup.controller.osdVisible
+            }
+            SegmentBar {
+                Layout.fillWidth: true
+                Layout.margins: Theme.space1
+                labels: Theme.layoutLabels
+                selectedIndex: Theme.layouts.indexOf(popup.controller.layoutCount)
+                onChosen: function(index: int): void { popup.controller.layoutCount = Theme.layouts[index] }
+            }
+            CinemaMenuItem {
+                id: openStream
+                Layout.fillWidth: true
+                nextEntry: concurrency
+                text: qsTr("Open stream")
+                shortcutHint: "Ctrl+U"
+                onTriggered: { popup.openStreamRequested(); popup.close() }
+            }
+            CinemaMenuItem {
+                id: concurrency
+                Layout.fillWidth: true
+                nextEntry: language
+                text: qsTr("Concurrency console")
+                shortcutHint: "Ctrl+Shift+M"
+                onTriggered: { popup.concurrencyRequested(); popup.close() }
+            }
+            SegmentBar {
+                Layout.fillWidth: true
+                Layout.margins: Theme.space1
+                labels: [qsTr("Focus only"), qsTr("Mix all")]
+                selectedIndex: popup.controller.audioMixMode
+                onChosen: function(index: int): void { popup.controller.audioMixMode = index }
+            }
+            SegmentBar {
+                Layout.fillWidth: true
+                Layout.margins: Theme.space1
+                labels: ["Protocol", "FFmpeg"]
+                selectedIndex: popup.controller.streamBackend === "protocol" ? 0 : 1
+                disabledIndex: popup.controller.protocolBackendAvailable ? -1 : 0
+                onChosen: function(index: int): void {
+                    popup.controller.streamBackend = index === 0 ? "protocol" : "ffmpeg"
+                }
             }
             CinemaMenuItem {
                 id: language

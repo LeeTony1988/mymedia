@@ -73,11 +73,33 @@ QtObject {
     readonly property int loadingBarWidth: 168
     readonly property int loadingBarShortWidth: 104
     readonly property int menuWidth: 248
+    readonly property int dialogWidth: 420
+    readonly property int consoleWidth: 340
+    readonly property int toolsWidth: 310
+    readonly property int compactPaneWidth: 180
+    readonly property int statusCardWidth: 260
+    readonly property int statusMaxLines: 3
+    readonly property int compactActionSize: 28
+    readonly property int pillRadius: 14
+    readonly property int urlChipWidth: 144
+    readonly property int urlChipHeight: 26
+    readonly property int shortcutHeight: 27
+    readonly property int liveHeight: 20
+    readonly property list<int> layouts: [1, 4, 9, 16, 32, 64]
+    readonly property list<string> layoutLabels: ["1", "4", "9", "16", "32", "64"]
+    readonly property int wideLayout: 32
+    readonly property int wideColumns: 8
+    readonly property int percentage: 100
+    readonly property int maxConsoleGain: 2
+    readonly property int mixAll: 1
+    readonly property int focusOnly: 0
+    readonly property int consoleDivider: 2
+    readonly property real consoleMaxHeightRatio: 0.8
     readonly property int menuRowHeight: 32
     readonly property int playlistRowHeight: 40
     readonly property int playlistCache: 400
     readonly property int volumeWidth: 72
-    readonly property int osdWidth: 336
+    readonly property int osdWidth: 380
     readonly property int osdHeight: 460
     readonly property real osdLineSpacing: 1.4
     readonly property int hudSize: 80

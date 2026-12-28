@@ -6,7 +6,7 @@ qt_add_library(mymedia_player_qt6_core STATIC
     app_config_store.cpp app_config_store.h
     cli_options.cpp cli_options.h
     i18n_manager.cpp i18n_manager.h
-    player_controller.cpp player_controller.h
+    pane_object.cpp pane_object.h
     playlist_model.cpp playlist_model.h
     system_fonts.cpp system_fonts.h
     video_geometry.cpp video_geometry.h
@@ -24,6 +24,12 @@ target_link_libraries(mymedia_player_qt6_core
         Qt6::ShaderTools Qt6::Svg
     PRIVATE Qt6::GuiPrivate
 )
+if(MYMEDIA_BUILD_PROTOCOL)
+    target_link_libraries(mymedia_player_qt6_core PUBLIC mymedia::protocol)
+    target_compile_definitions(mymedia_player_qt6_core PUBLIC MYMEDIA_HAS_PROTOCOL=1)
+else()
+    target_compile_definitions(mymedia_player_qt6_core PUBLIC MYMEDIA_HAS_PROTOCOL=0)
+endif()
 if(WIN32)
     target_link_libraries(mymedia_player_qt6_core PRIVATE d3d11 dxgi)
 endif()
@@ -39,8 +45,9 @@ qt_add_qml_module(mymedia_player_qt6_core
         qml/Theme.qml
         qml/Main.qml
         qml/TitleBar.qml
-        qml/VideoStage.qml
-        qml/MultiPaneGrid.qml
+        qml/MultiPaneStage.qml
+        qml/OpenStreamDialog.qml
+        qml/ConcurrencyConsole.qml
         qml/ControlBar.qml
         qml/PlaylistDrawer.qml
         qml/ToolsPopup.qml
@@ -57,6 +64,8 @@ qt_add_qml_module(mymedia_player_qt6_core
         qml/components/WelcomeCard.qml
         qml/components/AudioCard.qml
         qml/components/OsdPanel.qml
+        qml/components/SegmentBar.qml
+        qml/components/StreamInput.qml
     RESOURCES
         resources/imgs/add.svg
         resources/imgs/check.svg
@@ -115,6 +124,11 @@ if(WIN32)
         get_filename_component(_ffmpeg_bin "${_ffmpeg_lib}/../bin" ABSOLUTE)
     endif()
     set(_deploy_script "${CMAKE_CURRENT_SOURCE_DIR}/deploy_qt6_player.cmake")
+    if(MYMEDIA_BUILD_PROTOCOL)
+        set(_protocol_dll_arg "-DPROTOCOL_DLL=$<TARGET_FILE:mymedia_protocol>")
+    else()
+        set(_protocol_dll_arg "-DPROTOCOL_DLL=")
+    endif()
     set_property(TARGET mymedia_player_qt6 APPEND PROPERTY LINK_DEPENDS "${_deploy_script}")
     add_custom_command(TARGET mymedia_player_qt6 POST_BUILD
         COMMAND "${CMAKE_COMMAND}"
@@ -130,6 +144,7 @@ if(WIN32)
             "-DBASE_DLL=$<TARGET_FILE:mymedia_base>"
             "-DENGINE_DLL=$<TARGET_FILE:mymedia_engine>"
             "-DAUDIO_DLL=$<TARGET_FILE:mymedia_audio_sdl>"
+            "${_protocol_dll_arg}"
             -P "${_deploy_script}"
         COMMENT "Deploying standalone Qt Quick player"
         VERBATIM

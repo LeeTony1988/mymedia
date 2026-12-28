@@ -6,10 +6,12 @@ import MyMedia.Player
 
 Popup {
     id: contextMenu
-    required property PlayerController controller
+    required property MultiPaneController controller
     required property bool fullscreen
     required property bool drawerOpen
     signal openRequested()
+    signal openStreamRequested()
+    signal concurrencyRequested()
     signal fullscreenRequested()
     signal playlistRequested()
     signal shortcutsRequested()
@@ -56,14 +58,15 @@ Popup {
         activeFocusOnTab: true
         Keys.onEscapePressed: contextMenu.close()
 
+        component Entry: CinemaMenuItem { implicitHeight: Theme.shortcutHeight }
         ColumnLayout {
             id: column
             anchors.fill: parent
             spacing: 0
-            CinemaMenuItem {
+            Entry {
                 id: openFile
                 Layout.fillWidth: true
-                nextEntry: playPause
+                nextEntry: openStream
                 text: qsTr("Open local file")
                 icon.source: Theme.iconUrl("folder")
                 shortcutHint: "Ctrl+O"
@@ -72,8 +75,45 @@ Popup {
                     contextMenu.openRequested()
                 }
             }
+            Entry {
+                id: openStream
+                Layout.fillWidth: true
+                nextEntry: zoom.visible ? zoom : closePane
+                text: qsTr("Open stream")
+                shortcutHint: "Ctrl+U"
+                onTriggered: { contextMenu.openStreamRequested(); contextMenu.close() }
+            }
+            Entry {
+                id: zoom
+                Layout.fillWidth: true
+                visible: contextMenu.controller.layoutCount > 1
+                nextEntry: closePane
+                text: contextMenu.controller.zoomedPane >= 0 ? qsTr("Restore grid") : qsTr("Zoom pane")
+                onTriggered: {
+                    contextMenu.controller.toggleZoomPane(contextMenu.controller.focusPane)
+                    contextMenu.close()
+                }
+            }
+            Entry {
+                id: closePane
+                Layout.fillWidth: true
+                nextEntry: consoleEntry
+                text: qsTr("Close current pane")
+                onTriggered: {
+                    contextMenu.controller.closePane(contextMenu.controller.focusPane)
+                    contextMenu.close()
+                }
+            }
+            Entry {
+                id: consoleEntry
+                Layout.fillWidth: true
+                nextEntry: playPause
+                text: qsTr("Concurrency console")
+                shortcutHint: "Ctrl+Shift+M"
+                onTriggered: { contextMenu.concurrencyRequested(); contextMenu.close() }
+            }
             CinemaMenuSeparator { Layout.fillWidth: true }
-            CinemaMenuItem {
+            Entry {
                 id: playPause
                 Layout.fillWidth: true
                 nextEntry: stop
@@ -86,7 +126,7 @@ Popup {
                     contextMenu.close()
                 }
             }
-            CinemaMenuItem {
+            Entry {
                 id: stop
                 Layout.fillWidth: true
                 nextEntry: repeatMode
@@ -98,7 +138,7 @@ Popup {
                     contextMenu.close()
                 }
             }
-            CinemaMenuItem {
+            Entry {
                 id: repeatMode
                 Layout.fillWidth: true
                 nextEntry: mute
@@ -107,7 +147,7 @@ Popup {
                 activeState: contextMenu.controller.loopMode !== Theme.stopAtEnd
                 onTriggered: contextMenu.controller.cycleLoopMode()
             }
-            CinemaMenuItem {
+            Entry {
                 id: mute
                 Layout.fillWidth: true
                 nextEntry: fullscreenEntry
@@ -121,7 +161,7 @@ Popup {
                 }
             }
             CinemaMenuSeparator { Layout.fillWidth: true }
-            CinemaMenuItem {
+            Entry {
                 id: fullscreenEntry
                 Layout.fillWidth: true
                 nextEntry: playlist
@@ -134,7 +174,7 @@ Popup {
                     contextMenu.fullscreenRequested()
                 }
             }
-            CinemaMenuItem {
+            Entry {
                 id: playlist
                 Layout.fillWidth: true
                 nextEntry: statistics
@@ -146,7 +186,7 @@ Popup {
                     contextMenu.playlistRequested()
                 }
             }
-            CinemaMenuItem {
+            Entry {
                 id: statistics
                 Layout.fillWidth: true
                 nextEntry: shortcuts
@@ -159,7 +199,7 @@ Popup {
                     contextMenu.close()
                 }
             }
-            CinemaMenuItem {
+            Entry {
                 id: shortcuts
                 Layout.fillWidth: true
                 nextEntry: openFile
