@@ -11,11 +11,10 @@
 #include <memory>
 #include "app_config_store.h"
 #include "cli_options.h"
-#include "i18n_manager.h"
-#include "player_controller.h"
-#include "system_fonts.h"
 #include "host_d3d11.h"
+#include "i18n_manager.h"
 #include "multi_pane_controller.h"
+#include "system_fonts.h"
 
 Q_IMPORT_QML_PLUGIN(MyMediaPlayerPlugin)
 
@@ -59,43 +58,54 @@ int main(int argc, char* argv[])
     AppConfigStore store{options.configDir};
     auto engine{std::make_unique<QQmlApplicationEngine>()};
     I18nManager i18n{engine.get()};
-    PlayerController controller{&store, &i18n, options.autoExit};
     HostD3D11Device hostDevice{};
     if (options.rhi != "opengl" && QGuiApplication::platformName() != QStringLiteral("offscreen"))
         hostDevice.initialize();
-    MultiPaneController multiPane{&hostDevice};
+    MultiPaneController controller{&store, &i18n, &hostDevice, options.autoExit};
+    controller.setLayoutCount(options.layout);
+    controller.setAudioMixMode(options.mixAll ? 1 : 0);
+    if (!controller.protocolBackendAvailable() && options.streamBackend == "protocol"
+        && app.arguments().contains(QStringLiteral("--stream-backend")))
+        QTextStream{stderr} << "Protocol backend unavailable. Using FFmpeg." << Qt::endl;
+    controller.setStreamBackend(options.streamBackend);
+    controller.setOsdVisible(options.osd);
     if (!options.language.isEmpty() && !i18n.setLanguage(options.language))
     {
         MYMEDIA_LOG_ERROR("Could not load language {}", options.language.toStdString());
         return EXIT_FAILURE;
     }
-    controller.setOsdVisible(options.osd);
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, &PlayerController::shutdown);
-    QObject::connect(&controller, &PlayerController::autoExitRequested, &app, &QCoreApplication::quit, Qt::QueuedConnection);
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, &MultiPaneController::shutdown);
+    QObject::connect(&controller, &MultiPaneController::autoExitRequested, &app, &QCoreApplication::quit, Qt::QueuedConnection);
     // Showing the window creates the scene graph. Bind the decoder device first.
     engine->setInitialProperties({{QStringLiteral("visible"), false},
         {QStringLiteral("controller"), QVariant::fromValue(&controller)},
-        {QStringLiteral("i18n"), QVariant::fromValue(&i18n)},
-        {QStringLiteral("multiPane"), QVariant::fromValue(&multiPane)}});
+        {QStringLiteral("i18n"), QVariant::fromValue(&i18n)}});
     engine->loadFromModule("MyMedia.Player", "Main");
     if (engine->rootObjects().isEmpty())
     {
         MYMEDIA_LOG_ERROR("Could not load MyMedia.Player.Main");
         return EXIT_FAILURE;
     }
-    if (QQuickWindow* window{qobject_cast<QQuickWindow*>(engine->rootObjects().front())})
+    if (QQuickWindow * window{qobject_cast<QQuickWindow*>(engine->rootObjects().front())})
     {
         hostDevice.configureWindow(window);
-        multiPane.attachWindow(window);
+        controller.attachWindow(window);
         window->show();
     }
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &multiPane, &MultiPaneController::shutdown);
     if (options.maxDurationMs > 0)
         QTimer::singleShot(options.maxDurationMs, &app, &QCoreApplication::quit);
     if (!options.mediaFile.isEmpty())
     {
         QTimer::singleShot(0, &controller, [&controller, &options] {
-            if (!controller.openFile(options.mediaFile) && !controller.hasError())
+            bool opened{};
+            QList<QUrl> urls{};
+            for (const QString& path : options.mediaFiles)
+                urls.append(path.contains("://") ? QUrl{path} : QUrl::fromLocalFile(path));
+            if (options.fillAll)
+                opened = options.mediaFiles.size() > 1 ? controller.fillCurrentGridWithUrls(urls) > 0 : controller.fillCurrentGrid(options.mediaFile) > 0;
+            else
+                opened = controller.openFilesFromPane(0, urls);
+            if (!opened)
             {
                 MYMEDIA_LOG_ERROR("Expected a local media path or file URL");
                 if (options.autoExit)
@@ -104,7 +114,6 @@ int main(int argc, char* argv[])
         });
     }
     const int result{app.exec()};
-    multiPane.shutdown();
     controller.shutdown();
     // QML bindings keep using the injected objects until the root is destroyed.
     engine.reset();

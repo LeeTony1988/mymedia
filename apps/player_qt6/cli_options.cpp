@@ -1,15 +1,10 @@
 #include "cli_options.h"
 #include <utility>
-
 bool CliOptions::parse(const QStringList& arguments, QString* error)
 {
     if (error)
         error->clear();
-    const auto fail{[error](const QString& reason) {
-        if (error)
-            *error = reason;
-        return false;
-    }};
+    const auto fail{[error](const QString& reason) { if (error) *error = reason; return false; }};
     CliOptions parsed{};
     for (qsizetype i{1}; i < arguments.size(); ++i)
     {
@@ -20,15 +15,21 @@ bool CliOptions::parse(const QStringList& arguments, QString* error)
             parsed.autoExit = true;
         else if (option == "--osd")
             parsed.osd = true;
+        else if (option == "--mix-all")
+            parsed.mixAll = true;
+        else if (option == "--fill-all")
+            parsed.fillAll = true;
         else if (!option.startsWith('-'))
         {
-            if (option.trimmed().isEmpty() || !parsed.mediaFile.isEmpty())
-                return fail(QStringLiteral("Expected a single non-empty media file, got '%1'").arg(option));
-            parsed.mediaFile = option;
+            if (option.trimmed().isEmpty())
+                return fail(QStringLiteral("Media path cannot be empty"));
+            parsed.mediaFiles.append(option);
+            if (parsed.mediaFile.isEmpty())
+                parsed.mediaFile = option;
         }
         else
         {
-            if (option != "--rhi" && option != "--lang" && option != "--config-dir" && option != "--log-file" && option != "--max-duration-ms")
+            if (option != "--rhi" && option != "--lang" && option != "--config-dir" && option != "--log-file" && option != "--max-duration-ms" && option != "--layout" && option != "--stream-backend")
                 return fail(QStringLiteral("Unknown option %1").arg(option));
             if (++i >= arguments.size() || arguments.at(i).startsWith('-') || arguments.at(i).trimmed().isEmpty())
                 return fail(QStringLiteral("Missing value for %1").arg(option));
@@ -49,23 +50,35 @@ bool CliOptions::parse(const QStringList& arguments, QString* error)
                 parsed.configDir = value;
             else if (option == "--log-file")
                 parsed.logFile = value;
+            else if (option == "--stream-backend")
+            {
+                if (value != "protocol" && value != "ffmpeg")
+                    return fail(QStringLiteral("--stream-backend must be protocol or ffmpeg"));
+                parsed.streamBackend = value;
+            }
             else
             {
                 bool ok{};
-                parsed.maxDurationMs = value.toInt(&ok);
-                if (!ok || parsed.maxDurationMs <= 0)
-                    return fail(QStringLiteral("--max-duration-ms requires a positive integer"));
+                const int number{value.toInt(&ok)};
+                if (option == "--layout")
+                {
+                    if (!ok || (number != 1 && number != 4 && number != 9 && number != 16 && number != 32 && number != 64))
+                        return fail(QStringLiteral("--layout must be 1, 4, 9, 16, 32 or 64"));
+                    parsed.layout = number;
+                }
+                else
+                {
+                    parsed.maxDurationMs = number;
+                    if (!ok || number <= 0)
+                        return fail(QStringLiteral("--max-duration-ms requires a positive integer"));
+                }
             }
         }
     }
     *this = std::move(parsed);
     return true;
 }
-
 QString CliOptions::usage() const
 {
-    return QStringLiteral(
-        "Usage: mymedia_player_qt6 [media_file] [--rhi d3d11|opengl] [--lang zh|en] "
-        "[--config-dir <dir>] [--log-file <path>] [--auto-exit] "
-        "[--max-duration-ms <ms>] [--osd] [--help]");
+    return QStringLiteral("Usage: mymedia_player_qt6 [media_path_or_url ...] [--layout 1|4|9|16|32|64] [--mix-all] [--fill-all] [--stream-backend protocol|ffmpeg] [--rhi d3d11|opengl] [--lang zh|en] [--config-dir <dir>] [--log-file <path>] [--auto-exit] [--max-duration-ms <ms>] [--osd] [--help]");
 }
