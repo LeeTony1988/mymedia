@@ -23,5 +23,8 @@ endfunction()
 
 add_subdirectory(base)
 add_subdirectory(engine)
+if(MYMEDIA_BUILD_PROTOCOL)
+    add_subdirectory(protocol)
+endif()
 
 add_subdirectory(backends)
