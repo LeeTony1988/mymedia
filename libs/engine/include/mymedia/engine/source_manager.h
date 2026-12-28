@@ -2,6 +2,7 @@
 #define MYMEDIA_ENGINE_SOURCE_MANAGER_H
 
 #include <mymedia/engine/stream_recorder.h>
+#include <atomic>
 
 namespace mymedia::engine
 {
@@ -12,9 +13,17 @@ class MYMEDIA_ENGINE_API IMediaSourceFactory
 public:
     virtual ~IMediaSourceFactory() = default;
     virtual base::Status createSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource) = 0;
+    virtual base::Status createSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource,
+                                      const std::shared_ptr<std::atomic<bool>>& cancelFlag)
+    {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+            return base::Status::Error(base::ErrorCode::Aborted, "Source open cancelled");
+        return createSource(url, outSource);
+    }
 };
 
 MYMEDIA_ENGINE_API std::shared_ptr<IMediaSourceFactory> createLocalFileSourceFactory();
+MYMEDIA_ENGINE_API std::shared_ptr<IMediaSourceFactory> createFfmpegStreamSourceFactory();
 
 struct SourceManagerStats
 {
@@ -33,7 +42,8 @@ public:
     ~SourceManager();
 
     base::Status acquireSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource,
-                               const SubscriberOptions& subOptions = {});
+                               const SubscriberOptions& subOptions = {},
+                               const std::shared_ptr<std::atomic<bool>>& cancelFlag = {});
     base::Status startLiveRecording(const std::string& url, const std::string& outputPath,
                                     std::shared_ptr<StreamRecorder>& outRecorder);
     SourceManagerStats stats() const;

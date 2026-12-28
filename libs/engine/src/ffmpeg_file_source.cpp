@@ -1,6 +1,7 @@
 #include "ffmpeg_file_source.h"
-#include <algorithm>
 #include <utility>
+#include <algorithm>
+#include <cctype>
 
 namespace mymedia::engine
 {
@@ -12,22 +13,47 @@ FFmpegFileSource::~FFmpegFileSource()
     m_demuxer.close();
 }
 
-base::Status FFmpegFileSource::open(const std::string& url)
+base::Status FFmpegFileSource::open(const std::string& url, const DemuxerOpenOptions& options)
 {
     std::lock_guard lock{m_mutex};
-    m_cancelled = false;
+    DemuxerOpenOptions effective{options};
+    {
+        // Never wait for the demux mutex in cancel(): it is held across blocking I/O.
+        std::lock_guard cancelLock{m_cancelMutex};
+        if (options.cancelled())
+            return Status::Error(ErrorCode::Aborted, "Open cancelled");
+        m_cancelFlag = std::make_shared<std::atomic<bool>>(false);
+        effective.sourceCancelFlag = m_cancelFlag;
+        m_cancelled = false;
+    }
     m_demandActive = true;
     m_pendingPacket.reset();
-    const base::Status status{m_demuxer.open(url)};
+    m_info = {};
+    m_live = false;
+    const base::Status status{m_demuxer.open(url, effective)};
+    if (effective.cancelled())
+        return Status::Error(ErrorCode::Aborted, "Open cancelled");
     if (status.ok())
+    {
         m_info = m_demuxer.mediaInfo();
+        const std::size_t separator{url.find("://")};
+        if (separator != std::string::npos)
+        {
+            std::string scheme{url.substr(0, separator)};
+            std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+            m_live = scheme != "file" && (scheme == "rtmp" || scheme == "rtsp"
+                || m_info.durationSec <= 0.0 || !m_demuxer.seekable());
+        }
+    }
     return status;
 }
 
 SourceCapabilities FFmpegFileSource::capabilities() const noexcept
 {
     std::lock_guard lock{m_mutex};
-    return {SourceDeliveryMode::PullBatch, false, true, false, m_info.durationSec};
+    return {SourceDeliveryMode::PullBatch, m_live, !m_live, false, m_info.durationSec};
 }
 
 MediaInfo FFmpegFileSource::mediaInfo() const
@@ -43,7 +69,6 @@ base::Status FFmpegFileSource::attachSink(IMediaPacketSink* sink, StreamEpoch in
     std::lock_guard lock{m_mutex};
     m_sink = sink;
     m_epoch.store(initialEpoch, std::memory_order_release);
-    m_cancelled = false;
     return base::Status::Ok();
 }
 
@@ -171,6 +196,9 @@ const AVStream* FFmpegFileSource::audioStream() const
 
 void FFmpegFileSource::cancel() noexcept
 {
+    std::lock_guard cancelLock{m_cancelMutex};
     m_cancelled.store(true, std::memory_order_release);
+    if (m_cancelFlag)
+        m_cancelFlag->store(true, std::memory_order_release);
 }
 } // namespace mymedia::engine

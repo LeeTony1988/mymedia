@@ -19,7 +19,7 @@ public:
     FFmpegFileSource() = default;
     ~FFmpegFileSource() override;
 
-    base::Status open(const std::string& url);
+    base::Status open(const std::string& url, const DemuxerOpenOptions& options = {});
     SourceCapabilities capabilities() const noexcept override;
     MediaInfo mediaInfo() const override;
     base::Status attachSink(IMediaPacketSink* sink, StreamEpoch initialEpoch) override;
@@ -42,6 +42,9 @@ private:
     std::atomic<StreamEpoch> m_epoch{kInitialEpoch};
     std::atomic<bool> m_demandActive{true};
     std::atomic<bool> m_cancelled{false};
+    std::shared_ptr<std::atomic<bool>> m_cancelFlag{};
+    std::mutex m_cancelMutex{};
+    bool m_live{};
     MediaInfo m_info{};
 };
 } // namespace mymedia::engine

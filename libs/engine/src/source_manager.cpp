@@ -1,6 +1,7 @@
 #include <mymedia/engine/source_manager.h>
 #include <algorithm>
 #include <condition_variable>
+#include <chrono>
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
@@ -12,6 +13,7 @@ namespace mymedia::engine
 {
 namespace
 {
+constexpr std::chrono::milliseconds kCancelPollInterval{20};
 constexpr unsigned kMaxSubscriptionAttempts{2};
 constexpr char kSchemeSeparator[]{"://"};
 constexpr char kRedaction[]{"***"};
@@ -57,6 +59,30 @@ public:
     }
 };
 
+class FfmpegStreamFactory final : public IMediaSourceFactory
+{
+public:
+    Status createSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource) override
+    {
+        return createSource(url, outSource, {});
+    }
+
+    Status createSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource,
+                        const std::shared_ptr<std::atomic<bool>>& cancelFlag) override
+    {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+            return Status::Error(ErrorCode::Aborted, "Source open cancelled");
+        auto file{std::make_shared<FFmpegFileSource>()};
+        DemuxerOpenOptions options{};
+        options.allowNetworkProtocols = true;
+        options.cancelFlag = cancelFlag;
+        const Status status{file->open(url, options)};
+        if (status.ok())
+            outSource = std::move(file);
+        return status;
+    }
+};
+
 struct Flight;
 struct Registry
 {
@@ -81,6 +107,7 @@ struct Flight
     std::string m_key;
     std::condition_variable m_ready{};
     bool m_pending{true};
+    bool m_leaderCancelled{};
     Status m_status{};
     std::shared_ptr<LiveStreamHub> m_hub{};
 };
@@ -124,12 +151,18 @@ std::shared_ptr<IMediaSourceFactory> createLocalFileSourceFactory()
     return std::make_shared<FileFactory>();
 }
 
+std::shared_ptr<IMediaSourceFactory> createFfmpegStreamSourceFactory()
+{
+    return std::make_shared<FfmpegStreamFactory>();
+}
+
 struct SourceManager::Impl
 {
     Impl(std::shared_ptr<IMediaSourceFactory> factory, LiveHubOptions options)
         : m_factory{factory ? std::move(factory) : createLocalFileSourceFactory()}, m_options{options} {}
 
-    Status open(const std::string& url, std::shared_ptr<IMediaSource>& source)
+    Status open(const std::string& url, std::shared_ptr<IMediaSource>& source,
+                const std::shared_ptr<std::atomic<bool>>& cancelFlag)
     {
         {
             std::lock_guard lock{m_registry->m_mutex};
@@ -137,7 +170,7 @@ struct SourceManager::Impl
         }
         try
         {
-            const Status status{m_factory->createSource(url, source)};
+            const Status status{m_factory->createSource(url, source, cancelFlag)};
             if (!status.ok())
                 return status;
             return source ? Status::Ok() : Status::Error(ErrorCode::OpenFailed, "Factory returned no source");
@@ -157,14 +190,19 @@ SourceManager::SourceManager(std::shared_ptr<IMediaSourceFactory> factory, LiveH
     : m_impl{std::make_unique<Impl>(std::move(factory), options)} {}
 SourceManager::~SourceManager() = default;
 
-Status SourceManager::acquireSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource, const SubscriberOptions& subOptions)
+Status SourceManager::acquireSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource,
+                                    const SubscriberOptions& subOptions,
+                                    const std::shared_ptr<std::atomic<bool>>& cancelFlag)
 {
     outSource.reset();
     if (url.empty())
         return Status::Error(ErrorCode::InvalidArgument, "Missing source URL");
+    const auto cancelled{[&cancelFlag] { return cancelFlag && cancelFlag->load(std::memory_order_acquire); }};
+    if (cancelled())
+        return Status::Error(ErrorCode::Aborted, "Source open cancelled");
     const std::string key{normalizeUrl(url, false)};
     Registry& registry{*m_impl->m_registry};
-    for (unsigned attempt{}; attempt < kMaxSubscriptionAttempts; ++attempt)
+    for (unsigned attempt{}; attempt < kMaxSubscriptionAttempts;)
     {
         std::shared_ptr<Flight> flight{};
         std::shared_ptr<Flight> retired{};
@@ -187,18 +225,29 @@ Status SourceManager::acquireSource(const std::string& url, std::shared_ptr<IMed
             else if (flight->m_pending)
             {
                 ++registry.m_stats.mergedWaiters;
-                flight->m_ready.wait(lock, [&flight] { return !flight->m_pending; });
+                while (flight->m_pending && !cancelled())
+                    flight->m_ready.wait_for(lock, kCancelPollInterval);
             }
         }
 
         // Flight destruction takes the registry mutex and can release an upstream.
         retired.reset();
+        if (!leader && cancelled())
+            return Status::Error(ErrorCode::Aborted, "Source open cancelled");
         std::shared_ptr<IMediaSource> source{};
         if (leader)
         {
-            Status status{m_impl->open(url, source)};
+            Status status{m_impl->open(url, source, cancelFlag)};
+            const bool leaderCancelled{cancelled()};
+            if (leaderCancelled)
+            {
+                if (source)
+                    source->cancel();
+                status = Status::Error(ErrorCode::Aborted, "Source open cancelled");
+            }
             std::shared_ptr<LiveStreamHub> hub{};
-            if (status.ok() && source->capabilities().isLive)
+            if (status.ok() && source->capabilities().isLive
+                && source->capabilities().deliveryMode == SourceDeliveryMode::PushAsync)
             {
                 try
                 {
@@ -213,6 +262,7 @@ Status SourceManager::acquireSource(const std::string& url, std::shared_ptr<IMed
             {
                 std::lock_guard lock{registry.m_mutex};
                 flight->m_status = status;
+                flight->m_leaderCancelled = leaderCancelled;
                 flight->m_pending = false;
                 if (status.ok() && hub)
                     flight->m_hub = std::move(hub);
@@ -221,15 +271,25 @@ Status SourceManager::acquireSource(const std::string& url, std::shared_ptr<IMed
             }
             flight->m_ready.notify_all();
         }
+        if (cancelled())
+            return Status::Error(ErrorCode::Aborted, "Source open cancelled");
+        // The next interested waiter competes for a fresh flight after leader cancellation.
+        if (!leader && flight->m_leaderCancelled)
+            continue;
         if (!flight->m_status.ok())
             return flight->m_status;
         if (!flight->m_hub)
         {
             if (!leader)
             {
-                const Status status{m_impl->open(url, source)};
+                const Status status{m_impl->open(url, source, cancelFlag)};
                 if (!status.ok())
                     return status;
+            }
+            if (cancelled())
+            {
+                source->cancel();
+                return Status::Error(ErrorCode::Aborted, "Source open cancelled");
             }
             outSource = std::move(source);
             return Status::Ok();
@@ -240,6 +300,7 @@ Status SourceManager::acquireSource(const std::string& url, std::shared_ptr<IMed
         lease->m_view = flight->m_hub->subscribe(subOptions);
         if (!lease->m_view)
         {
+            ++attempt;
             std::lock_guard lock{registry.m_mutex};
             const auto it{registry.m_flights.find(key)};
             if (it != registry.m_flights.end() && !it->second.owner_before(flight) && !flight.owner_before(it->second))

@@ -13,6 +13,7 @@ constexpr double kTimestampLimitUs{-static_cast<double>(std::numeric_limits<int6
 void Demuxer::close()
 {
     m_context.reset();
+    m_interruptContext.reset();
     m_info = {};
 }
 
@@ -38,27 +39,61 @@ const AVStream* Demuxer::stream(int index) const
     return m_context->streams[index];
 }
 
-Status Demuxer::open(const std::string& url)
+namespace
+{
+int interruptCallback(void* opaque)
+{
+    return static_cast<const DemuxerOpenOptions*>(opaque)->cancelled();
+}
+}
+
+Status Demuxer::open(const std::string& url, const DemuxerOpenOptions& options)
 {
     close();
     if (url.empty())
         return Status::Error(ErrorCode::InvalidArgument, "Missing file name");
 
-    AVDictionary* options{nullptr};
+    AVDictionary* formatOptions{nullptr};
     AVFormatContext* ctx{nullptr};
+    if (options.cancelled())
+        return Status::Error(ErrorCode::Aborted, "Open cancelled");
+    if (options.cancelFlag || options.sourceCancelFlag)
+    {
+        m_interruptContext = std::make_unique<DemuxerOpenOptions>(options);
+        ctx = avformat_alloc_context();
+        if (!ctx)
+            return Status::Error(ErrorCode::InternalError, "Format context allocation failed");
+        ctx->interrupt_callback.callback = interruptCallback;
+        ctx->interrupt_callback.opaque = m_interruptContext.get();
+    }
 
-    // 协议白名单保护, 现仅支持本地文件
-    int ret{av_dict_set(&options, "protocol_whitelist", "file", 0)};
+    const char* whitelist{options.allowNetworkProtocols ? "file,http,https,tcp,tls,rtmp,rtsp,udp,rtp,crypto" : "file"};
+    int ret{av_dict_set(&formatOptions, "protocol_whitelist", whitelist, 0)};
+    if (ret >= 0 && options.allowNetworkProtocols && options.rwTimeoutUs > 0)
+    {
+        const std::string timeout{std::to_string(options.rwTimeoutUs)};
+        ret = av_dict_set(&formatOptions, "rw_timeout", timeout.c_str(), 0);
+        if (ret >= 0)
+            ret = av_dict_set(&formatOptions, "stimeout", timeout.c_str(), 0);
+    }
     if (ret >= 0)
-        ret = avformat_open_input(&ctx, url.c_str(), nullptr, &options);
-    av_dict_free(&options);
+        ret = avformat_open_input(&ctx, url.c_str(), nullptr, &formatOptions);
+    av_dict_free(&formatOptions);
     AVFormatContextPtr context{ctx};
     if (ret < 0)
+    {
+        if (ret == AVERROR_EXIT || options.cancelled())
+            return Status::Error(ErrorCode::Aborted, "Open cancelled");
         return ffError(ErrorCode::OpenFailed, ret);
+    }
 
     ret = avformat_find_stream_info(ctx, nullptr);
     if (ret < 0)
+    {
+        if (ret == AVERROR_EXIT || options.cancelled())
+            return Status::Error(ErrorCode::Aborted, "Open cancelled");
         return ffError(ErrorCode::OpenFailed, ret);
+    }
 
     MediaInfo info{};
     if (ctx->duration != AV_NOPTS_VALUE)
@@ -92,6 +127,11 @@ Status Demuxer::open(const std::string& url)
     m_info = std::move(info);
 
     return Status::Ok();
+}
+
+bool Demuxer::seekable() const noexcept
+{
+    return m_context && m_context->pb && (m_context->pb->seekable & AVIO_SEEKABLE_NORMAL);
 }
 
 Status Demuxer::seek(double targetSec)
@@ -134,7 +174,11 @@ Status Demuxer::readPacket(DemuxPacket& packet)
     for (;;)
     {
         // 解封装
+        if (m_interruptContext && m_interruptContext->cancelled())
+            return Status::Error(ErrorCode::Aborted, "Read cancelled");
         const int ret{av_read_frame(m_context.get(), native.get())};
+        if (ret == AVERROR_EXIT || (m_interruptContext && m_interruptContext->cancelled()))
+            return Status::Error(ErrorCode::Aborted, "Read cancelled");
         if (ret < 0)
             return ffError(ret == AVERROR_EOF ? ErrorCode::EndOfFile : ErrorCode::DecodeFailed, ret);
 

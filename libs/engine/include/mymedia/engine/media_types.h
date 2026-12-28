@@ -55,7 +55,8 @@ enum class DecodeTierPolicy
     Auto,
     LockFull,
     LockNonRef,
-    LockKeyFrameOnly
+    LockKeyFrameOnly,
+    LockSuspended
 };
 
 enum class AudioActivationState

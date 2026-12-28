@@ -102,6 +102,8 @@ DecodeTier ResourceGovernor::update(HysteresisState& state, DecodeTier current, 
             return DecodeTier::Full;
         if (policy == DecodeTierPolicy::LockNonRef)
             return DecodeTier::DropNonRef;
+        if (policy == DecodeTierPolicy::LockSuspended)
+            return DecodeTier::Suspended;
         return DecodeTier::KeyFrameOnly;
     }
     if (current == DecodeTier::Suspended)
