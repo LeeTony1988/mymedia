@@ -14,6 +14,8 @@
 #include "i18n_manager.h"
 #include "player_controller.h"
 #include "system_fonts.h"
+#include "host_d3d11.h"
+#include "multi_pane_controller.h"
 
 Q_IMPORT_QML_PLUGIN(MyMediaPlayerPlugin)
 
@@ -58,6 +60,10 @@ int main(int argc, char* argv[])
     auto engine{std::make_unique<QQmlApplicationEngine>()};
     I18nManager i18n{engine.get()};
     PlayerController controller{&store, &i18n, options.autoExit};
+    HostD3D11Device hostDevice{};
+    if (options.rhi != "opengl" && QGuiApplication::platformName() != QStringLiteral("offscreen"))
+        hostDevice.initialize();
+    MultiPaneController multiPane{&hostDevice};
     if (!options.language.isEmpty() && !i18n.setLanguage(options.language))
     {
         MYMEDIA_LOG_ERROR("Could not load language {}", options.language.toStdString());
@@ -66,14 +72,24 @@ int main(int argc, char* argv[])
     controller.setOsdVisible(options.osd);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, &PlayerController::shutdown);
     QObject::connect(&controller, &PlayerController::autoExitRequested, &app, &QCoreApplication::quit, Qt::QueuedConnection);
-    engine->setInitialProperties({{QStringLiteral("controller"), QVariant::fromValue(&controller)},
-        {QStringLiteral("i18n"), QVariant::fromValue(&i18n)}});
+    // Showing the window creates the scene graph. Bind the decoder device first.
+    engine->setInitialProperties({{QStringLiteral("visible"), false},
+        {QStringLiteral("controller"), QVariant::fromValue(&controller)},
+        {QStringLiteral("i18n"), QVariant::fromValue(&i18n)},
+        {QStringLiteral("multiPane"), QVariant::fromValue(&multiPane)}});
     engine->loadFromModule("MyMedia.Player", "Main");
     if (engine->rootObjects().isEmpty())
     {
         MYMEDIA_LOG_ERROR("Could not load MyMedia.Player.Main");
         return EXIT_FAILURE;
     }
+    if (QQuickWindow* window{qobject_cast<QQuickWindow*>(engine->rootObjects().front())})
+    {
+        hostDevice.configureWindow(window);
+        multiPane.attachWindow(window);
+        window->show();
+    }
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &multiPane, &MultiPaneController::shutdown);
     if (options.maxDurationMs > 0)
         QTimer::singleShot(options.maxDurationMs, &app, &QCoreApplication::quit);
     if (!options.mediaFile.isEmpty())
@@ -88,6 +104,7 @@ int main(int argc, char* argv[])
         });
     }
     const int result{app.exec()};
+    multiPane.shutdown();
     controller.shutdown();
     // QML bindings keep using the injected objects until the root is destroyed.
     engine.reset();

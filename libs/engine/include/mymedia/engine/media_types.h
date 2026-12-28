@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace mymedia::engine
 {
@@ -18,6 +19,9 @@ inline constexpr int kInvalidStreamIndex{-1};
 inline constexpr int kDefaultAudioSampleRate{48000};
 inline constexpr int kDefaultAudioChannels{2};
 inline constexpr int kS16BytesPerSample{2};
+// §5.4.1: a frame front lagging beyond this threshold is skipped when newer
+// frames are available, while the last remaining frame is still presented.
+inline constexpr double kVideoDropLateThresholdSec{0.25};
 
 inline bool isValidPts(double pts)
 {
@@ -29,6 +33,44 @@ enum class MediaType
     Unknown,
     Video,
     Audio
+};
+
+enum class DecodePriority
+{
+    High,
+    Normal,
+    Low
+};
+
+enum class DecodeTier
+{
+    Full,
+    DropNonRef,
+    KeyFrameOnly,
+    Suspended
+};
+
+enum class DecodeTierPolicy
+{
+    Auto,
+    LockFull,
+    LockNonRef,
+    LockKeyFrameOnly
+};
+
+enum class AudioActivationState
+{
+    Dormant,
+    WarmingUp,
+    Active,
+    Draining
+};
+
+enum class FramePollResult
+{
+    NoChange,
+    FrameReady,
+    EndOfStream
 };
 
 enum class PlayerState
@@ -104,6 +146,7 @@ struct VideoStreamInfo
     int height{0};
     double fps{0};
     std::string codec{}; // 编码器名
+    std::vector<uint8_t> extradata{};
 };
 
 struct AudioStreamInfo
@@ -112,6 +155,7 @@ struct AudioStreamInfo
     int sampleRate{0};
     int channels{0};
     std::string codec{}; // 编码器名
+    std::vector<uint8_t> extradata{};
 };
 
 struct MediaInfo
@@ -120,6 +164,16 @@ struct MediaInfo
     AudioStreamInfo audio{};
     double durationSec{0};
     double startSec{0};
+
+    // Container timing and nominal frame rate can vary without changing the decoder setup.
+    bool sameStreamConfiguration(const MediaInfo& other) const noexcept
+    {
+        return video.streamIndex == other.video.streamIndex && video.codec == other.video.codec
+            && video.width == other.video.width && video.height == other.video.height
+            && video.extradata == other.video.extradata && audio.streamIndex == other.audio.streamIndex
+            && audio.codec == other.audio.codec && audio.sampleRate == other.audio.sampleRate
+            && audio.channels == other.audio.channels && audio.extradata == other.audio.extradata;
+    }
 
     bool hasVideo() const
     {

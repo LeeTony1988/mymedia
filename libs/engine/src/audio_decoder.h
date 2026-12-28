@@ -11,7 +11,7 @@ class AudioDecoder
 {
 public:
     ~AudioDecoder();
-    base::Status open(const AVStream* stream, const AudioSpec& targetSpec = {});
+    base::Status open(CodecInput input, const AudioSpec& targetSpec = {}, int threadCount = 0);
     // Drain receiveFrame() after each packet. A null packet starts end-of-stream draining.
     base::Status sendPacket(const AVPacket* packet);
     // Success with an empty frame means more input is needed. EndOfFile denotes a fully drained decoder.

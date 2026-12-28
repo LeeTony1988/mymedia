@@ -11,6 +11,9 @@ qt_add_library(mymedia_player_qt6_core STATIC
     system_fonts.cpp system_fonts.h
     video_geometry.cpp video_geometry.h
     video_item.cpp video_item.h
+    host_d3d11.cpp host_d3d11.h
+    vsync_scheduler.cpp vsync_scheduler.h
+    multi_pane_controller.cpp multi_pane_controller.h
 )
 target_include_directories(mymedia_player_qt6_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(mymedia_player_qt6_core
@@ -21,6 +24,9 @@ target_link_libraries(mymedia_player_qt6_core
         Qt6::ShaderTools Qt6::Svg
     PRIVATE Qt6::GuiPrivate
 )
+if(WIN32)
+    target_link_libraries(mymedia_player_qt6_core PRIVATE d3d11 dxgi)
+endif()
 
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 qt_add_qml_module(mymedia_player_qt6_core
@@ -34,6 +40,7 @@ qt_add_qml_module(mymedia_player_qt6_core
         qml/Main.qml
         qml/TitleBar.qml
         qml/VideoStage.qml
+        qml/MultiPaneGrid.qml
         qml/ControlBar.qml
         qml/PlaylistDrawer.qml
         qml/ToolsPopup.qml

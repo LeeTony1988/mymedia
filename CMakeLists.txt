@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(MYMEDIA_BUILD_SHARED "Build mymedia libraries as shared DLLs" ON)
 option(MYMEDIA_BUILD_QT6_PLAYER "Build Qt6 QML player" ON)
-option(MYMEDIA_BUILD_PROTOCOL "Build optional protocol module (planned in M7)" OFF)
+option(MYMEDIA_BUILD_PROTOCOL "Build optional protocol module" OFF)
 option(MYMEDIA_BUILD_TESTS "Build GoogleTest unit tests" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")

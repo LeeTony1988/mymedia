@@ -1,0 +1,97 @@
+#ifndef MYMEDIA_ENGINE_PLAYBACK_SESSION_H
+#define MYMEDIA_ENGINE_PLAYBACK_SESSION_H
+
+#include <mymedia/base/status.h>
+#include <mymedia/engine/engine_exports.h>
+#include <mymedia/engine/interfaces.h>
+#include <mymedia/engine/media_source.h>
+#include <mymedia/engine/media_types.h>
+#include <mymedia/engine/video_frame.h>
+#include <mymedia/engine/gpu_interop.h>
+#include <mymedia/engine/audio_router.h>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace mymedia::engine
+{
+struct EngineRuntimeStats;
+
+struct PlaybackSessionStats
+{
+    uint64_t decodedVideoFrames{0};
+    uint64_t presentedVideoFrames{0};
+    uint64_t droppedVideoFrames{0};
+    uint64_t decodedAudioFrames{0};
+    uint64_t droppedStalePackets{0};
+    uint64_t droppedOverflowPackets{0};
+    StreamEpoch streamEpoch{kInvalidEpoch};
+    DecodeTier decodeTier{DecodeTier::Full};
+    AudioActivationState audioState{AudioActivationState::Dormant};
+    bool hardwareDecode{false};
+    bool visible{true};
+    std::size_t queuedPacketItems{0};
+    std::size_t queuedPacketBytes{0};
+    int64_t queuedDurationUs{0};
+    double masterClockSec{kInvalidPts};
+};
+
+struct PolledVideoFrame
+{
+    FramePollResult result{FramePollResult::NoChange};
+    VideoFrame frame{};
+    GpuVideoFrame gpuFrame{};
+    uint64_t droppedInPoll{0};
+    double masterClockSec{kInvalidPts};
+
+    bool hasGpuFrame() const noexcept
+    {
+        return gpuFrame.valid();
+    }
+};
+
+class MYMEDIA_ENGINE_API PlaybackSession : public std::enable_shared_from_this<PlaybackSession>
+{
+public:
+    explicit PlaybackSession(std::shared_ptr<void> runtime);
+    ~PlaybackSession();
+    PlaybackSession(const PlaybackSession&) = delete;
+    PlaybackSession& operator=(const PlaybackSession&) = delete;
+
+    base::Status open(const std::string& url, IAudioOutput* audioOutput = nullptr, IPlayerObserver* observer = nullptr);
+    base::Status openWithSource(std::shared_ptr<IMediaSource> source, IAudioOutput* audioOutput = nullptr, IPlayerObserver* observer = nullptr);
+    base::Status start();
+    base::Status pause();
+    base::Status resume();
+    base::Status seek(double targetSec, SeekMode mode = SeekMode::Accurate);
+    // Decode callbacks request asynchronous close. Keep borrowed outputs and
+    // observers alive until Stopped or a subsequent non-worker close returns.
+    void close() noexcept;
+    void setVisible(bool visible) noexcept;
+    void setPriority(DecodePriority priority) noexcept;
+    void setDecodeTierPolicy(DecodeTierPolicy policy) noexcept;
+    void setHwDecodePreference(HwDecodePreference preference) noexcept;
+    void setAudioAudible(bool audible) noexcept;
+    AudioTrackId audioTrackId() const noexcept;
+    base::Status switchStreamProfile(StreamProfile profile);
+    PolledVideoFrame pollDueFrame(double steadyNowSec);
+    PlayerState state() const noexcept;
+    bool isFinished() const noexcept;
+    MediaInfo mediaInfo() const;
+    PlaybackSessionStats stats() const;
+    HwDecodeTelemetry hwDecodeTelemetry() const;
+    base::Status status() const;
+
+private:
+    friend class Player;
+    friend class EngineRuntime;
+    void addRuntimeStats(EngineRuntimeStats& result) const;
+    bool prepareOpen();
+    base::Status openForPlayer(const std::string& url, bool hasVideoSink, IAudioOutput* audioOutput, IPlayerObserver* observer);
+    base::Status openFile(const std::string& url, IAudioOutput* audioOutput, IPlayerObserver* observer, bool requireOutputs, bool hasVideoSink);
+    struct Impl;
+    std::shared_ptr<Impl> m_impl;
+};
+} // namespace mymedia::engine
+
+#endif // MYMEDIA_ENGINE_PLAYBACK_SESSION_H

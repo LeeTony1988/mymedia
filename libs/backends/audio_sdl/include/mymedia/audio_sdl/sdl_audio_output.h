@@ -24,8 +24,13 @@ public:
     void setMuted(bool muted) override;
     void flush(engine::StreamEpoch newEpoch) override;
     bool pushFrame(engine::AudioFrame frame) override;
+    bool tryPushFrame(engine::AudioFrame frame) override;
     void setEof(engine::StreamEpoch epoch) override;
+    void markEof(engine::StreamEpoch epoch) override;
+    bool isEofDrained(engine::StreamEpoch epoch) const override;
     void abort() override;
+    bool requiresLegacyAudioDispatch() const noexcept override;
+    void setDrainCallback(DrainCallback callback) override;
 
     uint64_t playedBytes() const
     {
@@ -44,8 +49,9 @@ private:
     SDL_AudioDeviceID m_device{0};
     // Immutable until SDL_CloseAudioDevice has joined the callback thread.
     ClockUpdateCallback m_onClockUpdate{};
+    DrainCallback m_onDrained{};
     engine::AudioSpec m_spec{};
-    std::mutex m_mutex{};
+    mutable std::mutex m_mutex{};
     std::condition_variable m_changed{};
     std::array<engine::AudioFrame, kAudioSlotCount> m_slots{};
     std::size_t m_head{0};

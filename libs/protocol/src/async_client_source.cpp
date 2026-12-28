@@ -1,0 +1,459 @@
+#include <mymedia/protocol/async_client_source.h>
+#include <atomic>
+#include <boost/asio/connect.hpp>
+#include <boost/asio/dispatch.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/write.hpp>
+#include <deque>
+#include <mutex>
+#include "client_internal.h"
+#include "io_context_pool_internal.h"
+
+namespace mymedia::protocol
+{
+namespace
+{
+namespace asio = boost::asio;
+using Tcp = asio::ip::tcp;
+using Error = boost::system::error_code;
+using Context = asio::io_context;
+using Strand = asio::strand<Context::executor_type>;
+using Millis = std::chrono::milliseconds;
+constexpr std::size_t kReadBlock{32U * 1024U};
+
+struct Connection
+{
+    Connection(const Strand& strand, const ReconnectPolicy& policy) : m_resolver{strand}, m_socket{strand}, m_deadline{strand}, m_keepAlive{strand}, m_input(std::min(kReadBlock, policy.maxRecvBufferBytes)) {}
+    void close()
+    {
+        Error ignored{};
+        m_resolver.cancel();
+        m_deadline.cancel();
+        m_keepAlive.cancel();
+        m_socket.cancel(ignored);
+        m_socket.close(ignored);
+    }
+    Tcp::resolver m_resolver;
+    Tcp::socket m_socket;
+    asio::steady_timer m_deadline;
+    asio::steady_timer m_keepAlive;
+    Bytes m_input;
+    std::deque<Bytes> m_output{};
+    std::size_t m_bytes{};
+};
+
+using Link = std::shared_ptr<Connection>;
+
+// Only the strand mutates wire state. The callback gate protects the borrowed
+// sink across detach, including detach from inside a callback. Pending socket
+// operations retain their buffers and only a weak reference to the session.
+struct Session final : Transport, std::enable_shared_from_this<Session>
+{
+    Session(std::shared_ptr<Context> context, ParsedUrl url, ReconnectPolicy policy, engine::IMediaPacketSink* sink, engine::StreamEpoch epoch)
+        : m_context{std::move(context)}, m_strand{asio::make_strand(*m_context)}, m_retry{m_strand}, m_url{std::move(url)}, m_policy{policy}, m_sink{sink}, m_epoch{epoch}, m_delay{static_cast<double>(std::min(policy.initialDelayMs, policy.maxDelayMs))} {}
+
+    ~Session() override
+    {
+        if (m_link)
+            asio::dispatch(m_strand, [link = std::move(m_link)] { link->close(); });
+    }
+    const ParsedUrl& url() const override
+    {
+        return m_url;
+    }
+    std::size_t limit() const override
+    {
+        return m_policy.maxRecvBufferBytes;
+    }
+    void healthy()
+    {
+        if (m_healthy)
+            return;
+        m_healthy = true;
+        m_delay = static_cast<double>(std::min(m_policy.initialDelayMs, m_policy.maxDelayMs));
+        m_consecutiveFailures = 0;
+        m_stats.lastError = {};
+    }
+
+    void config(const engine::MediaInfo& info) override
+    {
+        std::lock_guard lock{m_gate};
+        if (!m_sink)
+            return;
+        healthy();
+        engine::MediaInfo next{info};
+        // FLV sends a separate sequence header per track. On reconnect the
+        // first header alone does not mean the other track was removed.
+        if (m_url.protocol == ProtocolType::HttpFlv || m_url.protocol == ProtocolType::Rtmp)
+        {
+            if (!next.hasAudio())
+                next.audio = m_info.audio;
+            if (!next.hasVideo())
+                next.video = m_info.video;
+        }
+        if (m_config)
+        {
+            // SDP and PMT may identify a track before its in-band parameters arrive.
+            if (next.hasVideo() && m_info.hasVideo() && next.video.codec == m_info.video.codec
+                && next.video.extradata.empty() && !next.video.width && !next.video.height
+                && (!m_info.video.extradata.empty() || m_info.video.width || m_info.video.height))
+            {
+                const int index{next.video.streamIndex};
+                next.video = m_info.video;
+                next.video.streamIndex = index;
+            }
+            if (next.hasAudio() && m_info.hasAudio() && next.audio.codec == m_info.audio.codec
+                && next.audio.extradata.empty() && !next.audio.sampleRate && !next.audio.channels
+                && (!m_info.audio.extradata.empty() || m_info.audio.sampleRate || m_info.audio.channels))
+            {
+                const int index{next.audio.streamIndex};
+                next.audio = m_info.audio;
+                next.audio.streamIndex = index;
+            }
+            if (next.sameStreamConfiguration(m_info))
+                return;
+        }
+        m_info = std::move(next);
+        m_sink->onConfigTransition(m_info, ++m_config);
+    }
+
+    void packet(engine::MediaPacket packet) override
+    {
+        std::lock_guard lock{m_gate};
+        if (!m_sink)
+            return;
+        healthy();
+        packet.streamEpoch = m_epoch;
+        packet.configEpoch = m_config;
+        ++m_stats.packetsEmitted;
+        m_sink->onPacket(std::move(packet));
+    }
+
+    void cancel()
+    {
+        {
+            std::lock_guard lock{m_gate};
+            if (m_cancelled.exchange(true))
+                return;
+            m_sink = nullptr;
+            m_stats.connected = false;
+        }
+        asio::post(m_strand, [weak = weak_from_this()] {
+            if (const std::shared_ptr<Session> self{weak.lock()})
+            {
+                self->m_retry.cancel();
+                if (self->m_link)
+                    std::exchange(self->m_link, {})->close();
+                self->m_wire.reset();
+            }
+        });
+    }
+
+    bool current(const Link& link) const
+    {
+        return !m_cancelled && link == m_link;
+    }
+    void fail(Status status)
+    {
+        if (!m_link || m_cancelled)
+            return;
+        std::exchange(m_link, {})->close();
+        const bool eof{status.code == ErrorCode::EndOfFile};
+        if (eof && m_wire)
+        {
+            const Status final{m_wire->finish()};
+            if (!final.ok())
+                status = final;
+        }
+        m_wire.reset();
+        {
+            std::lock_guard lock{m_gate};
+            if (!m_sink)
+                return;
+            m_stats.connected = false;
+            if (status.code == ErrorCode::InvalidArgument)
+                ++m_stats.parseErrors;
+            if (status.code == ErrorCode::EndOfFile)
+            {
+                engine::IMediaPacketSink* sink{std::exchange(m_sink, nullptr)};
+                m_cancelled = true;
+                sink->onEndOfStream(m_epoch);
+                return;
+            }
+            m_stats.lastError = status;
+            if (!m_policy.enabled || (m_policy.maxRetries && m_consecutiveFailures >= m_policy.maxRetries))
+            {
+                engine::IMediaPacketSink* sink{std::exchange(m_sink, nullptr)};
+                m_cancelled = true;
+                sink->onSourceError(status, m_epoch);
+                return;
+            }
+            ++m_consecutiveFailures;
+            ++m_stats.reconnectCount;
+        }
+        m_retry.expires_after(Millis{static_cast<uint32_t>(m_delay)});
+        m_delay = std::min<double>(m_policy.maxDelayMs, m_delay * m_policy.backoffMultiplier);
+        m_retry.async_wait([weak = weak_from_this()](const Error& ec) {
+            if (const std::shared_ptr<Session> self{weak.lock()}; self && !ec)
+                self->connect();
+        });
+    }
+
+    void deadline(const Link& link, uint32_t ms)
+    {
+        if (!ms)
+            return;
+        const uint64_t generation{++m_timerGeneration};
+        link->m_deadline.expires_after(Millis{ms});
+        link->m_deadline.async_wait([weak = weak_from_this(), link, generation](const Error& ec) {
+            if (const std::shared_ptr<Session> self{weak.lock()}; self && !ec && self->current(link) && generation == self->m_timerGeneration)
+                self->fail(Status::Error(ErrorCode::OpenFailed, "Stream timed out"));
+        });
+    }
+    void keepAliveAfter(Millis delay) override
+    {
+        const Link link{m_link};
+        link->m_keepAlive.expires_after(delay);
+        link->m_keepAlive.async_wait([weak = weak_from_this(), link](const Error& ec) {
+            if (const std::shared_ptr<Session> self{weak.lock()}; self && !ec && self->current(link))
+            {
+                const Status status{self->m_wire->keepAlive()};
+                if (!status.ok())
+                    self->fail(status);
+            }
+        });
+    }
+
+    void connect()
+    {
+        if (m_cancelled)
+            return;
+        const auto link{std::make_shared<Connection>(m_strand, m_policy)};
+        m_link = link;
+        m_healthy = false;
+        deadline(link, m_policy.connectTimeoutMs);
+        link->m_resolver.async_resolve(m_url.host, std::to_string(m_url.port), [weak = weak_from_this(), link](const Error& ec, Tcp::resolver::results_type results) {
+            const std::shared_ptr<Session> self{weak.lock()};
+            if (!self || !self->current(link))
+                return;
+            if (ec)
+                return self->fail(Status::Error(ErrorCode::OpenFailed, "Stream resolution failed"));
+            asio::async_connect(link->m_socket, results, [weak, link](const Error& error, const Tcp::endpoint&) {
+                const std::shared_ptr<Session> session{weak.lock()};
+                if (!session || !session->current(link))
+                    return;
+                if (error)
+                    return session->fail(Status::Error(ErrorCode::OpenFailed, "Stream connection failed"));
+                session->connected(link);
+            });
+        });
+    }
+
+    void connected(const Link& link)
+    {
+        ++m_timerGeneration;
+        link->m_deadline.cancel();
+        {
+            std::lock_guard lock{m_gate};
+            if (!m_sink)
+                return;
+            m_stats.connected = true;
+        }
+        switch (m_url.protocol)
+        {
+        case ProtocolType::HttpFlv:
+            m_wire = httpProtocol(*this);
+            break;
+        case ProtocolType::Rtmp:
+            m_wire = rtmpProtocol(*this);
+            break;
+        case ProtocolType::Rtsp:
+            m_wire = rtspProtocol(*this);
+            break;
+        default:
+            return fail(invalid("Unknown stream type"));
+        }
+        const Status status{m_wire->start()};
+        if (!status.ok())
+            return fail(status);
+        read(link);
+    }
+
+    void read(const Link& link)
+    {
+        if (!current(link))
+            return;
+        deadline(link, m_policy.readTimeoutMs);
+        link->m_socket.async_read_some(asio::buffer(link->m_input), [weak = weak_from_this(), link](const Error& ec, std::size_t size) {
+            const std::shared_ptr<Session> self{weak.lock()};
+            if (!self || !self->current(link))
+                return;
+            if (size)
+            {
+                {
+                    std::lock_guard lock{self->m_gate};
+                    self->m_stats.bytesReceived += size;
+                }
+                const Status status{self->m_wire->feed(link->m_input.data(), size)};
+                if (!status.ok())
+                    return self->fail(status);
+            }
+            if (ec)
+                return self->fail(Status::Error(ErrorCode::OpenFailed, ec == asio::error::eof ? "Unexpected stream disconnect" : "Stream read failed"));
+            self->read(link);
+        });
+    }
+    Status send(Bytes data) override
+    {
+        if (data.size() > m_policy.maxSendBufferBytes - m_link->m_bytes)
+            return tooLarge();
+        m_link->m_bytes += data.size();
+        m_link->m_output.push_back(std::move(data));
+        if (m_link->m_output.size() == 1)
+            write(m_link);
+        return {};
+    }
+    void write(const Link& link)
+    {
+        asio::async_write(link->m_socket, asio::buffer(link->m_output.front()), [weak = weak_from_this(), link](const Error& ec, std::size_t) {
+            const std::shared_ptr<Session> self{weak.lock()};
+            if (!self || !self->current(link))
+                return;
+            if (ec)
+                return self->fail(Status::Error(ErrorCode::OpenFailed, "Stream write failed"));
+            link->m_bytes -= link->m_output.front().size();
+            link->m_output.pop_front();
+            if (!link->m_output.empty())
+                self->write(link);
+        });
+    }
+
+    std::shared_ptr<Context> m_context;
+    Strand m_strand;
+    asio::steady_timer m_retry;
+    ParsedUrl m_url;
+    ReconnectPolicy m_policy;
+    std::recursive_mutex m_gate{};
+    engine::IMediaPacketSink* m_sink{};
+    engine::StreamEpoch m_epoch{};
+    double m_delay{};
+    engine::MediaInfo m_info{};
+    ProtocolClientStats m_stats{};
+    uint64_t m_config{};
+    uint64_t m_timerGeneration{};
+    uint32_t m_consecutiveFailures{};
+    bool m_healthy{};
+    std::atomic<bool> m_cancelled{};
+    Link m_link{};
+    std::unique_ptr<WireProtocol> m_wire{};
+};
+} // namespace
+
+struct AsyncClientSource::Impl
+{
+    Impl(ProtocolType type, std::shared_ptr<IoContextPool> pool, ReconnectPolicy policy) : m_type{type}, m_pool{pool ? std::move(pool) : IoContextPool::sharedDefault()}, m_policy{policy} {}
+    std::shared_ptr<Session> current()
+    {
+        std::lock_guard lock{m_mutex};
+        return m_session;
+    }
+    ProtocolType m_type;
+    std::shared_ptr<IoContextPool> m_pool;
+    ReconnectPolicy m_policy;
+    std::mutex m_mutex{};
+    ParsedUrl m_url{};
+    std::shared_ptr<Session> m_session{};
+};
+AsyncClientSource::AsyncClientSource(ProtocolType type, std::shared_ptr<IoContextPool> pool, ReconnectPolicy policy) : m_impl{std::make_unique<Impl>(type, std::move(pool), policy)} {}
+AsyncClientSource::~AsyncClientSource()
+{
+    cancel();
+}
+
+Status AsyncClientSource::open(const std::string& url)
+{
+    ParsedUrl parsed{};
+    const Status status{parseProtocolUrl(url, parsed)};
+    if (!status.ok())
+        return status;
+    std::lock_guard lock{m_impl->m_mutex};
+    if (parsed.protocol != m_impl->m_type)
+        return invalid("Mismatched stream type");
+    if (m_impl->m_session && !m_impl->m_session->m_cancelled)
+        return invalid("Stream already active");
+    m_impl->m_session.reset();
+    m_impl->m_url = std::move(parsed);
+    return {};
+}
+Status AsyncClientSource::attachSink(engine::IMediaPacketSink* sink, engine::StreamEpoch epoch)
+{
+    const ReconnectPolicy& policy{m_impl->m_policy};
+    if (!sink || !policy.maxRecvBufferBytes || !policy.maxSendBufferBytes
+        || !std::isfinite(policy.backoffMultiplier) || policy.backoffMultiplier < 1.0)
+        return invalid("Invalid stream sink or policy");
+    std::lock_guard lock{m_impl->m_mutex};
+    if (m_impl->m_url.protocol == ProtocolType::Unknown)
+        return invalid("No stream URL");
+    if (m_impl->m_session && !m_impl->m_session->m_cancelled)
+        return invalid("Stream already active");
+    const Status status{m_impl->m_pool->start()};
+    if (!status.ok())
+        return status;
+    std::shared_ptr<Context> context{PoolAccess::context(*m_impl->m_pool)};
+    if (!context)
+        return Status::Error(ErrorCode::Aborted, "I/O pool stopped");
+    auto session{std::make_shared<Session>(std::move(context), m_impl->m_url, policy, sink, epoch)};
+    m_impl->m_session = session;
+    asio::post(session->m_strand, [weak = session->weak_from_this()] {
+        if (const std::shared_ptr<Session> self{weak.lock()})
+            self->connect();
+    });
+    return {};
+}
+void AsyncClientSource::detachSink() noexcept
+{
+    cancel();
+}
+void AsyncClientSource::cancel() noexcept
+{
+    if (const std::shared_ptr<Session> session{m_impl->current()})
+        session->cancel();
+}
+void AsyncClientSource::setDemandActive(bool) noexcept {}
+engine::MediaInfo AsyncClientSource::mediaInfo() const
+{
+    const std::shared_ptr<Session> session{m_impl->current()};
+    if (!session)
+        return {};
+    std::lock_guard lock{session->m_gate};
+    return session->m_info;
+}
+ProtocolClientStats AsyncClientSource::stats() const
+{
+    const std::shared_ptr<Session> session{m_impl->current()};
+    if (!session)
+        return {};
+    std::lock_guard lock{session->m_gate};
+    return session->m_stats;
+}
+engine::SourceCapabilities AsyncClientSource::capabilities() const noexcept
+{
+    return {engine::SourceDeliveryMode::PushAsync, true, false, false, 0.0};
+}
+Status AsyncClientSource::pullBatch(std::size_t, engine::StreamEpoch, bool& eof)
+{
+    eof = false;
+    return Status::Error(ErrorCode::NotSupported, "Push-only source");
+}
+Status AsyncClientSource::requestSeek(double, engine::SeekMode, engine::StreamEpoch)
+{
+    return Status::Error(ErrorCode::NotSupported, "Live stream is not seekable");
+}
+Status AsyncClientSource::switchProfile(engine::StreamProfile, engine::StreamEpoch)
+{
+    return Status::Error(ErrorCode::NotSupported, "No alternate profile");
+}
+} // namespace mymedia::protocol

@@ -2,15 +2,24 @@ find_package(Threads REQUIRED)
 find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample)
 
 add_library(mymedia_engine_internal STATIC
-    src/control_barrier.cpp
     src/player_control.cpp
-    src/player_pipeline.cpp
     src/media_clock.cpp
     src/demuxer.cpp
     src/video_decoder.cpp
     src/audio_decoder.cpp
-    src/codec.cpp)
+    src/codec.cpp
+    src/resource_governor.cpp
+    src/decode_scheduler.cpp
+    src/file_demux_pool.cpp
+    src/hw_device_context.cpp
+    src/live_stream_hub.cpp
+    src/ffmpeg_file_source.cpp)
 set_target_properties(mymedia_engine_internal PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MYMEDIA_BUILD_SHARED)
+    target_compile_definitions(mymedia_engine_internal PRIVATE mymedia_engine_EXPORTS)
+else()
+    target_compile_definitions(mymedia_engine_internal PRIVATE MYMEDIA_ENGINE_STATIC_DEFINE)
+endif()
 target_include_directories(mymedia_engine_internal PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -22,10 +31,22 @@ target_link_libraries(mymedia_engine_internal PUBLIC
     FFMPEG::avcodec
     FFMPEG::avutil
     FFMPEG::swresample)
+if(WIN32)
+    target_link_libraries(mymedia_engine_internal PUBLIC psapi)
+    target_link_libraries(mymedia_engine_internal PRIVATE d3d11)
+endif()
 
 mymedia_library(engine
     src/video_converter.cpp
-    src/player.cpp)
+    src/player.cpp
+    src/engine_runtime.cpp
+    src/playback_session.cpp
+    src/stream_recorder.cpp
+    src/source_manager.cpp
+    src/audio_router.cpp)
 target_link_libraries(mymedia_engine
     PUBLIC mymedia::base
     PRIVATE mymedia_engine_internal FFMPEG::swscale)
+if(WIN32)
+    target_link_libraries(mymedia_engine PRIVATE psapi)
+endif()

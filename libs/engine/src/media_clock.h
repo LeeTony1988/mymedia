@@ -14,6 +14,7 @@ public:
     void setPts(double ptsSec, StreamEpoch epoch = kInitialEpoch);
     void setPaused(bool paused);
     double getTimeSec() const;
+    double getTimeSec(double steadyNowSec) const;
     StreamEpoch epoch() const;
     bool isPaused() const;
     bool isValid() const;
@@ -21,13 +22,21 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
-    double runningTimeSecLocked() const;
+    static double steadyNowSecInternal();
+    double internalNowSecLocked(double steadyNowSec) const;
+    double currentInternalNowSecLocked() const;
+    double runningTimeSecLocked(double nowSec) const;
+    void resetExternalBaselineLocked();
 
     mutable std::mutex m_mutex{};
     StreamEpoch m_epoch{kInitialEpoch};
     double m_pts{kInvalidPts};
     double m_pausedPts{kInvalidPts};
-    Clock::time_point m_anchor{};
+    double m_anchorSec{0.0};
+    mutable bool m_externalAnchored{false};
+    mutable double m_externalOffsetSec{0.0};
+    mutable double m_lastExternalInternalSec{0.0};
+    mutable double m_lastExternalRealSec{0.0};
     bool m_paused{false};
 };
 
@@ -39,6 +48,7 @@ struct SyncClockSet
     void resetForEpoch(StreamEpoch epoch, double externalPtsSec = kInvalidPts, bool paused = false);
     void setPaused(bool paused);
     double masterTimeSec() const;
+    double masterTimeSec(double steadyNowSec) const;
 };
 } // namespace mymedia::engine
 

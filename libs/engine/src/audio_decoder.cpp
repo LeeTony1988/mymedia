@@ -34,15 +34,16 @@ void AudioDecoder::resetConversionState()
     m_draining = false;
 }
 
-Status AudioDecoder::open(const AVStream* stream, const AudioSpec& targetSpec)
+Status AudioDecoder::open(CodecInput input, const AudioSpec& targetSpec, int threadCount)
 {
     close();
-    if (stream && stream->codecpar && stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+    const AVStream* stream{input.m_stream};
+    if (input.m_video || (stream && stream->codecpar && stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO))
         return Status::Error(ErrorCode::InvalidArgument, "Expected an audio stream");
     if (targetSpec.format != SampleFormat::S16 || targetSpec.sampleRate <= 0 || targetSpec.channels <= 0 || targetSpec.channels > kMaxAudioChannels)
         return Status::Error(ErrorCode::InvalidArgument, "Invalid target PCM format");
     m_target = targetSpec;
-    return m_codec.open(stream);
+    return m_codec.open(input, threadCount);
 }
 
 Status AudioDecoder::setup(const AVFrame& frame)

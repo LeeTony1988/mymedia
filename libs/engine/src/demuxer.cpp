@@ -75,11 +75,15 @@ Status Demuxer::open(const std::string& url)
         const AVCodecParameters* p{stream->codecpar};
         const AVRational fps{av_guess_frame_rate(ctx, stream, nullptr)};
         info.video = {video, p->width, p->height, fps.den ? av_q2d(fps) : 0, avcodec_get_name(p->codec_id)};
+        if (p->extradata && p->extradata_size > 0)
+            info.video.extradata.assign(p->extradata, p->extradata + p->extradata_size);
     }
     if (audio >= 0)
     {
         const AVCodecParameters* p{ctx->streams[audio]->codecpar};
         info.audio = {audio, p->sample_rate, p->ch_layout.nb_channels, avcodec_get_name(p->codec_id)};
+        if (p->extradata && p->extradata_size > 0)
+            info.audio.extradata.assign(p->extradata, p->extradata + p->extradata_size);
     }
     if (!info.hasVideo() && !info.hasAudio())
         return Status::Error(ErrorCode::StreamNotFound, "No audio or video stream");

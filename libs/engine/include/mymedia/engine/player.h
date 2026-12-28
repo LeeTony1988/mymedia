@@ -10,6 +10,8 @@
 
 namespace mymedia::engine
 {
+class EngineRuntime;
+
 struct PlayerStats
 {
     uint64_t decodedVideoFrames{0};
@@ -24,6 +26,7 @@ class MYMEDIA_ENGINE_API Player
 {
 public:
     Player();
+    explicit Player(std::shared_ptr<EngineRuntime> runtime);
     ~Player();
     // Outputs and the observer are borrowed until stop() returns or the player is destroyed.
     // Serialize control methods on the owning thread.

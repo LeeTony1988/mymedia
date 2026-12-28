@@ -1,0 +1,378 @@
+#include "stage_c_test_helpers.h"
+#include <mymedia/engine/live_stream_hub.h>
+#include <mymedia/engine/engine_runtime.h>
+#include <mymedia/engine/playback_session.h>
+#include <mymedia/engine/stream_recorder.h>
+#if __has_include(<mymedia/protocol/stream_parsers.h>)
+#include "integration/stage_c_media.h"
+#endif
+#include <iostream>
+#include <gtest/gtest.h>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <thread>
+
+namespace mymedia::tests
+{
+namespace
+{
+#if __has_include(<mymedia/protocol/stream_parsers.h>)
+bool hasPartialFile(const std::string& output)
+{
+    const std::filesystem::path path{output};
+    const std::string prefix{path.filename().string() + "."};
+    for (const auto& entry : std::filesystem::directory_iterator(path.parent_path()))
+        if (entry.path().filename().string().find(prefix) == 0 && entry.path().extension() == ".part")
+            return true;
+    return false;
+}
+
+bool decodeOneFrame(const std::string& path, int& width, int& height)
+{
+    engine::EngineRuntimeConfig config{};
+    config.hwDecodePreference = engine::HwDecodePreference::Disabled;
+    engine::EngineRuntime runtime{config};
+    const std::shared_ptr<engine::PlaybackSession> session{runtime.createSession()};
+    if (!session || !session->open(path).ok() || !session->start().ok())
+        return false;
+    const auto end{std::chrono::steady_clock::now() + std::chrono::seconds{4}};
+    bool decoded{};
+    while (std::chrono::steady_clock::now() < end && !decoded)
+    {
+        const engine::PolledVideoFrame frame{session->pollDueFrame(
+            std::chrono::duration<double>{std::chrono::steady_clock::now().time_since_epoch()}.count())};
+        if (frame.result == engine::FramePollResult::FrameReady)
+        {
+            width = frame.frame.width;
+            height = frame.frame.height;
+            decoded = width > 0 && height > 0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    session->close();
+    runtime.shutdown();
+    return decoded;
+}
+
+#endif
+
+engine::MediaInfo videoInfo()
+{
+    engine::MediaInfo info{};
+    info.video.streamIndex = 0;
+    info.video.codec = "h264";
+    info.video.width = 320;
+    info.video.height = 180;
+    return info;
+}
+}
+
+TEST(LiveStreamHubTest, GopCacheBoundedAndInstantKeyframeReplay)
+{
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::LiveHubOptions options{};
+    options.maxGopPackets = 3;
+    options.maxGopBytes = 30;
+    engine::LiveStreamHub hub{options};
+    ASSERT_TRUE(hub.start(source).ok());
+    source->emitConfig(1);
+    source->emit(makeTestPacket(8, true, 1, 1.0));
+    source->emit(makeTestPacket(8, false, 1, 1.04));
+    source->emit(makeTestPacket(8, false, 1, 1.08));
+    source->emit(makeTestPacket(8, true, 1, 2.0));
+    source->emit(makeTestPacket(8, false, 1, 2.04));
+    source->emit(makeTestPacket(8, false, 1, 2.08));
+
+    const engine::LiveHubStats bounded{hub.stats()};
+    EXPECT_LE(bounded.gopPackets, options.maxGopPackets);
+    EXPECT_LE(bounded.gopBytes, options.maxGopBytes);
+
+    auto subscription{hub.subscribe()};
+    ASSERT_NE(subscription, nullptr);
+    CaptureSink sink{};
+    ASSERT_TRUE(subscription->attachSink(&sink, engine::kInitialEpoch).ok());
+    ASSERT_FALSE(sink.m_packets.empty());
+    EXPECT_TRUE(sink.m_packets.front().isKeyFrame);
+    EXPECT_DOUBLE_EQ(sink.m_packets.front().ptsSec, 2.0);
+    EXPECT_EQ(sink.m_epochs.back(), 1U);
+    hub.stop();
+}
+
+TEST(LiveStreamHubTest, SlowPreviewDropToNextKeyFrameDoesNotStallFastSubscribers)
+{
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::LiveStreamHub hub{};
+    ASSERT_TRUE(hub.start(source).ok());
+    source->emitConfig(1);
+    auto fast{hub.subscribe()};
+    engine::SubscriberOptions slowOptions{};
+    slowOptions.slowPolicy = engine::SlowConsumerPolicy::DropToNextKeyFrame;
+    slowOptions.maxQueuePackets = 1;
+    auto slow{hub.subscribe(slowOptions)};
+    ASSERT_NE(fast, nullptr);
+    ASSERT_NE(slow, nullptr);
+    CaptureSink fastSink{};
+    CaptureSink slowSink{false};
+    ASSERT_TRUE(fast->attachSink(&fastSink, engine::kInitialEpoch).ok());
+    ASSERT_TRUE(slow->attachSink(&slowSink, engine::kInitialEpoch).ok());
+    constexpr std::size_t kPacketsPerGop{4};
+    for (std::size_t gop{}; gop < 4; ++gop)
+    {
+        for (std::size_t index{}; index < kPacketsPerGop; ++index)
+            source->emit(makeTestPacket(12, index == 0, 1, static_cast<double>(gop) + index * 0.04));
+    }
+    EXPECT_EQ(fastSink.m_packets.size(), 4U * kPacketsPerGop);
+    EXPECT_GT(hub.stats().packetsDroppedSlowPreview, 0U);
+    ASSERT_FALSE(slowSink.m_packets.empty());
+    EXPECT_TRUE(slowSink.m_packets.back().isKeyFrame);
+    hub.stop();
+}
+
+TEST(LiveStreamHubTest, SlowRecorderErrorAndDetachIsolatesPreviewSubscribers)
+{
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::LiveStreamHub hub{};
+    ASSERT_TRUE(hub.start(source).ok());
+    source->emitConfig(1);
+    auto fast{hub.subscribe()};
+    engine::SubscriberOptions recorderOptions{};
+    recorderOptions.slowPolicy = engine::SlowConsumerPolicy::ErrorAndDetach;
+    recorderOptions.maxQueuePackets = 1;
+    auto recorder{hub.subscribe(recorderOptions)};
+    ASSERT_NE(fast, nullptr);
+    ASSERT_NE(recorder, nullptr);
+    CaptureSink fastSink{};
+    CaptureSink recorderSink{false};
+    ASSERT_TRUE(fast->attachSink(&fastSink, engine::kInitialEpoch).ok());
+    ASSERT_TRUE(recorder->attachSink(&recorderSink, engine::kInitialEpoch).ok());
+    source->emit(makeTestPacket(10, true));
+    source->emit(makeTestPacket(10, false, 1, 0.04));
+    source->emit(makeTestPacket(10, false, 1, 0.08));
+    EXPECT_GE(hub.stats().slowRecordersDetached, 1U);
+    EXPECT_EQ(hub.stats().subscriberCount, 1U);
+    EXPECT_EQ(recorderSink.m_errors, 1U);
+    EXPECT_EQ(fastSink.m_packets.size(), 3U);
+    hub.stop();
+}
+
+TEST(LiveStreamHubTest, ConfigEpochTransitionUpdatesGopAndNotifiesSubscribers)
+{
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::LiveStreamHub hub{};
+    ASSERT_TRUE(hub.start(source).ok());
+    source->emitConfig(1);
+    auto first{hub.subscribe()};
+    CaptureSink firstSink{};
+    ASSERT_TRUE(first->attachSink(&firstSink, engine::kInitialEpoch).ok());
+    source->emit(makeTestPacket(8, true, 1));
+    engine::MediaInfo updated{videoInfo()};
+    updated.video.width = 640;
+    updated.video.height = 360;
+    source->emitConfig(updated, 2);
+    source->emit(makeTestPacket(8, true, 2, 1.0));
+    auto second{hub.subscribe()};
+    CaptureSink secondSink{};
+    ASSERT_TRUE(second->attachSink(&secondSink, engine::kInitialEpoch).ok());
+    ASSERT_FALSE(firstSink.m_epochs.empty());
+    EXPECT_EQ(firstSink.m_epochs.back(), 2U);
+    ASSERT_FALSE(firstSink.m_infos.empty());
+    EXPECT_EQ(firstSink.m_infos.back().video.width, 640);
+    EXPECT_EQ(firstSink.m_infos.back().video.height, 360);
+    ASSERT_FALSE(secondSink.m_packets.empty());
+    ASSERT_FALSE(secondSink.m_infos.empty());
+    EXPECT_EQ(secondSink.m_infos.back().video.width, 640);
+    EXPECT_EQ(secondSink.m_infos.back().video.height, 360);
+    EXPECT_EQ(secondSink.m_packets.front().configEpoch, 2U);
+    EXPECT_TRUE(secondSink.m_packets.front().isKeyFrame);
+    EXPECT_EQ(hub.stats().configEpoch, 2U);
+    hub.stop();
+}
+
+TEST(LiveStreamHubTest, DetachSinkImmediatelyDecrementsSubscriberCount)
+{
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::LiveStreamHub hub{};
+    ASSERT_TRUE(hub.start(source).ok());
+    source->emitConfig(engine::kInitialEpoch);
+    CaptureSink detached{};
+    CaptureSink remaining{};
+    const std::shared_ptr<engine::IMediaSource> first{hub.subscribe()};
+    const std::shared_ptr<engine::IMediaSource> second{hub.subscribe()};
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_TRUE(first->attachSink(&detached, engine::kInitialEpoch).ok());
+    ASSERT_TRUE(second->attachSink(&remaining, engine::kInitialEpoch).ok());
+    ASSERT_EQ(hub.stats().subscriberCount, 2U);
+    first->detachSink();
+    EXPECT_EQ(hub.stats().subscriberCount, 1U);
+    constexpr std::size_t kPacketBytes{8};
+    source->emit(makeTestPacket(kPacketBytes, true));
+    EXPECT_TRUE(detached.m_packets.empty());
+    EXPECT_EQ(remaining.m_packets.size(), 1U);
+    first->detachSink();
+    EXPECT_EQ(hub.stats().subscriberCount, 1U);
+    second->detachSink();
+    EXPECT_EQ(hub.stats().subscriberCount, 0U);
+}
+
+#if __has_include(<mymedia/protocol/stream_parsers.h>)
+TEST(StreamRecorderTest, StreamRecorderTransmuxesRealMediaAndPublishesPlayableMp4AndFlv)
+{
+    stage_c::Clip clip{};
+    ASSERT_NO_FATAL_FAILURE(stage_c::loadClip(clip));
+    const engine::MediaInfo& parsedInfo{clip.info};
+    const std::vector<engine::MediaPacket>& packets{clip.packets};
+    std::error_code error{};
+    ASSERT_TRUE(parsedInfo.hasVideo());
+    ASSERT_TRUE(parsedInfo.hasAudio());
+    ASSERT_FALSE(packets.empty());
+
+    for (const std::string& extension : {std::string{".mp4"}, std::string{".flv"}})
+    {
+        const std::string outputPath{stage_c::pathFor(extension)};
+        auto source{std::make_shared<MockPushSource>(parsedInfo)};
+        engine::LiveStreamHub hub{};
+        ASSERT_TRUE(hub.start(source).ok());
+        source->emitConfig(parsedInfo, clip.epoch);
+        engine::StreamRecorder recorder{};
+        ASSERT_TRUE(recorder.start(hub, outputPath).ok());
+        for (const engine::MediaPacket& packet : packets)
+            source->emit(packet);
+        source->end();
+        ASSERT_TRUE(recorder.stop().ok()) << recorder.stats().lastError.message;
+        const engine::StreamRecorderStats stats{recorder.stats()};
+        EXPECT_EQ(stats.state, engine::RecorderState::Stopped);
+        EXPECT_GT(stats.writtenPackets, 0U);
+        EXPECT_GT(stats.writtenBytes, 0U);
+        EXPECT_TRUE(std::filesystem::exists(outputPath));
+        EXPECT_FALSE(std::filesystem::exists(outputPath + ".tmp"));
+        bool temporaryFound{};
+        for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path{outputPath}.parent_path()))
+            if (entry.path().extension() == ".part" && entry.path().string().find(std::filesystem::path{outputPath}.stem().string()) != std::string::npos)
+                temporaryFound = true;
+        EXPECT_FALSE(temporaryFound);
+        int width{};
+        int height{};
+        EXPECT_TRUE(decodeOneFrame(outputPath, width, height));
+        EXPECT_EQ(width, 320);
+        EXPECT_EQ(height, 180);
+        std::cout << "[StageC recorder] container=" << extension << " packets=" << stats.writtenPackets
+                  << " bytes=" << stats.writtenBytes << " decoded=" << width << 'x' << height << '\n';
+        hub.stop();
+        std::filesystem::remove(outputPath, error);
+    }
+}
+
+namespace
+{
+class RecorderRun
+{
+public:
+    void begin()
+    {
+        ASSERT_NO_FATAL_FAILURE(stage_c::loadClip(m_clip));
+        ASSERT_TRUE(m_hub.start(m_source).ok());
+        m_source->emitConfig(m_clip.info, m_clip.epoch);
+        ASSERT_TRUE(m_recorder.start(m_hub, m_output).ok());
+        for (const engine::MediaPacket& packet : m_clip.packets)
+            m_source->emit(packet);
+        const stage_c::Clock::time_point deadline{stage_c::Clock::now() + stage_c::kWaitLimit};
+        while (!m_recorder.stats().writtenPackets && m_recorder.isRunning() && stage_c::Clock::now() < deadline)
+            std::this_thread::sleep_for(stage_c::kPollDelay);
+        ASSERT_GT(m_recorder.stats().writtenPackets, 0U) << m_recorder.stats().lastError.message;
+        ASSERT_TRUE(m_recorder.isRunning());
+        EXPECT_FALSE(std::filesystem::exists(m_output));
+        EXPECT_TRUE(hasPartialFile(m_output));
+    }
+
+    stage_c::Clip m_clip{};
+    std::shared_ptr<MockPushSource> m_source{std::make_shared<MockPushSource>()};
+    engine::LiveStreamHub m_hub{};
+    engine::StreamRecorder m_recorder{};
+    const std::string m_output{stage_c::pathFor(".mp4")};
+};
+} // namespace
+
+TEST(StreamRecorderTest, StreamRecorderCancelAfterWritingPacketsNeverPublishesPartialFile)
+{
+    RecorderRun run{};
+    ASSERT_NO_FATAL_FAILURE(run.begin());
+    run.m_recorder.cancel();
+    const engine::StreamRecorderStats stats{run.m_recorder.stats()};
+    EXPECT_EQ(stats.state, engine::RecorderState::Error);
+    EXPECT_EQ(stats.lastError.code, base::ErrorCode::Aborted);
+    EXPECT_FALSE(std::filesystem::exists(run.m_output));
+    EXPECT_FALSE(hasPartialFile(run.m_output));
+    std::cout << "[StageC cancel] writtenBeforeAbort=" << stats.writtenPackets << '\n';
+}
+
+TEST(StreamRecorderTest, StreamRecorderToleratesEquivalentConfigTransition)
+{
+    RecorderRun run{};
+    ASSERT_NO_FATAL_FAILURE(run.begin());
+    const uint64_t nextEpoch{run.m_clip.epoch + 1};
+    run.m_source->emitConfig(run.m_clip.info, nextEpoch);
+    ASSERT_EQ(run.m_hub.stats().configEpoch, nextEpoch);
+    const double shift{run.m_clip.packets.back().dtsSec + run.m_clip.packets.back().durationSec};
+    for (engine::MediaPacket packet : run.m_clip.packets)
+    {
+        packet.configEpoch = nextEpoch;
+        packet.dtsSec += shift;
+        packet.ptsSec += shift;
+        run.m_source->emit(std::move(packet));
+    }
+    ASSERT_TRUE(run.m_recorder.stop().ok()) << run.m_recorder.stats().lastError.message;
+    const engine::StreamRecorderStats stats{run.m_recorder.stats()};
+    EXPECT_EQ(stats.state, engine::RecorderState::Stopped);
+    EXPECT_GT(stats.writtenPackets, run.m_clip.packets.size());
+    ASSERT_TRUE(std::filesystem::exists(run.m_output));
+    EXPECT_FALSE(hasPartialFile(run.m_output));
+    int width{};
+    int height{};
+    EXPECT_TRUE(decodeOneFrame(run.m_output, width, height));
+    EXPECT_EQ(width, stage_c::kWidth);
+    EXPECT_EQ(height, stage_c::kHeight);
+    std::cout << "[StageC equivalent config] packets=" << stats.writtenPackets
+              << " decoded=" << width << 'x' << height << '\n';
+    EXPECT_TRUE(std::filesystem::remove(run.m_output));
+}
+#endif
+
+TEST(StreamRecorderTest, StreamRecorderZeroPacketCancelLeavesNoPublishedOrTemporaryFile)
+{
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::LiveStreamHub hub{};
+    ASSERT_TRUE(hub.start(source).ok());
+    source->emitConfig(1);
+    const std::filesystem::path output{std::filesystem::temp_directory_path() / "mymedia-stage-c-empty.mp4"};
+    std::error_code error{};
+    std::filesystem::remove(output, error);
+    std::filesystem::remove(output.string() + ".tmp", error);
+    engine::StreamRecorder recorder{};
+    ASSERT_TRUE(recorder.start(hub, output.string()).ok());
+    recorder.cancel();
+    EXPECT_FALSE(std::filesystem::exists(output));
+    EXPECT_FALSE(std::filesystem::exists(output.string() + ".tmp"));
+    EXPECT_EQ(recorder.stats().state, engine::RecorderState::Error);
+    hub.stop();
+}
+
+TEST(StreamRecorderTest, ExistingOutputPathIsRejectedWhileRecording)
+{
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::LiveStreamHub hub{};
+    ASSERT_TRUE(hub.start(source).ok());
+    source->emitConfig(1);
+    const std::filesystem::path output{std::filesystem::temp_directory_path() / "mymedia-stage-c-existing.mp4"};
+    std::ofstream{output.string()} << "occupied";
+    engine::StreamRecorder recorder{};
+    const base::Status first{recorder.start(hub, output.string())};
+    EXPECT_FALSE(first.ok());
+    std::error_code error{};
+    std::filesystem::remove(output, error);
+    hub.stop();
+}
+}
