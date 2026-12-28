@@ -31,11 +31,12 @@ void VideoDecoder::close()
     m_telemetry.actualMode = GpuInteropMode::CpuOnly;
 }
 
-Status VideoDecoder::open(const AVStream* stream, double fps, int threadCount, HwDeviceContextPtr hwDevice,
+Status VideoDecoder::open(CodecInput input, double fps, int threadCount, HwDeviceContextPtr hwDevice,
                           HwDecodePreference preference, GpuInteropMode interop, void* hostDevice, void* hostContext)
 {
     close();
-    if (stream && stream->codecpar && stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+    const AVStream* stream{input.m_stream};
+    if (input.m_audio || (stream && stream->codecpar && stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO))
         return Status::Error(ErrorCode::InvalidArgument, "Expected a video stream");
     m_frameDuration = fps > 0 ? 1 / fps : 0;
     m_interop = interop;
@@ -55,7 +56,7 @@ Status VideoDecoder::open(const AVStream* stream, double fps, int threadCount, H
         if (device)
         {
             const int hwThreads{ResourceGovernor::codecThreadCount(m_hwDevice->activeHwSessions(), true)};
-            const Status status{m_codec.open(stream, hwThreads, device.get(), &VideoDecoder::getHardwareFormat, this)};
+            const Status status{m_codec.open(input, hwThreads, device.get(), &VideoDecoder::getHardwareFormat, this)};
             // FFmpeg selects the hardware pixel format lazily on the first
             // packet.  Requiring hw_frames_ctx here makes every decoder fall
             // back before get_format has a chance to initialize its pool.
@@ -84,7 +85,7 @@ Status VideoDecoder::open(const AVStream* stream, double fps, int threadCount, H
         m_telemetry.fallbackReason = "Hardware decode session capacity exceeded";
         m_telemetry.hwFallbackCount = 1U;
     }
-    const Status status{m_codec.open(stream, threadCount)};
+    const Status status{m_codec.open(input, threadCount)};
     if (preference == HwDecodePreference::Disabled)
         m_telemetry.state = HwDecodeState::SwOnly;
     return status;

@@ -11,7 +11,7 @@ class VideoDecoder
 {
 public:
     // The session owns the budget reservation independently of the codec lifetime.
-    base::Status open(const AVStream* stream, double fps = 0.0, int threadCount = 0,
+    base::Status open(CodecInput input, double fps = 0.0, int threadCount = 0,
                       HwDeviceContextPtr hwDevice = {}, HwDecodePreference preference = HwDecodePreference::Disabled,
                       GpuInteropMode interop = GpuInteropMode::AutoZeroCopy, void* hostDevice = nullptr,
                       void* hostContext = nullptr);

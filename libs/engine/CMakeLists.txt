@@ -12,6 +12,7 @@ add_library(mymedia_engine_internal STATIC
     src/decode_scheduler.cpp
     src/file_demux_pool.cpp
     src/hw_device_context.cpp
+    src/live_stream_hub.cpp
     src/ffmpeg_file_source.cpp)
 set_target_properties(mymedia_engine_internal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MYMEDIA_BUILD_SHARED)
@@ -40,6 +41,8 @@ mymedia_library(engine
     src/player.cpp
     src/engine_runtime.cpp
     src/playback_session.cpp
+    src/stream_recorder.cpp
+    src/source_manager.cpp
     src/audio_router.cpp)
 target_link_libraries(mymedia_engine
     PUBLIC mymedia::base

@@ -17,7 +17,8 @@ enum class ErrorCode
     EndOfFile,
     Aborted,
     NotSupported,
-    InternalError
+    InternalError,
+    ResourceExhausted
 };
 
 struct Status

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace mymedia::engine
 {
@@ -145,6 +146,7 @@ struct VideoStreamInfo
     int height{0};
     double fps{0};
     std::string codec{}; // 编码器名
+    std::vector<uint8_t> extradata{};
 };
 
 struct AudioStreamInfo
@@ -153,6 +155,7 @@ struct AudioStreamInfo
     int sampleRate{0};
     int channels{0};
     std::string codec{}; // 编码器名
+    std::vector<uint8_t> extradata{};
 };
 
 struct MediaInfo
@@ -161,6 +164,16 @@ struct MediaInfo
     AudioStreamInfo audio{};
     double durationSec{0};
     double startSec{0};
+
+    // Container timing and nominal frame rate can vary without changing the decoder setup.
+    bool sameStreamConfiguration(const MediaInfo& other) const noexcept
+    {
+        return video.streamIndex == other.video.streamIndex && video.codec == other.video.codec
+            && video.width == other.video.width && video.height == other.video.height
+            && video.extradata == other.video.extradata && audio.streamIndex == other.audio.streamIndex
+            && audio.codec == other.audio.codec && audio.sampleRate == other.audio.sampleRate
+            && audio.channels == other.audio.channels && audio.extradata == other.audio.extradata;
+    }
 
     bool hasVideo() const
     {

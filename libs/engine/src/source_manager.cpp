@@ -1,0 +1,322 @@
+#include <mymedia/engine/source_manager.h>
+#include <algorithm>
+#include <condition_variable>
+#include <filesystem>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#include "ffmpeg_file_source.h"
+
+namespace mymedia::engine
+{
+namespace
+{
+constexpr unsigned kMaxSubscriptionAttempts{2};
+constexpr char kSchemeSeparator[]{"://"};
+constexpr char kRedaction[]{"***"};
+
+void lowerAscii(std::string& text, std::size_t begin, std::size_t end)
+{
+    for (std::size_t index{begin}; index < end; ++index)
+        if (text[index] >= 'A' && text[index] <= 'Z')
+            text[index] += 'a' - 'A';
+}
+
+std::string normalizeUrl(std::string url, bool redact)
+{
+    const std::size_t scheme{url.find(kSchemeSeparator)};
+    if (scheme != std::string::npos)
+    {
+        const std::size_t begin{scheme + std::char_traits<char>::length(kSchemeSeparator)};
+        const std::size_t end{std::min(url.size(), url.find_first_of("/?#", begin))};
+        const std::size_t at{url.rfind('@', end)};
+        const bool credentials{at != std::string::npos && at >= begin};
+        if (redact && credentials)
+            url.replace(begin, at - begin, kRedaction);
+        if (!redact)
+        {
+            // Keep credentials and signed query strings in the identity.
+            lowerAscii(url, 0, scheme);
+            lowerAscii(url, credentials ? at + 1 : begin, end);
+        }
+    }
+    return url;
+}
+
+class FileFactory final : public IMediaSourceFactory
+{
+public:
+    Status createSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource) override
+    {
+        auto file{std::make_shared<FFmpegFileSource>()};
+        const Status status{file->open(url)};
+        if (status.ok())
+            outSource = std::move(file);
+        return status;
+    }
+};
+
+struct Flight;
+struct Registry
+{
+    std::mutex m_mutex{};
+    std::unordered_map<std::string, std::weak_ptr<Flight>> m_flights{};
+    std::vector<std::weak_ptr<StreamRecorder>> m_recorders{};
+    SourceManagerStats m_stats{};
+};
+
+struct Flight
+{
+    Flight(std::shared_ptr<Registry> registry, std::string key) : m_registry{std::move(registry)}, m_key{std::move(key)} {}
+    ~Flight()
+    {
+        std::lock_guard lock{m_registry->m_mutex};
+        const auto it{m_registry->m_flights.find(m_key)};
+        if (it != m_registry->m_flights.end() && it->second.expired())
+            m_registry->m_flights.erase(it);
+    }
+
+    std::shared_ptr<Registry> m_registry;
+    std::string m_key;
+    std::condition_variable m_ready{};
+    bool m_pending{true};
+    Status m_status{};
+    std::shared_ptr<LiveStreamHub> m_hub{};
+};
+
+// Member order detaches the view before dropping the last upstream reference.
+struct Lease
+{
+    std::shared_ptr<Flight> m_flight{};
+    std::shared_ptr<IMediaSource> m_view{};
+};
+} // namespace
+
+std::string redactUrlForLog(const std::string& url)
+{
+    std::string result{normalizeUrl(url, true)};
+    std::size_t delimiter{result.find_first_of("?#")};
+    while (delimiter != std::string::npos && result[delimiter] != '#')
+    {
+        const std::size_t begin{delimiter + 1};
+        const std::size_t end{result.find_first_of("&;#", begin)};
+        const std::size_t equal{result.find('=', begin)};
+        if (equal < end)
+        {
+            std::string name{result.substr(begin, equal - begin)};
+            lowerAscii(name, 0, name.size());
+            if (name == "token" || name == "sig" || name == "key" || name == "auth"
+                || name == "password" || name == "secret")
+            {
+                result.replace(equal + 1, end - equal - 1, kRedaction);
+                delimiter = result.find_first_of("&;#", equal + 1);
+                continue;
+            }
+        }
+        delimiter = end;
+    }
+    return result;
+}
+
+std::shared_ptr<IMediaSourceFactory> createLocalFileSourceFactory()
+{
+    return std::make_shared<FileFactory>();
+}
+
+struct SourceManager::Impl
+{
+    Impl(std::shared_ptr<IMediaSourceFactory> factory, LiveHubOptions options)
+        : m_factory{factory ? std::move(factory) : createLocalFileSourceFactory()}, m_options{options} {}
+
+    Status open(const std::string& url, std::shared_ptr<IMediaSource>& source)
+    {
+        {
+            std::lock_guard lock{m_registry->m_mutex};
+            ++m_registry->m_stats.totalUpstreamOpens;
+        }
+        try
+        {
+            const Status status{m_factory->createSource(url, source)};
+            if (!status.ok())
+                return status;
+            return source ? Status::Ok() : Status::Error(ErrorCode::OpenFailed, "Factory returned no source");
+        }
+        catch (...)
+        {
+            return Status::Error(ErrorCode::OpenFailed, "Source factory failed");
+        }
+    }
+
+    std::shared_ptr<IMediaSourceFactory> m_factory;
+    LiveHubOptions m_options;
+    std::shared_ptr<Registry> m_registry{std::make_shared<Registry>()};
+};
+
+SourceManager::SourceManager(std::shared_ptr<IMediaSourceFactory> factory, LiveHubOptions options)
+    : m_impl{std::make_unique<Impl>(std::move(factory), options)} {}
+SourceManager::~SourceManager() = default;
+
+Status SourceManager::acquireSource(const std::string& url, std::shared_ptr<IMediaSource>& outSource, const SubscriberOptions& subOptions)
+{
+    outSource.reset();
+    if (url.empty())
+        return Status::Error(ErrorCode::InvalidArgument, "Missing source URL");
+    const std::string key{normalizeUrl(url, false)};
+    Registry& registry{*m_impl->m_registry};
+    for (unsigned attempt{}; attempt < kMaxSubscriptionAttempts; ++attempt)
+    {
+        std::shared_ptr<Flight> flight{};
+        std::shared_ptr<Flight> retired{};
+        bool leader{};
+        {
+            std::unique_lock lock{registry.m_mutex};
+            std::weak_ptr<Flight>& entry{registry.m_flights[key]};
+            flight = entry.lock();
+            if (flight && !flight->m_pending && flight->m_hub && !flight->m_hub->isRunning())
+            {
+                retired = std::move(flight);
+                entry.reset();
+            }
+            if (!flight)
+            {
+                leader = true;
+                flight = std::make_shared<Flight>(m_impl->m_registry, key);
+                entry = flight;
+            }
+            else if (flight->m_pending)
+            {
+                ++registry.m_stats.mergedWaiters;
+                flight->m_ready.wait(lock, [&flight] { return !flight->m_pending; });
+            }
+        }
+
+        // Flight destruction takes the registry mutex and can release an upstream.
+        retired.reset();
+        std::shared_ptr<IMediaSource> source{};
+        if (leader)
+        {
+            Status status{m_impl->open(url, source)};
+            std::shared_ptr<LiveStreamHub> hub{};
+            if (status.ok() && source->capabilities().isLive)
+            {
+                try
+                {
+                    hub = std::make_shared<LiveStreamHub>(m_impl->m_options);
+                    status = hub->start(source);
+                }
+                catch (...)
+                {
+                    status = Status::Error(ErrorCode::OpenFailed, "Live source attachment failed");
+                }
+            }
+            {
+                std::lock_guard lock{registry.m_mutex};
+                flight->m_status = status;
+                flight->m_pending = false;
+                if (status.ok() && hub)
+                    flight->m_hub = std::move(hub);
+                else
+                    registry.m_flights.erase(key);
+            }
+            flight->m_ready.notify_all();
+        }
+        if (!flight->m_status.ok())
+            return flight->m_status;
+        if (!flight->m_hub)
+        {
+            if (!leader)
+            {
+                const Status status{m_impl->open(url, source)};
+                if (!status.ok())
+                    return status;
+            }
+            outSource = std::move(source);
+            return Status::Ok();
+        }
+
+        auto lease{std::make_shared<Lease>()};
+        lease->m_flight = flight;
+        lease->m_view = flight->m_hub->subscribe(subOptions);
+        if (!lease->m_view)
+        {
+            std::lock_guard lock{registry.m_mutex};
+            const auto it{registry.m_flights.find(key)};
+            if (it != registry.m_flights.end() && !it->second.owner_before(flight) && !flight.owner_before(it->second))
+                registry.m_flights.erase(it);
+            continue;
+        }
+        outSource = std::shared_ptr<IMediaSource>{lease, lease->m_view.get()};
+        if (!leader)
+        {
+            std::lock_guard lock{registry.m_mutex};
+            ++registry.m_stats.totalLiveReuses;
+        }
+        return Status::Ok();
+    }
+    return Status::Error(ErrorCode::Aborted, "Live source ended during subscription");
+}
+
+Status SourceManager::startLiveRecording(const std::string& url, const std::string& outputPath, std::shared_ptr<StreamRecorder>& outRecorder)
+{
+    outRecorder.reset();
+    std::error_code error{};
+    if (outputPath.empty() || std::filesystem::exists(std::filesystem::u8path(outputPath), error) || error)
+        return Status::Error(ErrorCode::InvalidArgument, "Invalid or existing recording path");
+    std::shared_ptr<IMediaSource> source{};
+    const SubscriberOptions options{SlowConsumerPolicy::ErrorAndDetach, kDefaultRecorderPackets, kDefaultRecorderBytes, 0};
+    Status status{acquireSource(url, source, options)};
+    if (!status.ok())
+        return status;
+    if (!source->capabilities().isLive)
+        return Status::Error(ErrorCode::NotSupported, "Recording requires a live source");
+    auto recorder{std::make_shared<StreamRecorder>()};
+    status = recorder->start(std::move(source), outputPath);
+    if (!status.ok())
+        return status;
+    Registry& registry{*m_impl->m_registry};
+    std::lock_guard lock{registry.m_mutex};
+    auto& list{registry.m_recorders};
+    list.erase(std::remove_if(list.begin(), list.end(), [](const auto& item) { return item.expired(); }), list.end());
+    list.push_back(recorder);
+    outRecorder = std::move(recorder);
+    return Status::Ok();
+}
+
+SourceManagerStats SourceManager::stats() const
+{
+    Registry& registry{*m_impl->m_registry};
+    SourceManagerStats result{};
+    std::vector<std::shared_ptr<Flight>> flights{};
+    std::vector<std::shared_ptr<StreamRecorder>> recorders{};
+    {
+        std::lock_guard lock{registry.m_mutex};
+        result = registry.m_stats;
+        for (const auto& entry : registry.m_flights)
+            if (std::shared_ptr<Flight> flight{entry.second.lock()})
+                flights.push_back(std::move(flight));
+        for (const auto& weak : registry.m_recorders)
+            if (std::shared_ptr<StreamRecorder> recorder{weak.lock()})
+                recorders.push_back(std::move(recorder));
+    }
+    for (const std::shared_ptr<Flight>& flight : flights)
+    {
+        std::shared_ptr<LiveStreamHub> hub{};
+        {
+            std::lock_guard lock{registry.m_mutex};
+            hub = flight->m_hub;
+        }
+        if (hub)
+        {
+            const LiveHubStats stats{hub->stats()};
+            if (stats.running)
+                ++result.activeLiveHubs;
+            result.activeLiveSubscribers += stats.subscriberCount;
+        }
+    }
+    for (const std::shared_ptr<StreamRecorder>& recorder : recorders)
+        if (recorder->isRunning())
+            ++result.activeRecordings;
+    return result;
+}
+} // namespace mymedia::engine
