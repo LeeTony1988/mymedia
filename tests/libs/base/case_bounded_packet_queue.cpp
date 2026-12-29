@@ -21,6 +21,9 @@ using mymedia::base::kMicrosecondsPerSecond;
 constexpr std::size_t kDefaultLimitItems{128U};
 constexpr std::size_t kLargeLimitBytes{16U * kBytesPerMiB};
 constexpr int64_t kLargeLimitDurationUs{3 * kMicrosecondsPerSecond};
+constexpr int64_t kQueueDurationTwoSecondsUs{2 * kMicrosecondsPerSecond};
+constexpr int64_t kQueueDurationOnePointFiveSecondsUs{1500000};
+constexpr int64_t kQueueDurationEightHundredMsUs{800000};
 constexpr std::size_t kPacketBytes{100U};
 constexpr double kPacketDurationSec{0.25};
 constexpr int64_t kPacketDurationUs{250000};
@@ -144,19 +147,25 @@ TEST(BoundedPacketQueueTest, Enforces3DLimitsItemsBytesAndDuration)
 
 TEST(BoundedPacketQueueTest, DynamicTierBudgetTableMatchesDesignDoc)
 {
-    const auto verifyTier = [](std::size_t activeSessions, std::size_t expectedItems, std::size_t expectedBytes, int64_t expectedDurationUs) {
+    const auto verifyTier{[](std::size_t activeSessions, PacketQueueLimits expected) {
         const PacketQueueLimits limits{mymedia::base::packetQueueLimitsForActiveSessions(activeSessions)};
-        EXPECT_EQ(limits.maxItems, expectedItems) << "activeSessions=" << activeSessions;
-        EXPECT_EQ(limits.maxBytes, expectedBytes) << "activeSessions=" << activeSessions;
-        EXPECT_EQ(limits.maxDurationUs, expectedDurationUs) << "activeSessions=" << activeSessions;
-    };
+        EXPECT_EQ(limits.maxItems, expected.maxItems) << "activeSessions=" << activeSessions;
+        EXPECT_EQ(limits.maxBytes, expected.maxBytes) << "activeSessions=" << activeSessions;
+        EXPECT_EQ(limits.maxDurationUs, expected.maxDurationUs) << "activeSessions=" << activeSessions;
+    }};
 
-    verifyTier(1U, 128U, 16U * kMiBInBytes, 3000000);
-    verifyTier(4U, 96U, 8U * kMiBInBytes, 2500000);
-    verifyTier(9U, 64U, 4U * kMiBInBytes, 2000000);
-    verifyTier(16U, 48U, 2U * kMiBInBytes, 1500000);
-    verifyTier(32U, 32U, (3U * kMiBInBytes) / 2U, 1000000);
-    verifyTier(64U, 24U, kMiBInBytes, 800000);
+    constexpr PacketQueueLimits kSmall{kDefaultLimitItems, kLargeLimitBytes, kLargeLimitDurationUs};
+    constexpr PacketQueueLimits kMedium{96U, 8U * kMiBInBytes, kQueueDurationTwoSecondsUs};
+    constexpr PacketQueueLimits kLarge{48U, 4U * kMiBInBytes, kQueueDurationOnePointFiveSecondsUs};
+    constexpr PacketQueueLimits kStress{24U, kMiBInBytes, kQueueDurationEightHundredMsUs};
+    for (const std::size_t routes : {1U, 4U})
+        verifyTier(routes, kSmall);
+    for (const std::size_t routes : {5U, 8U})
+        verifyTier(routes, kMedium);
+    for (const std::size_t routes : {9U, 16U})
+        verifyTier(routes, kLarge);
+    for (const std::size_t routes : {17U, 32U, 64U})
+        verifyTier(routes, kStress);
 
     // Tightening maxItems at runtime trims existing packets immediately and rejects new pushes.
     {
@@ -176,7 +185,7 @@ TEST(BoundedPacketQueueTest, DynamicTierBudgetTableMatchesDesignDoc)
         PacketQueueStats stats{queue.stats()};
         EXPECT_EQ(stats.items, 4U);
         EXPECT_EQ(stats.bytes, 400000U);
-        EXPECT_EQ(stats.durationUs, 2000000);
+        EXPECT_EQ(stats.durationUs, kQueueDurationTwoSecondsUs);
         EXPECT_EQ(stats.droppedOverflow, 4U);
         EXPECT_FALSE(queue.tryPush(makePacket(1U, 100000U, 0.5, false, 8)));
         stats = queue.stats();

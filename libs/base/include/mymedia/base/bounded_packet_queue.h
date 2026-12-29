@@ -19,12 +19,13 @@ inline constexpr int64_t kMicrosecondsPerSecond{1000000};
 inline constexpr std::size_t kDefaultQueueMaxItems{128U};
 inline constexpr std::size_t kDefaultQueueMaxBytes{16U * kBytesPerMiB};
 inline constexpr double kDefaultLowWatermarkRatio{0.5};
-inline constexpr int64_t kQueueDurationOneRouteUs{3 * kMicrosecondsPerSecond};
-inline constexpr int64_t kQueueDurationFourRoutesUs{2500000};
-inline constexpr int64_t kQueueDurationNineRoutesUs{2000000};
-inline constexpr int64_t kQueueDurationSixteenRoutesUs{1500000};
-inline constexpr int64_t kQueueDurationThirtyTwoRoutesUs{1000000};
-inline constexpr int64_t kQueueDurationSixtyFourRoutesUs{800000};
+inline constexpr int64_t kDefaultQueueDurationUs{3 * kMicrosecondsPerSecond};
+inline constexpr int64_t kQueueDurationTwoSecondsUs{2 * kMicrosecondsPerSecond};
+inline constexpr int64_t kQueueDurationOnePointFiveSecondsUs{1500000};
+inline constexpr int64_t kQueueDurationEightHundredMsUs{800000};
+inline constexpr std::size_t kFourRoutes{4U};
+inline constexpr std::size_t kEightRoutes{8U};
+inline constexpr std::size_t kSixteenRoutes{16U};
 
 enum class PacketQueueOverflowPolicy
 {
@@ -36,7 +37,7 @@ struct PacketQueueLimits
 {
     std::size_t maxItems{kDefaultQueueMaxItems};
     std::size_t maxBytes{kDefaultQueueMaxBytes};
-    int64_t maxDurationUs{kQueueDurationOneRouteUs};
+    int64_t maxDurationUs{kDefaultQueueDurationUs};
 };
 
 struct PacketQueueStats
@@ -54,19 +55,19 @@ struct PacketQueueStats
 using BoundedPacketQueueLimits = PacketQueueLimits;
 using BoundedPacketQueueStats = PacketQueueStats;
 
-inline PacketQueueLimits packetQueueLimitsForActiveSessions(std::size_t activeSessions)
+inline constexpr PacketQueueLimits kEightRouteQueueLimits{96U, 8U * kBytesPerMiB, kQueueDurationTwoSecondsUs};
+inline constexpr PacketQueueLimits kSixteenRouteQueueLimits{48U, 4U * kBytesPerMiB, kQueueDurationOnePointFiveSecondsUs};
+inline constexpr PacketQueueLimits kLargeLayoutQueueLimits{24U, kBytesPerMiB, kQueueDurationEightHundredMsUs};
+
+inline constexpr PacketQueueLimits packetQueueLimitsForActiveSessions(std::size_t activeSessions) noexcept
 {
-    if (activeSessions <= 1U)
-        return {128U, 16U * kBytesPerMiB, kQueueDurationOneRouteUs};
-    if (activeSessions <= 4U)
-        return {96U, 8U * kBytesPerMiB, kQueueDurationFourRoutesUs};
-    if (activeSessions <= 9U)
-        return {64U, 4U * kBytesPerMiB, kQueueDurationNineRoutesUs};
-    if (activeSessions <= 16U)
-        return {48U, 2U * kBytesPerMiB, kQueueDurationSixteenRoutesUs};
-    if (activeSessions <= 32U)
-        return {32U, (3U * kBytesPerMiB) / 2U, kQueueDurationThirtyTwoRoutesUs};
-    return {24U, kBytesPerMiB, kQueueDurationSixtyFourRoutesUs};
+    if (activeSessions <= kFourRoutes)
+        return {};
+    if (activeSessions <= kEightRoutes)
+        return kEightRouteQueueLimits;
+    if (activeSessions <= kSixteenRoutes)
+        return kSixteenRouteQueueLimits;
+    return kLargeLayoutQueueLimits;
 }
 
 template <typename T>
