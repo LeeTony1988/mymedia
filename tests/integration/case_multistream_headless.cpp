@@ -576,7 +576,7 @@ StageOutcome runStage(EngineRuntime& runtime, const std::string& clip, std::size
 TEST(MultiStreamHeadlessTest, PublicHeadersRequireZeroFfmpegIncludes)
 {
     EngineRuntimeConfig config{};
-    EXPECT_EQ(config.fileDemuxWorkers, kMockMinWorkerCount);
+    EXPECT_EQ(config.minDemuxWorkers, kMockMinWorkerCount);
     const PacketQueueLimits limits{mymedia::base::packetQueueLimitsForActiveSessions(kHeadlessRouteTotal)};
     EXPECT_EQ(limits.maxItems, 24U);
     MediaPacket packet{};
@@ -588,7 +588,7 @@ TEST(MultiStreamHeadlessTest, PublicHeadersRequireZeroFfmpegIncludes)
 TEST(MultiStreamHeadlessTest, PushAsyncMockSourceIntegratesWithSessionAndEpochFilter)
 {
     EngineRuntimeConfig config{};
-    config.fileDemuxWorkers = kMockMinWorkerCount;
+    config.minDemuxWorkers = kMockMinWorkerCount;
     config.hwDecodeWorkers = 1U;
     config.swDecodeWorkers = kMockSwWorkerCount;
     EngineRuntime runtime{config};
@@ -727,7 +727,9 @@ TEST(MultiStreamHeadlessTest, Steady64RoutesWith1080p30FocusForThirtySeconds)
     ASSERT_TRUE(focus.ready());
     const std::size_t baseline{countProcessThreads()};
     ASSERT_GT(baseline, 0U);
-    EngineRuntime runtime{};
+    EngineRuntimeConfig config{};
+    config.enableSharedTextures = false;
+    EngineRuntime runtime{config};
     const StageOutcome result{runStage(runtime, tiles.path(), kHeadlessRouteTotal, kSteadyWindow,
                                       true, true, focus.path(), kWarmup)};
     std::cout << "[MultiStreamHeadless] steady routes=" << kHeadlessRouteTotal

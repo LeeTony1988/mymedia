@@ -32,3 +32,5 @@ StreamRecorderTest.*
 SourceManagerTest.*
 ProtocolParsersTest.*
 StageCLiveFanoutTest.*
+ThreadManagerTest.*
+DemuxElasticGroupTest.*

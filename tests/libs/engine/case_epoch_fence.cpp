@@ -165,7 +165,7 @@ protected:
 TEST_F(EpochFenceTest, ConcurrentRandomSeeksOnTinyWorkerPoolNeverDeadlock)
 {
     EngineRuntimeConfig config{};
-    config.fileDemuxWorkers = kTinyDemuxWorkers;
+    config.minDemuxWorkers = kTinyDemuxWorkers;
     config.hwDecodeWorkers = kTinyHwWorkers;
     config.swDecodeWorkers = kTinySwWorkers;
     EngineRuntime runtime{config};

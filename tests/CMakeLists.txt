@@ -10,6 +10,8 @@ endif()
 find_program(MYMEDIA_FFMPEG_EXECUTABLE ffmpeg HINTS "${FFMPEG_ROOT}/bin" REQUIRED)
 
 add_library(mymedia_tests_whitebox OBJECT
+    libs/engine/case_thread_manager.cpp
+    libs/engine/case_demux_elastic_group.cpp
     libs/engine/case_media_clock.cpp
     libs/engine/case_demux_decode.cpp
     libs/engine/case_decode_scheduler.cpp
@@ -97,6 +99,7 @@ foreach(target IN ITEMS mymedia_tests_whitebox mymedia_tests_public)
 endforeach()
 set(_test_sources_with_definitions
     ${_stage_b_sources}
+    libs/engine/case_demux_elastic_group.cpp
     libs/engine/case_demux_decode.cpp
     libs/engine/case_epoch_fence.cpp
     integration/case_multistream_headless.cpp

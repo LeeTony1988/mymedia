@@ -11,7 +11,7 @@
 #include <type_traits>
 #include "audio_decoder.h"
 #include "demuxer.h"
-#include "file_demux_pool.h"
+#include "demux_elastic_group.h"
 #include <future>
 #include "video_decoder.h"
 #include "stage_c_test_helpers.h"
@@ -491,7 +491,7 @@ TEST_F(DemuxDecodeTest, FileCallbackMayQuerySeekDetachAndStopItsOwnPool)
             EXPECT_NE(m_source->audioStream(), nullptr);
             EXPECT_TRUE(m_source->requestSeek(kWarmupSec, engine::SeekMode::Accurate, kSeekEpoch).ok());
             m_source->detachSink();
-            m_pool.shutdown();
+            m_demuxGroup.shutdown();
             m_done.set_value();
             return true;
         }
@@ -500,11 +500,12 @@ TEST_F(DemuxDecodeTest, FileCallbackMayQuerySeekDetachAndStopItsOwnPool)
         void onSourceError(const base::Status&, engine::StreamEpoch) noexcept override {}
         std::shared_ptr<engine::FFmpegFileSource> m_source{std::make_shared<engine::FFmpegFileSource>()};
         std::promise<void> m_done{};
-        engine::FileDemuxPool m_pool{};
+        engine::ThreadManager m_threads{};
+        engine::DemuxElasticGroup m_demuxGroup{m_threads};
     } sink{};
     ASSERT_TRUE(sink.m_source->open(m_clip).ok());
     ASSERT_TRUE(sink.m_source->attachSink(&sink, engine::kInitialEpoch).ok());
-    ASSERT_TRUE(sink.m_pool.addSource(sink.m_source));
+    ASSERT_TRUE(sink.m_demuxGroup.addSource(sink.m_source));
     ASSERT_EQ(sink.m_done.get_future().wait_for(kDeadline), std::future_status::ready);
     const Clock::time_point deadline{Clock::now() + kDeadline};
     while (sink.m_source->currentEpoch() != kSeekEpoch && Clock::now() < deadline)
