@@ -74,7 +74,7 @@ TEST(StageBStressTest, SixteenRoutesHwBudgetAndAudioRouterSteadyStress)
     config.maxHwDecodeSessions = kHardwareBudget;
     config.hwDecodePreference = HwDecodePreference::Auto;
     EngineRuntime runtime{config};
-    runtime.configureDecodeAdapterLuid(host.adapterLuid());
+    runtime.configureHostD3D11Device(host.nativeDevice(), host.nativeContext(), host.adapterLuid());
     ASSERT_TRUE(runtime.attachAudioDevice(&device).ok());
     AudioRouter& router{*runtime.audioRouter()};
     router.setMixMode(AudioMixMode::FocusOnly);

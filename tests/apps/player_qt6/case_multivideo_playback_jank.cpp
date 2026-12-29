@@ -462,12 +462,20 @@ TEST(MultiVideoPlaybackJank, RedBaseline)
                   << " silent_drop_ratio=" << silentDropRatio << " decode_tier=" << controller.pane(index)->decodeTierName().toStdString()
                   << " hw_state=" << stateName(telemetry.state).toStdString() << " hw_frames=" << telemetry.hwFramesDecoded
                   << " sw_frames=" << telemetry.swFramesDecoded << " fallback_reason=" << telemetry.fallbackReason
-                  << " outstanding_leases=" << telemetry.outstandingLeases
+                  << " zeroCopyFrames=" << telemetry.zeroCopyFrames
+                  << " cpuReadbackFrames=" << telemetry.cpuReadbackFrames
+                  << " outstandingLeases=" << telemetry.outstandingLeases
                   << " gpu_zero_copy=" << (item->gpuZeroCopyActive() ? 1 : 0)
                   << " rhi_backend=" << item->rhiBackendName().toStdString()
                   << " audio_underruns_delta=" << audioUnderrunDelta
                   << " audio_callback_p99_us=" << controller.audioCallbackP99Us()
                   << " working_set_mib=" << controller.workingSetMiB() << std::endl;
+        if (!scenario.opengl && !scenario.forceSoftware && telemetry.state == HwDecodeState::HwActive)
+        {
+            EXPECT_GT(telemetry.zeroCopyFrames, 0U);
+            EXPECT_EQ(telemetry.cpuReadbackFrames, 0U);
+            EXPECT_TRUE(item->gpuZeroCopyActive());
+        }
         EXPECT_GE(renderedFps, kStableFrameRateFactor * static_cast<double>(scenario.sourceRate));
         EXPECT_LE(silentDropRatio, kMaxSilentDropRatio);
     }
@@ -492,6 +500,32 @@ TEST(MultiVideoPlaybackJank, RedBaseline)
     EXPECT_EQ(frameSummary.over50, 0U);
     EXPECT_EQ(frameSummary.over100, 0U);
     EXPECT_GE(frameSwapMs.size(), kMinimumSamples);
+    if (!scenario.opengl && !scenario.forceSoftware && !tenBit)
+        EXPECT_GT(controller.runtimeHwSessions(), 0);
+    if (!scenario.opengl && !scenario.forceSoftware && qgetenv("MYMEDIA_JANK_MEDIA_DIR").isEmpty())
+    {
+        EXPECT_TRUE(renderTelemetry.snapshotCaptureUs.empty());
+        const QImage image{window->grabWindow()};
+        ASSERT_FALSE(image.isNull());
+        constexpr double kProbeX{0.3};
+        constexpr double kProbeY{0.35};
+        constexpr int kMinimumColorSpread{80};
+        for (const VideoItem* item : videoItems)
+        {
+            const QPointF point{item->mapToScene({kProbeX * item->width(), kProbeY * item->height()})};
+            const QColor pixel{image.pixelColor((point * image.devicePixelRatio()).toPoint())};
+            EXPECT_GT(std::max({pixel.red(), pixel.green(), pixel.blue()})
+                - std::min({pixel.red(), pixel.green(), pixel.blue()}), kMinimumColorSpread);
+        }
+    }
+    for (int index{}; index < scenario.paneCount; ++index)
+        controller.closePane(index);
+    QElapsedTimer closeTimer{};
+    closeTimer.start();
+    while (controller.outstandingLeases() && closeTimer.elapsed() < kOpenTimeoutMs)
+        pump(kPumpSliceMs);
+    std::cout << "post_close_outstandingLeases=" << controller.outstandingLeases() << std::endl;
+    EXPECT_EQ(controller.outstandingLeases(), 0U);
 #endif
 }
 } // namespace

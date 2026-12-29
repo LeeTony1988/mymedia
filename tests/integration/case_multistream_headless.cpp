@@ -728,7 +728,7 @@ TEST(MultiStreamHeadlessTest, Steady64RoutesWith1080p30FocusForThirtySeconds)
     const std::size_t baseline{countProcessThreads()};
     ASSERT_GT(baseline, 0U);
     EngineRuntimeConfig config{};
-    config.enableSharedTextures = false;
+    config.enableZeroCopy = false;
     EngineRuntime runtime{config};
     const StageOutcome result{runStage(runtime, tiles.path(), kHeadlessRouteTotal, kSteadyWindow,
                                       true, true, focus.path(), kWarmup)};

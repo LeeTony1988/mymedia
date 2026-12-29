@@ -11,9 +11,37 @@ float apply(const VideoGeometry::Vector4& row, float y, float u, float v)
     return row[0] * y + row[1] * u + row[2] * v + row[3];
 }
 
+TEST(VideoGeometryTest, CropsEachPlaneAtItsLastVisibleTexelCenter)
+{
+    constexpr float kSlice{7.0F};
+    constexpr float kHalfTexel{0.5F};
+    const QSize coded{1376, 1088};
+    const QSize codedChroma{688, 544};
+    const QSize visibleChroma{683, 540};
+    for (const QSize visible : {QSize{1366, 1080}, QSize{1365, 1079}})
+    {
+        VideoGeometry::VideoUniforms uniforms{};
+        VideoGeometry::buildTextureBounds(visible, coded, kSlice, uniforms);
+        const auto& [scaleX, scaleY, lumaX, lumaY]{uniforms.uvBounds};
+        const auto& [slice, chromaX, chromaY, reserved]{uniforms.sliceParams};
+        EXPECT_FLOAT_EQ(scaleX * coded.width(), visible.width());
+        EXPECT_FLOAT_EQ(scaleY * coded.height(), visible.height());
+        EXPECT_FLOAT_EQ(lumaX * coded.width(), visible.width() - kHalfTexel);
+        EXPECT_FLOAT_EQ(lumaY * coded.height(), visible.height() - kHalfTexel);
+        EXPECT_FLOAT_EQ(chromaX * codedChroma.width(), visibleChroma.width() - kHalfTexel);
+        EXPECT_FLOAT_EQ(chromaY * codedChroma.height(), visibleChroma.height() - kHalfTexel);
+        EXPECT_FLOAT_EQ(slice, kSlice);
+        EXPECT_FLOAT_EQ(reserved, 0.0F);
+    }
+}
+
 TEST(VideoGeometryTest, ComputesLimitedRangeBt709AndBt601Rows)
 {
-    EXPECT_EQ(sizeof(VideoGeometry::VideoUniforms), 64u);
+    constexpr std::size_t kStd140Bytes{96U};
+    EXPECT_EQ(sizeof(VideoGeometry::VideoUniforms), kStd140Bytes);
+    const VideoGeometry::VideoUniforms defaults{};
+    EXPECT_EQ(defaults.uvBounds, VideoGeometry::Vector4({1.0F, 1.0F, 1.0F, 1.0F}));
+    EXPECT_EQ(defaults.sliceParams, VideoGeometry::Vector4({0.0F, 1.0F, 1.0F, 0.0F}));
     for (const auto [width, height] : {std::pair{1920, 1080}, std::pair{640, 480}})
     {
         VideoGeometry::VideoUniforms uniforms{};
@@ -49,6 +77,9 @@ TEST(VideoGeometryTest, ExplicitMatrixOverridesDimensionsAndFullRangePreservesEn
     using mymedia::engine::ColorSpace;
     constexpr float kTolerance{0.00001F};
     constexpr float kNeutral{128.0F / 255.0F};
+    constexpr float kTenBitNeutral{512.0F / 1023.0F};
+    constexpr float kTenBitBlack{64.0F / 1023.0F};
+    constexpr float kTenBitWhite{940.0F / 1023.0F};
     constexpr float kRed601{1.402F};
     constexpr float kRed709{1.5748F};
     constexpr float kRed2020{1.4746F};
@@ -70,6 +101,17 @@ TEST(VideoGeometryTest, ExplicitMatrixOverridesDimensionsAndFullRangePreservesEn
         EXPECT_NEAR(rows.colorRow0[2], red, kTolerance);
         VideoGeometry::buildColorRows(width, kHeight, rows, space, ColorRange::Limited);
         EXPECT_NEAR(rows.colorRow0[2], red * kLimitedChromaScale, kTolerance);
+        for (const ColorRange range : {ColorRange::Limited, ColorRange::Full})
+        {
+            VideoGeometry::buildColorRows(width, kHeight, rows, space, range, mymedia::engine::NativePixelFormat::P010);
+            const float black{range == ColorRange::Full ? 0.0F : kTenBitBlack};
+            const float white{range == ColorRange::Full ? 1.0F : kTenBitWhite};
+            for (const VideoGeometry::Vector4& row : {rows.colorRow0, rows.colorRow1, rows.colorRow2})
+            {
+                EXPECT_NEAR(apply(row, black, kTenBitNeutral, kTenBitNeutral), 0.0F, kTolerance);
+                EXPECT_NEAR(apply(row, white, kTenBitNeutral, kTenBitNeutral), 1.0F, kTolerance);
+            }
+        }
     }
 }
 

@@ -1,4 +1,8 @@
 #include "resource_monitor.h"
+#if defined(_WIN32)
+#include "hw_device_context.h"
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 #include "integration/stage_b_media.h"
 #include "stage_c_test_helpers.h"
 #include "ffmpeg_file_source.h"
@@ -266,7 +270,22 @@ TEST(ResourceMonitorTest, SingleHeavyRouteNeverTriggersCrossRouteDegradation)
 {
     EngineRuntimeConfig config{};
     config.maxStreams = kEightRoutes;
+#if defined(_WIN32)
+    // Poll native frames as a GPU consumer would. Serial readbacks on the
+    // shared device can starve every route and mask the isolated source lag.
+    HwDeviceContext host{static_cast<uint32_t>(kEightRoutes)};
+    base::Status status{};
+    AVBufferRefPtr device{host.createDevice({}, status)};
+#endif
     EngineRuntime runtime{config};
+#if defined(_WIN32)
+    if (device)
+    {
+        AVHWDeviceContext* hw{reinterpret_cast<AVHWDeviceContext*>(device->data)};
+        AVD3D11VADeviceContext* d3d{static_cast<AVD3D11VADeviceContext*>(hw->hwctx)};
+        runtime.configureHostD3D11Device(d3d->device, d3d->device_context, host.deviceLuid());
+    }
+#endif
     const CapturedClip clip{captureClip(stage_b::samplePath())};
     ASSERT_FALSE(clip.m_packets.empty());
     const std::shared_ptr<tests::MockPushSource> heavySource{makePushSource(clip.m_info)};
@@ -386,7 +405,7 @@ TEST(ResourceMonitorTest, FocusHardwareSlotPriorityPreemptsNonFocusAtNextIdr)
 {
     EngineRuntimeConfig config{};
     config.maxHwDecodeSessions = static_cast<uint32_t>(kTwoHwSlots);
-    config.enableSharedTextures = false;
+    config.enableZeroCopy = false;
     config.hwDecodePreference = HwDecodePreference::Auto;
     EngineRuntime runtime{config};
     std::vector<std::shared_ptr<PlaybackSession>> sessions{};
@@ -517,7 +536,7 @@ TEST(ResourceMonitorTest, PausedFocusDoesNotStealHwSlotAndIdleHolderYieldsToPlay
 {
     EngineRuntimeConfig config{};
     config.maxHwDecodeSessions = static_cast<uint32_t>(kTwoHwSlots);
-    config.enableSharedTextures = false;
+    config.enableZeroCopy = false;
     config.hwDecodePreference = HwDecodePreference::Auto;
     EngineRuntime runtime{config};
     std::vector<std::shared_ptr<PlaybackSession>> sessions{};

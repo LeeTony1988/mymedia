@@ -25,8 +25,9 @@ using stage_b::Clock;
 constexpr uint32_t kDpb{16};
 constexpr uint32_t kReorder{4};
 constexpr uint32_t kDenseDisplay{2};
-constexpr uint32_t kMargin{4};
-constexpr uint32_t kDefaultPool{27};
+constexpr uint32_t kDeferredRelease{2};
+constexpr uint32_t kMargin{2};
+constexpr uint32_t kDefaultPool{26};
 constexpr uint32_t kDensePool{26};
 constexpr uint32_t kCapacity{64};
 constexpr uint32_t kTwoSlots{2};
@@ -44,8 +45,8 @@ constexpr unsigned kMinimumFrames{5};
 TEST(HwDecodeBudgetTest, SurfacePoolFormulaAndPublicHeaderIsolation)
 {
     static_assert(computeHwSurfacePoolSize() == kDefaultPool);
-    EXPECT_EQ(computeHwSurfacePoolSize(kDpb, kReorder, kDenseDisplay, kMargin), kDensePool);
-    EXPECT_EQ(computeHwSurfacePoolSize(kCapacity, kReorder, kDenseDisplay, kMargin), kCapacity);
+    EXPECT_EQ(computeHwSurfacePoolSize(kDpb, kReorder, kDenseDisplay, kDeferredRelease, kMargin), kDensePool);
+    EXPECT_EQ(computeHwSurfacePoolSize(kCapacity, kReorder, kDenseDisplay, kDeferredRelease, kMargin), kCapacity);
     EXPECT_EQ(computeHwSurfacePoolSize(std::numeric_limits<uint32_t>::max()), kCapacity);
 }
 
@@ -61,14 +62,14 @@ EngineRuntimeConfig budget(uint32_t slotsAvailable)
 void attachHost(HostD3D11Device& host, EngineRuntime& runtime)
 {
     std::cout << "[B1] adapter=" << host.adapterName().toStdString() << std::endl;
-    runtime.configureDecodeAdapterLuid(host.adapterLuid());
+    runtime.configureHostD3D11Device(host.nativeDevice(), host.nativeContext(), host.adapterLuid());
 }
 
 void checkHardware(const Session& route)
 {
     const HwDecodeTelemetry hw{route->hwDecodeTelemetry()};
     EXPECT_EQ(hw.state, HwDecodeState::HwActive) << hw.fallbackReason;
-    EXPECT_EQ(hw.actualMode, GpuInteropMode::GpuCopy);
+    EXPECT_EQ(hw.actualMode, GpuInteropMode::ZeroCopyD3D11);
     EXPECT_GT(hw.hwFramesDecoded, 0U);
 }
 

@@ -1016,139 +1016,23 @@ TEST_F(DemuxDecodeTest, AudioOnlySeekAndFlushReplaysCleanly)
     EXPECT_EQ(replay.m_audio.m_samples, first.m_audio.m_samples);
     EXPECT_DOUBLE_EQ(replay.m_audio.m_firstPts, first.m_audio.m_firstPts);
 }
-} // namespace
 
 #if defined(_WIN32)
-namespace
+TEST_F(DemuxDecodeTest, NativeLeasePinsTextureAcrossReplayCloseAndShutdown)
 {
-using namespace mymedia::engine;
-using Microsoft::WRL::ComPtr;
-constexpr UINT kTextureWidth{128};
-constexpr UINT kTextureHeight{96};
-constexpr UINT kVisibleHeight{80};
-constexpr UINT kArraySlices{2U};
-constexpr UINT kSourceSlice{kArraySlices - 1U};
-constexpr uint32_t kSessionBudget{1U};
-constexpr DWORD kNoWait{0U};
-
-ID3D11Device* nativeDevice(const AVBufferRefPtr& ref)
-{
-    const AVHWDeviceContext* context{reinterpret_cast<const AVHWDeviceContext*>(ref->data)};
-    return static_cast<AVD3D11VADeviceContext*>(context->hwctx)->device;
-}
-
-TEST(D3D11SharedFrameRingTest, Main10UsesPlanarThenProcessorThenSoftwareConversion)
-{
-    {
-        auto probe{std::make_shared<HwDeviceContext>(kSessionBudget)};
-        Status deviceStatus{};
-        if (!probe->createDevice({}, deviceStatus))
-            GTEST_SKIP() << deviceStatus.message;
-    }
-    constexpr std::chrono::seconds kTimeout{5};
-    constexpr std::chrono::milliseconds kPollInterval{2};
-    constexpr char kMain10Input[]{" -nostdin -v error -init_hw_device d3d12va=hw -filter_hw_device hw"
-        " -f lavfi -i testsrc2=size=320x192:rate=60000/1001:duration=0.3"
-        " -vf format=p010le,hwupload -c:v hevc_d3d12va -profile:v main10 "};
-    const fs::path path{fs::path{MYMEDIA_TEST_TEMP_DIR} /
-        ("main10-" + std::to_string(Clock::now().time_since_epoch().count()) + ".mp4")};
-    struct Cleanup
-    {
-        const fs::path& m_path;
-        ~Cleanup()
-        {
-            std::error_code error{};
-            fs::remove(m_path, error);
-        }
-    } cleanup{path};
-    const std::string command{"\"\"" MYMEDIA_FFMPEG_EXECUTABLE "\"" + std::string{kMain10Input} + "\"" + path.string() + "\"\""};
-    if (std::system(command.c_str()) != 0)
-        GTEST_SKIP() << "Main10 encoder unavailable";
-    for (const HwOutputPath mode : {HwOutputPath::SharedP010, HwOutputPath::VideoProcessorBgra8, HwOutputPath::CpuReadback})
-    {
-        SCOPED_TRACE(static_cast<int>(mode));
-        EngineRuntimeConfig config{};
-        config.enableSharedP010 = mode == HwOutputPath::SharedP010;
-        config.enableSharedTextures = mode != HwOutputPath::CpuReadback;
-        EngineRuntime runtime{config};
-        const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
-        ASSERT_TRUE(session->open(path.string()).ok());
-        ASSERT_TRUE(session->start().ok());
-        const Clock::time_point deadline{Clock::now() + kTimeout};
-        while (Clock::now() < deadline && !session->isFinished())
-        {
-            const double now{std::chrono::duration<double>{Clock::now().time_since_epoch()}.count()};
-            const PolledVideoFrame frame{session->pollDueFrame(now)};
-            if (frame.result == FramePollResult::FrameReady)
-            {
-                ASSERT_TRUE(frame.frame.valid());
-                if (mode == HwOutputPath::CpuReadback)
-                    EXPECT_EQ(frame.frame.format, PixelFormat::Yuv420p);
-                else
-                    EXPECT_TRUE(frame.hasGpuFrame());
-            }
-            std::this_thread::sleep_for(kPollInterval);
-        }
-        const HwDecodeTelemetry hw{session->hwDecodeTelemetry()};
-        ASSERT_EQ(session->state(), PlayerState::EndOfFile) << session->status().message;
-        EXPECT_NE(hw.adapterLuid, 0U);
-        EXPECT_EQ(hw.activeOutputPath, mode) << hw.fallbackReason;
-        EXPECT_GT(hw.hwFramesDecoded, 0U);
-        EXPECT_EQ(hw.cpuReadbackFrames, mode == HwOutputPath::CpuReadback ? hw.hwFramesDecoded : 0U);
-        EXPECT_EQ(hw.vpBlitFrames, mode == HwOutputPath::VideoProcessorBgra8 ? hw.hwFramesDecoded : 0U);
-        EXPECT_EQ(hw.outstandingLeases, 0U);
-    }
-
-    EngineRuntime runtime{};
-    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
-    ASSERT_TRUE(session->open(path.string()).ok());
-    ASSERT_TRUE(session->start().ok());
-    bool failedPlanar{};
-    bool failedProcessor{};
-    bool receivedCpu{};
-    const Clock::time_point deadline{Clock::now() + kTimeout};
-    while (Clock::now() < deadline && !session->isFinished())
-    {
-        const double now{std::chrono::duration<double>{Clock::now().time_since_epoch()}.count()};
-        const PolledVideoFrame frame{session->pollDueFrame(now)};
-        if (frame.result == FramePollResult::FrameReady)
-        {
-            if (frame.hasGpuFrame())
-            {
-                EXPECT_FALSE(failedProcessor);
-                EXPECT_EQ(frame.gpuFrame.sharedFormat, failedPlanar ? SharedPixelFormat::Bgra8 : SharedPixelFormat::P010);
-                failedProcessor = failedPlanar;
-                failedPlanar = true;
-                frame.gpuFrame.slotLease->finishConsumption(E_FAIL);
-            }
-            else
-            {
-                EXPECT_TRUE(failedProcessor);
-                EXPECT_EQ(frame.frame.format, PixelFormat::Yuv420p);
-                receivedCpu = true;
-            }
-        }
-        std::this_thread::sleep_for(kPollInterval);
-    }
-    EXPECT_TRUE(failedPlanar && failedProcessor && receivedCpu);
-    const HwDecodeTelemetry hw{session->hwDecodeTelemetry()};
-    EXPECT_EQ(hw.activeOutputPath, HwOutputPath::CpuReadback);
-    EXPECT_GT(hw.vpBlitFrames, 0U);
-    EXPECT_GT(hw.cpuReadbackFrames, 0U);
-    EXPECT_EQ(hw.sharedDeviceErrors, 2U);
-}
-
-TEST_F(DemuxDecodeTest, SharedLeasePinsHandlesAcrossReplayCloseAndShutdown)
-{
-    {
-        auto probe{std::make_shared<HwDeviceContext>(kSessionBudget)};
-        Status deviceStatus{};
-        if (!probe->createDevice({}, deviceStatus))
-            GTEST_SKIP() << deviceStatus.message;
-    }
+    using namespace mymedia::engine;
+    constexpr uint32_t kSessionBudget{1U};
+    HwDeviceContext probe{kSessionBudget};
+    base::Status status{};
+    AVBufferRefPtr buffer{probe.createDevice({}, status)};
+    if (!buffer)
+        GTEST_SKIP() << status.message;
+    AVHWDeviceContext* hw{reinterpret_cast<AVHWDeviceContext*>(buffer->data)};
+    AVD3D11VADeviceContext* d3d{static_cast<AVD3D11VADeviceContext*>(hw->hwctx)};
     constexpr std::chrono::seconds kTimeout{5};
     constexpr std::chrono::milliseconds kPollInterval{5};
     EngineRuntime runtime{};
+    runtime.configureHostD3D11Device(d3d->device, d3d->device_context, probe.deviceLuid());
     const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
     ASSERT_TRUE(session->open(m_seekClip).ok());
     ASSERT_TRUE(session->start().ok());
@@ -1158,153 +1042,25 @@ TEST_F(DemuxDecodeTest, SharedLeasePinsHandlesAcrossReplayCloseAndShutdown)
     {
         const double now{std::chrono::duration<double>{Clock::now().time_since_epoch()}.count()};
         const PolledVideoFrame polled{session->pollDueFrame(now)};
-        if (!retained.slotLease && polled.hasGpuFrame())
+        if (!retained.frameLease && polled.hasGpuFrame())
             retained = polled.gpuFrame;
         std::this_thread::sleep_for(kPollInterval);
     }
     ASSERT_EQ(session->state(), PlayerState::EndOfFile);
     ASSERT_TRUE(retained.valid());
-    HANDLE handle{retained.sharedRing->sharedHandle(retained.slotIndex)};
-    std::weak_ptr<const SharedFrameRingHandle> weak{retained.sharedRing};
+    const std::weak_ptr<const void> weak{retained.frameLease};
     ASSERT_TRUE(session->replay().ok());
-    EXPECT_FALSE(retained.valid());
-    retained.sharedRing.reset();
     session->close();
     runtime.shutdown();
     EXPECT_FALSE(weak.expired());
-    DWORD flags{};
-    EXPECT_TRUE(GetHandleInformation(handle, &flags));
-    EXPECT_EQ(session->hwDecodeTelemetry().outstandingLeases, 1U);
-    retained.slotLease.reset();
+    EXPECT_EQ(runtime.stats().outstandingLeases, 1U);
+    D3D11_TEXTURE2D_DESC desc{};
+    static_cast<ID3D11Texture2D*>(retained.nativeTexture)->GetDesc(&desc);
+    EXPECT_EQ(desc.ArraySize, retained.arraySize);
+    EXPECT_LT(retained.arraySlice, desc.ArraySize);
+    retained.frameLease.reset();
     EXPECT_TRUE(weak.expired());
-    EXPECT_EQ(session->hwDecodeTelemetry().outstandingLeases, 0U);
-    EXPECT_FALSE(GetHandleInformation(handle, &flags));
+    EXPECT_EQ(runtime.stats().outstandingLeases, 0U);
 }
-
-TEST(D3D11SharedFrameRingTest, IndependentDevicesRoundTripPlanarAndProcessorOutput)
-{
-    auto decode{std::make_shared<HwDeviceContext>(kSessionBudget)};
-    auto render{std::make_shared<HwDeviceContext>(kSessionBudget)};
-    Status status{};
-    AVBufferRefPtr first{decode->createDevice({}, status)};
-    if (!first)
-        GTEST_SKIP() << status.message;
-    ID3D11Device* producer{nativeDevice(first)};
-    const std::optional<uint64_t> luid{HwDeviceContext::adapterLuid(producer)};
-    ASSERT_TRUE(luid);
-    AVBufferRefPtr second{render->createDevice(luid, status)};
-    ASSERT_TRUE(second) << status.message;
-    ID3D11Device* consumer{nativeDevice(second)};
-    ASSERT_NE(producer, consumer);
-    EXPECT_EQ(HwDeviceContext::adapterLuid(consumer), luid);
-    EXPECT_EQ(decode->deviceLuid(), *luid);
-    EXPECT_EQ(render->deviceLuid(), *luid);
-    constexpr uint64_t kMissingLuid{std::numeric_limits<uint64_t>::max()};
-    EXPECT_FALSE(render->createDevice(kMissingLuid, status));
-    EXPECT_FALSE(status.ok());
-    ComPtr<ID3D11Device1> device{};
-    ASSERT_EQ(consumer->QueryInterface(IID_PPV_ARGS(device.GetAddressOf())), S_OK);
-    ComPtr<ID3D11DeviceContext> context{};
-    consumer->GetImmediateContext(context.GetAddressOf());
-    for (const SharedPixelFormat format : {SharedPixelFormat::Nv12, SharedPixelFormat::P010, SharedPixelFormat::Bgra8})
-    {
-        SCOPED_TRACE(static_cast<int>(format));
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = kTextureWidth;
-        desc.Height = kTextureHeight;
-        desc.MipLevels = desc.SampleDesc.Count = 1U;
-        desc.ArraySize = kArraySlices;
-        desc.BindFlags = D3D11_BIND_DECODER;
-        desc.Format = format == SharedPixelFormat::Nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_P010;
-        ComPtr<ID3D11Texture2D> texture{};
-        ASSERT_EQ(producer->CreateTexture2D(&desc, nullptr, texture.GetAddressOf()), S_OK);
-        AVFrame source{};
-        source.width = kTextureWidth;
-        source.height = kVisibleHeight;
-        source.format = AV_PIX_FMT_D3D11;
-        source.data[0] = reinterpret_cast<uint8_t*>(texture.Get());
-        source.data[1] = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(kSourceSlice));
-        D3D11SharedFrameRing ring{};
-        HwDecodeTelemetry telemetry{};
-        GpuVideoFrame frame{};
-        const auto publish{[&] {
-            return ring.publish(decode, source, format != SharedPixelFormat::Bgra8, frame, telemetry);
-        }};
-        ASSERT_TRUE(publish());
-        ASSERT_EQ(frame.kind, GpuFrameKind::SharedRingSlot);
-        EXPECT_EQ(frame.sharedFormat, format);
-        EXPECT_EQ(frame.sharedRing->adapterLuid(), *luid);
-        EXPECT_EQ(frame.sharedRing->slotCount(), kSharedSlotCount);
-        EXPECT_EQ(frame.sharedRing->sharedHandle(kSharedSlotCount), nullptr);
-        EXPECT_TRUE(frame.valid());
-        ++frame.ringGeneration;
-        EXPECT_FALSE(frame.valid());
-        --frame.ringGeneration;
-        const uint64_t initial{frame.ringGeneration};
-        HANDLE handle{frame.sharedRing->sharedHandle(frame.slotIndex)};
-        ComPtr<ID3D11Texture2D> opened{};
-        ASSERT_EQ(device->OpenSharedResource1(handle, IID_PPV_ARGS(opened.GetAddressOf())), S_OK);
-        ComPtr<IDXGIKeyedMutex> mutex{};
-        ASSERT_EQ(opened.As(&mutex), S_OK);
-        opened->GetDesc(&desc);
-        EXPECT_EQ(desc.Width, kTextureWidth);
-        EXPECT_EQ(desc.Height, kVisibleHeight);
-        EXPECT_EQ(desc.ArraySize, 1U);
-        desc.MiscFlags = 0U;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        ComPtr<ID3D11Texture2D> local{};
-        ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, local.GetAddressOf()), S_OK);
-        EXPECT_EQ(mutex->AcquireSync(kProducerKey, kNoWait), WAIT_TIMEOUT);
-        ASSERT_EQ(mutex->AcquireSync(kConsumerKey, kAcquireTimeoutMs), S_OK);
-        context->CopyResource(local.Get(), opened.Get());
-        ASSERT_EQ(mutex->ReleaseSync(kProducerKey), S_OK);
-        context->Flush();
-        frame.slotLease->finishConsumption(S_OK);
-        frame = {};
-        // Hold only slot zero on the other device. On wraparound the
-        // producer must skip it and publish into a different free slot.
-        ASSERT_EQ(mutex->AcquireSync(kProducerKey, kAcquireTimeoutMs), S_OK);
-        for (uint32_t i{}; i < kSharedSlotCount; ++i)
-        {
-            ASSERT_TRUE(publish());
-            EXPECT_NE(frame.sharedRing->sharedHandle(frame.slotIndex), handle);
-            EXPECT_EQ(frame.ringGeneration, initial);
-        }
-        ASSERT_EQ(mutex->ReleaseSync(kProducerKey), S_OK);
-        context->Flush();
-        ring.sample(telemetry);
-        EXPECT_EQ(telemetry.keyedMutexTimeouts, 1U);
-        const uint64_t skippedTimeouts{telemetry.keyedMutexTimeouts};
-        // Fill and recycle the entire ring, including two unconsumed frames.
-        for (uint32_t i{}; i <= kSharedSlotCount; ++i)
-        {
-            ASSERT_TRUE(publish());
-            EXPECT_EQ(frame.ringGeneration, initial);
-        }
-        EXPECT_EQ(decode->outstandingLeases(), 1U);
-        frame.slotLease->finishConsumption(WAIT_TIMEOUT);
-        EXPECT_FALSE(frame.valid());
-        ASSERT_TRUE(publish());
-        EXPECT_GT(frame.ringGeneration, initial);
-        const uint64_t replacement{frame.ringGeneration};
-        // Driver abandonment is injected through the consumer HRESULT contract.
-        frame.slotLease->finishConsumption(WAIT_ABANDONED);
-        ASSERT_TRUE(publish());
-        EXPECT_GT(frame.ringGeneration, replacement);
-        ring.sample(telemetry);
-        EXPECT_EQ(telemetry.keyedMutexTimeouts, skippedTimeouts + 1U);
-        EXPECT_EQ(telemetry.keyedMutexAbandoned, 1U);
-        if (format == SharedPixelFormat::Bgra8)
-            EXPECT_EQ(telemetry.vpBlitFrames, telemetry.sharedRingFrames);
-        HANDLE last{frame.sharedRing->sharedHandle(frame.slotIndex)};
-        ring.reset();
-        EXPECT_FALSE(frame.valid());
-        DWORD flags{};
-        EXPECT_TRUE(GetHandleInformation(last, &flags));
-        frame = {};
-        EXPECT_FALSE(GetHandleInformation(last, &flags));
-        EXPECT_EQ(decode->outstandingLeases(), 0U);
-    }
-}
-} // namespace
 #endif
+} // namespace

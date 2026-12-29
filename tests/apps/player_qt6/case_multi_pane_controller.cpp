@@ -117,52 +117,6 @@ struct ObserveScheduledPanes
 };
 template struct ObserveScheduledPanes<&VsyncScheduler::m_panes>;
 
-class FakeSharedRing final : public SharedFrameRingHandle
-{
-public:
-    FakeSharedRing(int width, int height) : m_width{width}, m_height{height} {}
-    uint64_t adapterLuid() const noexcept override { return m_luid; }
-    uint64_t ringGeneration() const noexcept override { return m_generation; }
-    SharedPixelFormat pixelFormat() const noexcept override { return SharedPixelFormat::Nv12; }
-    int width() const noexcept override { return m_width; }
-    int height() const noexcept override { return m_height; }
-    uint32_t slotCount() const noexcept override { return kSharedSlotCount; }
-    void* sharedHandle(uint32_t index) const noexcept override
-    {
-        return index < slotCount() ? reinterpret_cast<void*>(static_cast<uintptr_t>(index + 1U)) : nullptr;
-    }
-    bool active() const noexcept override { return m_active; }
-    void setActive(bool active) noexcept { m_active = active; }
-
-private:
-    uint64_t m_luid{};
-    uint64_t m_generation{1U};
-    int m_width{};
-    int m_height{};
-    bool m_active{true};
-};
-
-class FakeSlotLease final : public SharedTextureSlotLease
-{
-public:
-    FakeSlotLease(const SharedFrameRingHandle* ring, uint32_t slotIndex) : m_ring{ring}, m_slotIndex{slotIndex} {}
-    uint32_t slotIndex() const noexcept override { return m_slotIndex; }
-    const SharedFrameRingHandle* ring() const noexcept override { return m_ring; }
-    void finishConsumption(int32_t result) noexcept override
-    {
-        m_finished = true;
-        m_result = result;
-    }
-    bool finished() const noexcept { return m_finished; }
-    int32_t result() const noexcept { return m_result; }
-
-private:
-    const SharedFrameRingHandle* m_ring{};
-    uint32_t m_slotIndex{};
-    bool m_finished{};
-    int32_t m_result{};
-};
-
 template<class Predicate>
 bool waitUntil(Predicate predicate, std::chrono::milliseconds timeout = kStateTimeout)
 {
@@ -859,7 +813,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_06_LayoutsAndDoubleClickZoomVisibility)
     EXPECT_EQ(controller.runtimeVisibleSessions(), kQuad);
     for (const VideoItem& item : items)
         EXPECT_TRUE(item.hasFrame() || item.hasGpuLease());
-    // Shared-ring leases are only transiently held in the item mailbox and must
+    // Decoder leases are only transiently held in the item mailbox and must
     // be released by the renderer. Offscreen tests run the non-D3D11 CPU path.
     const bool d3d{QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11 && host.isValid()};
     std::cout << "[B3] HW=" << controller.runtimeHwSessions() << " leases before zoom="
@@ -952,32 +906,28 @@ TEST_F(MultiPaneControllerTest, WindowDestroyedBeforeControllerShutdownDoesNotCr
 TEST_F(MultiPaneControllerTest, VideoItemKeepsFirstGpuPublicationUntilRenderOrDeactivation)
 {
     VideoItem item{};
-    auto ring{std::make_shared<FakeSharedRing>(stage_b::kWidth, stage_b::kHeight)};
-    auto lease{std::make_shared<FakeSlotLease>(ring.get(), 0U)};
+    // This mailbox-only item is never attached to a rendering window.
+    auto lease{std::make_shared<int>()};
     const auto submit{[&] {
         GpuVideoFrame frame{};
-        frame.width = ring->width();
-        frame.height = ring->height();
-        frame.format = PixelFormat::Nv12;
-        frame.kind = GpuFrameKind::SharedRingSlot;
-        frame.sharedFormat = ring->pixelFormat();
-        frame.slotIndex = lease->slotIndex();
-        frame.ringGeneration = ring->ringGeneration();
-        frame.sharedRing = ring;
-        frame.slotLease = lease;
+        frame.width = frame.codedWidth = stage_b::kWidth;
+        frame.height = frame.codedHeight = stage_b::kHeight;
+        frame.kind = GpuFrameKind::NativeD3D11Texture;
+        frame.arraySize = 1U;
+        frame.nativeTexture = lease.get();
+        frame.frameLease = lease;
         item.submitGpuFrame(frame);
     }};
     submit();
     pump(kSettle);
     ASSERT_TRUE(item.hasGpuLease());
     EXPECT_GT(lease.use_count(), 1);
-    EXPECT_FALSE(lease->finished());
     item.setPausedSnapshot(true);
     EXPECT_TRUE(item.hasGpuLease());
     EXPECT_TRUE(item.hasFrame());
     EXPECT_GT(lease.use_count(), 1);
     const VideoItem::PausedFrame paused{item.pausedFrame()};
-    EXPECT_FALSE(paused.frame.gpuFrame.slotLease);
+    EXPECT_FALSE(paused.frame.gpuFrame.frameLease);
     EXPECT_FALSE(paused.frame.valid());
     EXPECT_EQ(paused.slot, nullptr);
     VideoItem::PendingCapture capture{item.takePendingCapture()};
@@ -988,7 +938,6 @@ TEST_F(MultiPaneControllerTest, VideoItemKeepsFirstGpuPublicationUntilRenderOrDe
     item.resumeCapture(capture);
     EXPECT_TRUE(item.hasFrame());
     EXPECT_TRUE(item.hasGpuLease());
-    EXPECT_FALSE(lease->finished());
     item.setPausedSnapshot(false);
     submit();
     ASSERT_TRUE(item.hasGpuLease());
@@ -1092,7 +1041,7 @@ TEST_F(MultiPaneControllerTest, PauseBeforeFirstSyncDrawsAndRestoresFirstFrame)
     window.show();
     ASSERT_TRUE(waitUntil([&] { return first.renderedFrames() && !first.hasGpuLease(); }));
     const VideoItem::PausedFrame saved{first.pausedFrame()};
-    EXPECT_FALSE(saved.frame.gpuFrame.slotLease);
+    EXPECT_FALSE(saved.frame.gpuFrame.frameLease);
     ASSERT_TRUE(d3d ? saved.slot != nullptr : saved.frame.valid());
     controller.detachPaneVideoItem(kFirst, &first);
     first.setVisible(false);
@@ -1758,8 +1707,9 @@ void checkPausedLayoutRestore(const QString& path, HostD3D11Device* host)
     QPointer<VideoItem> original{pane.m_item};
     ASSERT_TRUE(original->hasFrame());
     const QSize size{original->frameWidth(), original->frameHeight()};
-    ASSERT_FALSE(pane.m_pausedFrame.frame.gpuFrame.slotLease);
-    EXPECT_TRUE(pane.m_pausedFrame.slot || pane.m_pausedFrame.frame.owner);
+    ASSERT_FALSE(pane.m_pausedFrame.frame.gpuFrame.frameLease);
+    // GPU snapshots are produced by the next render pass after pause.
+    ASSERT_TRUE(waitUntil([&] { return pane.m_pausedFrame.slot || pane.m_pausedFrame.frame.owner; }));
     const std::weak_ptr<void> cache{pane.m_pausedFrame.slot ? std::shared_ptr<void>{pane.m_pausedFrame.slot}
                                                             : pane.m_pausedFrame.frame.owner};
     ASSERT_FALSE(cache.expired());
@@ -1777,7 +1727,7 @@ void checkPausedLayoutRestore(const QString& path, HostD3D11Device* host)
         return pane.m_item->renderedFrames() > 0U && (!d3d || pane.m_item->gpuZeroCopyActive() == (host != nullptr));
     }));
     EXPECT_TRUE(controller.pane(kSecond)->paused());
-    EXPECT_FALSE(pane.m_pausedFrame.frame.gpuFrame.slotLease);
+    EXPECT_FALSE(pane.m_pausedFrame.frame.gpuFrame.frameLease);
     if (d3d && host)
         EXPECT_TRUE(pane.m_pausedFrame.slot != nullptr);
     if (d3d)

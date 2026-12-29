@@ -21,9 +21,9 @@ I18nManagerTest.*
 PlaylistModelTest.*
 VideoGeometryTest.*
 HwDecodeBudgetTest.*
-D3D11SharedFrameRingTest.*
 AudioRouterTest.*
 MultiPaneControllerTest.*
+D3D11ZeroCopyTest.*
 LocalFileDialogTest.*
 StageBStressTest.*
 LiveStreamHubTest.*

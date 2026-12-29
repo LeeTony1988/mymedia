@@ -576,9 +576,8 @@ TEST_F(EpochFenceTest, SyntheticPollTimeFreezesAdvancesAndSkipsBufferedFrames)
     constexpr std::chrono::milliseconds kWallClockDelay{120ms};
     constexpr uint64_t kBufferedFrames{5U};
     // This clock test needs five buffered frames plus two retained results.
-    // A shared ring has three slots by design.
     EngineRuntimeConfig config{};
-    config.enableSharedTextures = false;
+    config.enableZeroCopy = false;
     EngineRuntime runtime{config};
     const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
     ASSERT_NE(session, nullptr);
@@ -1254,7 +1253,6 @@ TEST_F(EpochFenceTest, ReplayRestartsSameSessionAndResetsCycleOnly)
     ASSERT_EQ(session->state(), PlayerState::EndOfFile);
     const PlaybackSessionStats before{session->stats()};
     ASSERT_GT(before.presentedVideoFrames, 0U);
-    const uint64_t generation{session->hwDecodeTelemetry().ringGeneration};
     session->setDecodeTierPolicy(DecodeTierPolicy::LockKeyFrameOnly);
     ASSERT_EQ(session->stats().decodeTier, DecodeTier::KeyFrameOnly);
     ASSERT_TRUE(session->replay().ok());
@@ -1275,11 +1273,9 @@ TEST_F(EpochFenceTest, ReplayRestartsSameSessionAndResetsCycleOnly)
     }
     ASSERT_EQ(first.result, FramePollResult::FrameReady);
     EXPECT_EQ(first.frame.epoch, after.streamEpoch);
-    if (generation)
-    {
-        ASSERT_TRUE(first.hasGpuFrame());
-        EXPECT_GT(first.gpuFrame.ringGeneration, generation);
-    }
+    ASSERT_TRUE(first.frame.valid());
+    if (first.hasGpuFrame())
+        EXPECT_EQ(first.gpuFrame.epoch, after.streamEpoch);
 }
 
 TEST_F(EpochFenceTest, ReplayRejectsLiveAndArbitratesWithUnmute)

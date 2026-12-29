@@ -160,11 +160,9 @@ struct PaneSample
     double workingSetMiB{};
     int hwSessions{};
     int decodeTier{};
-    uint64_t sharedRingFrames{};
-    uint64_t vpBlitFrames{};
+    uint64_t zeroCopyFrames{};
     uint64_t cpuReadbackFrames{};
-    uint64_t keyedMutexTimeouts{};
-    uint64_t keyedMutexAbandoned{};
+    uint64_t deviceRemovedErrors{};
     uint64_t outstandingLeases{};
     int activeOutputPath{};
 };
@@ -174,12 +172,10 @@ QString outputPathName(mymedia::engine::HwOutputPath path)
     using mymedia::engine::HwOutputPath;
     switch (path)
     {
-    case HwOutputPath::SharedP010:
+    case HwOutputPath::ZeroCopyP010:
         return QStringLiteral("P010");
-    case HwOutputPath::SharedNv12:
+    case HwOutputPath::ZeroCopyNv12:
         return QStringLiteral("NV12");
-    case HwOutputPath::VideoProcessorBgra8:
-        return QStringLiteral("VP_BGRA8");
     case HwOutputPath::CpuReadback:
         return QStringLiteral("CPU");
     case HwOutputPath::Software:
@@ -652,17 +648,16 @@ void runScenario(const RunScenario& scenario)
                 << ",gpu_zero_copy=" << (item && item->gpuZeroCopyActive()) << ",hw_frames=" << hardware.hwFramesDecoded
                 << ",sw_frames=" << hardware.swFramesDecoded
                 << ",activeOutputPath=" << outputPathName(hardware.activeOutputPath)
-                << ",sharedRingFrames=" << hardware.sharedRingFrames << ",vpBlitFrames=" << hardware.vpBlitFrames
+                << ",zeroCopyFrames=" << hardware.zeroCopyFrames
                 << ",cpuReadbackFrames=" << hardware.cpuReadbackFrames
-                << ",keyedMutexTimeouts=" << hardware.keyedMutexTimeouts
-                << ",keyedMutexAbandoned=" << hardware.keyedMutexAbandoned
+                << ",deviceRemovedErrors=" << hardware.deviceRemovedErrors
                 << ",outstandingLeases=" << hardware.outstandingLeases
                 << ",decodeTier=" << static_cast<int>(stats.decodeTier) << '\n';
             paneSamples[static_cast<std::size_t>(index)].push_back({elapsedSeconds, stats.decodedVideoFrames,
                 stats.presentedVideoFrames, rendered, stats.droppedVideoFrames, stats.queuedPacketItems, stats.queuedPacketBytes,
                 stats.queuedDurationUs, stats.masterClockSec, controller.workingSetMiB(), controller.runtimeHwSessions(),
-                static_cast<int>(stats.decodeTier), hardware.sharedRingFrames, hardware.vpBlitFrames,
-                hardware.cpuReadbackFrames, hardware.keyedMutexTimeouts, hardware.keyedMutexAbandoned,
+                static_cast<int>(stats.decodeTier), hardware.zeroCopyFrames,
+                hardware.cpuReadbackFrames, hardware.deviceRemovedErrors,
                 hardware.outstandingLeases, static_cast<int>(hardware.activeOutputPath)});
             if (stats.streamEpoch != previousEpoch[index] || stats.masterClockSec + 1.0 < previousPosition[index])
                 ++cycleBoundaries;
@@ -761,10 +756,9 @@ void runScenario(const RunScenario& scenario)
             << " fps=" << last.rendered / std::max(1.0, last.elapsedSec) << " queue_items=" << last.queuedItems
             << " queue_bytes=" << last.queuedBytes << " queue_duration_us=" << last.queuedDurationUs
             << " activeOutputPath=" << outputPathName(hardware.activeOutputPath)
-            << " sharedRingFrames=" << hardware.sharedRingFrames << " vpBlitFrames=" << hardware.vpBlitFrames
+            << " zeroCopyFrames=" << hardware.zeroCopyFrames
             << " cpuReadbackFrames=" << hardware.cpuReadbackFrames
-            << " keyedMutexTimeouts=" << hardware.keyedMutexTimeouts
-            << " keyedMutexAbandoned=" << hardware.keyedMutexAbandoned
+            << " deviceRemovedErrors=" << hardware.deviceRemovedErrors
             << " outstandingLeases=" << hardware.outstandingLeases
             << " decodeTier=" << static_cast<int>(stats.decodeTier)
             << " degraded_sessions=" << controller.runtimeDegradedSessions()
@@ -813,10 +807,9 @@ void runScenario(const RunScenario& scenario)
             << " rendered=" << (item == nullptr ? 0U : item->renderedFrames() - baselineRendered[index]) << " dropped=" << stats.droppedVideoFrames
             << " hw_frames=" << telemetry.hwFramesDecoded << " sw_frames=" << telemetry.swFramesDecoded << " hw_state=" << static_cast<int>(telemetry.state)
             << " activeOutputPath=" << outputPathName(telemetry.activeOutputPath).toStdString()
-            << " sharedRingFrames=" << telemetry.sharedRingFrames << " vpBlitFrames=" << telemetry.vpBlitFrames
+            << " zeroCopyFrames=" << telemetry.zeroCopyFrames
             << " cpuReadbackFrames=" << telemetry.cpuReadbackFrames
-            << " keyedMutexTimeouts=" << telemetry.keyedMutexTimeouts
-            << " keyedMutexAbandoned=" << telemetry.keyedMutexAbandoned
+            << " deviceRemovedErrors=" << telemetry.deviceRemovedErrors
             << " outstandingLeases=" << telemetry.outstandingLeases
             << " decodeTier=" << decodeTierName(stats.decodeTier).toStdString()
             << " degraded_sessions=" << controller.runtimeDegradedSessions()
@@ -1047,15 +1040,15 @@ TEST(MultiVideoRealIsolation, P010GpuVsCpuSwsReferenceAccuracy)
         const std::optional<mymedia::engine::HwDecodeTelemetry> hardware{controller.paneHardwareTelemetry(0)};
         const VideoItem* item{videoItemAt(controller, 0)};
         if (stats && hardware && item && stats->presentedVideoFrames > 20U
-            && hardware->activeOutputPath == mymedia::engine::HwOutputPath::SharedP010
-            && hardware->sharedRingFrames > 0U
+            && hardware->activeOutputPath == mymedia::engine::HwOutputPath::ZeroCopyP010
+            && hardware->zeroCopyFrames > 0U
             && item->renderedFrames() >= kAccuracyMinimumRenderedFrames && item->gpuZeroCopyActive())
         {
             p010Active = true;
             break;
         }
     }
-    ASSERT_TRUE(p010Active) << "P010 shared-ring GPU rendering did not become active";
+    ASSERT_TRUE(p010Active) << "P010 zero-copy GPU rendering did not become active";
     pump(kAccuracySettleMilliseconds);
     controller.setPanePaused(0, true);
     const std::chrono::steady_clock::time_point pauseDeadline{
@@ -1119,7 +1112,7 @@ TEST(MultiVideoRealIsolation, P010GpuVsCpuSwsReferenceAccuracy)
 
     mymedia::engine::EngineRuntimeConfig referenceConfig{};
     referenceConfig.hwDecodePreference = mymedia::engine::HwDecodePreference::Disabled;
-    referenceConfig.enableSharedTextures = false;
+    referenceConfig.enableZeroCopy = false;
     mymedia::engine::EngineRuntime referenceRuntime{referenceConfig};
     const std::shared_ptr<mymedia::engine::PlaybackSession> reference{referenceRuntime.createSession()};
     ASSERT_NE(reference, nullptr);
@@ -1164,10 +1157,9 @@ TEST(MultiVideoRealIsolation, P010GpuVsCpuSwsReferenceAccuracy)
     {
         QTextStream stream{&accuracyReport};
         stream << "activeOutputPath=" << outputPathName(hwTelemetry->activeOutputPath)
-               << "\nsharedRingFrames=" << hwTelemetry->sharedRingFrames
+               << "\nzeroCopyFrames=" << hwTelemetry->zeroCopyFrames
                << "\ncpuReadbackFrames=" << hwTelemetry->cpuReadbackFrames
-               << "\nkeyedMutexTimeouts=" << hwTelemetry->keyedMutexTimeouts
-               << "\nkeyedMutexAbandoned=" << hwTelemetry->keyedMutexAbandoned
+               << "\ndeviceRemovedErrors=" << hwTelemetry->deviceRemovedErrors
                << "\noutstandingLeases=" << hwTelemetry->outstandingLeases
                << "\npauseClockSec=" << pauseClockSec
                << "\nbestPtsSec=" << bestPts
@@ -1182,10 +1174,9 @@ TEST(MultiVideoRealIsolation, P010GpuVsCpuSwsReferenceAccuracy)
                << "\nmeanSignedDeltaB=" << best.meanSignedDelta[2] << '\n';
     }
     std::cout << "p010_accuracy activeOutputPath=" << outputPathName(hwTelemetry->activeOutputPath).toStdString()
-              << " sharedRingFrames=" << hwTelemetry->sharedRingFrames
+              << " zeroCopyFrames=" << hwTelemetry->zeroCopyFrames
               << " cpuReadbackFrames=" << hwTelemetry->cpuReadbackFrames
-              << " keyedMutexTimeouts=" << hwTelemetry->keyedMutexTimeouts
-              << " keyedMutexAbandoned=" << hwTelemetry->keyedMutexAbandoned
+              << " deviceRemovedErrors=" << hwTelemetry->deviceRemovedErrors
               << " outstandingLeases=" << hwTelemetry->outstandingLeases
               << " pauseClockSec=" << pauseClockSec << " bestPtsSec=" << bestPts
               << " candidates=" << candidates << " gridSamples=" << samples.size()
@@ -1193,11 +1184,11 @@ TEST(MultiVideoRealIsolation, P010GpuVsCpuSwsReferenceAccuracy)
               << " psnrDb=" << best.psnrDb << " meanAbsError=" << best.meanAbsError
               << " deltaR=" << best.meanSignedDelta[0] << " deltaG=" << best.meanSignedDelta[1]
               << " deltaB=" << best.meanSignedDelta[2] << std::endl;
-    EXPECT_EQ(hwTelemetry->activeOutputPath, mymedia::engine::HwOutputPath::SharedP010);
-    EXPECT_GT(hwTelemetry->sharedRingFrames, 0U);
-    EXPECT_EQ(hwTelemetry->vpBlitFrames, 0U);
-    EXPECT_LE(hwTelemetry->cpuReadbackFrames, std::max<uint64_t>(1U, hwTelemetry->sharedRingFrames / 10U));
-    EXPECT_LE(hwTelemetry->outstandingLeases, mymedia::engine::kSharedSlotCount);
+    EXPECT_EQ(hwTelemetry->activeOutputPath, mymedia::engine::HwOutputPath::ZeroCopyP010);
+    EXPECT_GT(hwTelemetry->zeroCopyFrames, 0U);
+    EXPECT_EQ(hwTelemetry->actualMode, mymedia::engine::GpuInteropMode::ZeroCopyD3D11);
+    EXPECT_LE(hwTelemetry->cpuReadbackFrames, std::max<uint64_t>(1U, hwTelemetry->zeroCopyFrames / 10U));
+    EXPECT_LE(hwTelemetry->outstandingLeases, mymedia::engine::computeHwSurfacePoolSize());
     ASSERT_GT(candidates, 0U);
     EXPECT_GE(best.samples, kAccuracyMinimumFlatSamples);
     EXPECT_GT(best.psnrDb, kAccuracyMinimumPsnrDb);
