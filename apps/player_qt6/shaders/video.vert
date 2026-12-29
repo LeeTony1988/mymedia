@@ -9,6 +9,8 @@ layout(std140, binding = 0) uniform VideoUniforms
     vec4 colorRow1;
     vec4 colorRow2;
     vec4 rect;
+    vec4 uvBounds;
+    vec4 sliceParams;
 };
 
 void main()

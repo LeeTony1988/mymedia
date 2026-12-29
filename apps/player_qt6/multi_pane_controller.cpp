@@ -161,11 +161,11 @@ MultiPaneController::MultiPaneController(AppConfigStore* store, I18nManager* i18
     m_metricsTimer.start();
     mymedia::engine::EngineRuntimeConfig runtimeConfig{};
     runtimeConfig.maxStreams = std::max(mymedia::engine::kDefaultStreamCount, static_cast<std::size_t>(m_layoutCount));
-    runtimeConfig.enableSharedTextures = host && host->isValid()
+    runtimeConfig.enableZeroCopy = host && host->isValid()
         && QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11;
     m_runtime = std::make_unique<mymedia::engine::EngineRuntime>(runtimeConfig);
-    if (runtimeConfig.enableSharedTextures)
-        m_runtime->configureDecodeAdapterLuid(host->adapterLuid());
+    if (runtimeConfig.enableZeroCopy)
+        m_runtime->configureHostD3D11Device(host->nativeDevice(), host->nativeContext(), host->adapterLuid());
     mymedia::base::Status status{m_runtime->attachAudioDevice(m_audioDevice.get())};
     if (status.ok())
         status = m_runtime->audioRouter()->start();
@@ -670,7 +670,7 @@ void MultiPaneController::applyVisibility()
         if (!visible && pane.m_visible)
         {
             savePausedFrame(pane);
-            // setVisible invalidates the ring. On return a seekable source supplies
+            // Hiding releases decoder slices. On return a seekable source supplies
             // a fresh landing frame if no private copy finished before the hide.
             pane.m_pendingCapture.publication = {};
             pane.m_waitForLanding = pane.m_paused && pane.m_info.hasVideo() && pane.m_object->seekable()

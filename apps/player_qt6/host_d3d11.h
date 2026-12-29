@@ -19,6 +19,8 @@ public:
     void shutdown() noexcept;
     bool isValid() const noexcept;
     uint64_t adapterLuid() const noexcept;
+    void* nativeDevice() const noexcept;
+    void* nativeContext() const noexcept;
     QString adapterName() const;
     bool configureWindow(QQuickWindow* window);
 

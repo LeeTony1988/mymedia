@@ -12,7 +12,6 @@ qt_add_library(mymedia_player_qt6_core STATIC
     video_geometry.cpp video_geometry.h
     video_item.cpp video_item.h
     host_d3d11.cpp host_d3d11.h d3d11_adapter.h
-    shared_frame_consumer.cpp shared_frame_consumer.h
     vsync_scheduler.cpp vsync_scheduler.h
     multi_pane_controller.cpp multi_pane_controller.h
 )
@@ -101,7 +100,7 @@ qt6_add_shaders(mymedia_player_qt6_core "player_qt6_shaders"
     PREFIX "/"
     GLSL "330,150"
     HLSL 50
-    FILES shaders/video.vert shaders/yuv420p.frag shaders/nv12.frag shaders/p010.frag shaders/bgra.frag
+    FILES shaders/video.vert shaders/yuv420p.frag shaders/nv12.frag shaders/p010.frag shaders/nv12_array.frag shaders/p010_array.frag shaders/bgra.frag
 )
 
 qt6_add_translation(_translations "${CMAKE_CURRENT_SOURCE_DIR}/translations/player_qt6_zh_CN.ts")

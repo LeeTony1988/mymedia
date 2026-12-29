@@ -4,6 +4,7 @@
 
 #if defined(Q_OS_WIN)
 #include "d3d11_adapter.h"
+#include <d3d10.h>
 #include <iterator>
 #endif
 
@@ -29,7 +30,8 @@ bool HostD3D11Device::initialize()
     shutdown();
     constexpr D3D_FEATURE_LEVEL kLevels[]{D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     DXGI_ADAPTER_DESC desc{};
-    if (D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    constexpr UINT kDeviceFlags{D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT};
+    if (D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, kDeviceFlags,
                          kLevels, std::size(kLevels), D3D11_SDK_VERSION, m_impl->m_device.GetAddressOf(),
                          nullptr, m_impl->m_context.GetAddressOf()) != S_OK
         || D3D11Adapter::describe(m_impl->m_device.Get(), desc, m_impl->m_adapterLuid) != S_OK)
@@ -37,6 +39,13 @@ bool HostD3D11Device::initialize()
         shutdown();
         return false;
     }
+    Microsoft::WRL::ComPtr<ID3D10Multithread> multithread{};
+    if (m_impl->m_device.As(&multithread) != S_OK)
+    {
+        shutdown();
+        return false;
+    }
+    multithread->SetMultithreadProtected(TRUE);
     m_impl->m_adapterName = QString::fromWCharArray(desc.Description);
     return true;
 #else
@@ -61,6 +70,24 @@ bool HostD3D11Device::isValid() const noexcept
 uint64_t HostD3D11Device::adapterLuid() const noexcept
 {
     return m_impl->m_adapterLuid;
+}
+
+void* HostD3D11Device::nativeDevice() const noexcept
+{
+#if defined(Q_OS_WIN)
+    return m_impl->m_device.Get();
+#else
+    return nullptr;
+#endif
+}
+
+void* HostD3D11Device::nativeContext() const noexcept
+{
+#if defined(Q_OS_WIN)
+    return m_impl->m_context.Get();
+#else
+    return nullptr;
+#endif
 }
 
 QString HostD3D11Device::adapterName() const

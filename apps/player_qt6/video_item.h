@@ -89,6 +89,7 @@ private:
     std::shared_ptr<SnapshotSlot> m_slot{};
     bool m_paneActive{true};
     bool m_paused{false};
+    bool m_snapshotPendingReset{false};
     bool m_gpuZeroCopyActive{false};
     quint64 m_revision{};
     std::atomic<bool> m_updateScheduled{false};

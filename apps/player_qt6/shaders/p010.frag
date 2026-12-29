@@ -9,6 +9,8 @@ layout(std140, binding = 0) uniform VideoUniforms
     vec4 colorRow1;
     vec4 colorRow2;
     vec4 rect;
+    vec4 uvBounds;
+    vec4 sliceParams;
 };
 
 layout(binding = 1) uniform sampler2D texY;
@@ -16,12 +18,14 @@ layout(binding = 2) uniform sampler2D texUV;
 
 void main()
 {
+    vec2 yCoord = clamp(uv * uvBounds.xy, vec2(0.0), uvBounds.zw);
+    vec2 uvCoord = clamp(uv * uvBounds.xy, vec2(0.0), sliceParams.yz);
     const float unorm16 = 65535.0;
     const float lowBitScale = 64.0;
-    const float limitedScale = 1020.0;
-    vec3 sampled = vec3(texture(texY, uv).r, texture(texUV, uv).rg);
+    const float fullScale = 1023.0;
+    vec3 sampled = vec3(texture(texY, yCoord).r, texture(texUV, uvCoord).rg);
     vec3 code10 = floor(floor(sampled * unorm16 + 0.5) / lowBitScale);
-    vec4 yuv = vec4(code10 / limitedScale, 1.0);
+    vec4 yuv = vec4(code10 / fullScale, 1.0);
     vec3 rgb = vec3(dot(colorRow0, yuv), dot(colorRow1, yuv), dot(colorRow2, yuv));
     fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
