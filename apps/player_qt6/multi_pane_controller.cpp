@@ -118,13 +118,12 @@ MultiPaneController::MultiPaneController(HostD3D11Device* host, QObject* parent)
 MultiPaneController::MultiPaneController(AppConfigStore* store, I18nManager* i18n, HostD3D11Device* host, bool autoExit, QObject* parent)
     : QObject{parent}, m_audioDevice{std::make_unique<mymedia::audio_sdl::SdlAudioDevice>()}, m_scheduler{std::make_unique<VsyncScheduler>(nullptr, this).release()}, m_store{store}, m_i18n{i18n}, m_autoExit{autoExit}
 {
-    m_ffmpegSourceManager = std::make_unique<mymedia::engine::SourceManager>(mymedia::engine::createFfmpegStreamSourceFactory());
+    m_ffmpegSourceManager = std::make_shared<mymedia::engine::SourceManager>(mymedia::engine::createFfmpegStreamSourceFactory());
 #if MYMEDIA_HAS_PROTOCOL
-    m_protocolSourceManager = std::make_unique<mymedia::engine::SourceManager>(
+    m_protocolSourceManager = std::make_shared<mymedia::engine::SourceManager>(
         std::make_shared<mymedia::protocol::ProtocolSourceFactory>());
     m_protocolAvailable = true;
 #endif
-    m_openPool.setMaxThreadCount(kOpenThreadPoolMaxThreads);
     m_metricsTimer.setInterval(kMetricsRefreshIntervalMs);
     connect(&m_metricsTimer, &QTimer::timeout, this, &MultiPaneController::refreshMetrics);
     const AppConfig config{m_store ? m_store->load() : AppConfig{}};
@@ -161,6 +160,7 @@ MultiPaneController::MultiPaneController(AppConfigStore* store, I18nManager* i18
     }
     m_metricsTimer.start();
     mymedia::engine::EngineRuntimeConfig runtimeConfig{};
+    runtimeConfig.maxStreams = std::max(mymedia::engine::kDefaultStreamCount, static_cast<std::size_t>(m_layoutCount));
     runtimeConfig.enableSharedTextures = host && host->isValid()
         && QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11;
     m_runtime = std::make_unique<mymedia::engine::EngineRuntime>(runtimeConfig);
@@ -198,11 +198,12 @@ int MultiPaneController::audioMixMode() const noexcept
 
 void MultiPaneController::setLayoutCount(int count)
 {
-    if (count != 1 && count != 4 && count != 9 && count != 16 && count != 32 && count != 64)
+    if (count != 1 && count != 4 && count != 9 && count != 16 && count != 32 && count != kMaxMultiPanes)
         return;
     if (m_layoutCount == count)
         return;
     m_layoutCount = count;
+    m_runtime->configureMaxStreams(std::max(mymedia::engine::kDefaultStreamCount, static_cast<std::size_t>(count)));
     m_zoomedPane = -1;
     if (m_focusPane < 0 || m_focusPane >= count)
         setFocusPane(0);
@@ -268,19 +269,39 @@ bool MultiPaneController::openPane(int index, const QString& path)
         m_playlistModel->addFile(local);
     if (index == m_focusPane)
         m_playlistModel->setCurrentIndex(m_playlistModel->indexOfPath(local));
-    mymedia::engine::SourceManager* sourceManager{m_ffmpegSourceManager.get()};
+    std::shared_ptr<mymedia::engine::SourceManager> sourceManager{m_ffmpegSourceManager};
 #if MYMEDIA_HAS_PROTOCOL
     if (m_streamBackend == PlayerKeys::kProtocol && m_protocolSourceManager)
-        sourceManager = m_protocolSourceManager.get();
+        sourceManager = m_protocolSourceManager;
 #endif
     pane.m_object->setOpening(true);
     pane.m_object->clearError();
     pane.m_object->setState(PlayerKeys::kOpening);
-    m_openPool.start([this, index, requestId, url, sourceManager, cancelFlag] {
-        std::shared_ptr<mymedia::engine::IMediaSource> source{};
-        mymedia::base::Status status{sourceManager->acquireSource(url, source, {}, cancelFlag)};
-        QMetaObject::invokeMethod(this, [this, index, requestId, status, source = std::move(source)]() mutable { finishAsyncOpen(index, requestId, status, std::move(source)); }, Qt::QueuedConnection);
-    });
+    const bool accepted{m_runtime->submitAsyncOpen(cancelFlag,
+        [queue = std::weak_ptr<QObject>{m_openTarget}, owner = QPointer<MultiPaneController>{this},
+         index, requestId, url, sourceManager, cancelFlag] {
+            std::shared_ptr<mymedia::engine::IMediaSource> source{};
+            const mymedia::base::Status status{sourceManager->acquireSource(url, source, {}, cancelFlag)};
+            const std::shared_ptr<QObject> target{queue.lock()};
+            if (!target || cancelFlag->load(std::memory_order_acquire))
+                return;
+            const bool posted{QMetaObject::invokeMethod(target.get(),
+                [owner, index, requestId, status, source = std::move(source)]() mutable {
+                    if (owner)
+                        owner->finishAsyncOpen(index, requestId, status, std::move(source));
+                }, Qt::QueuedConnection)};
+            if (!posted)
+            {
+                cancelFlag->store(true, std::memory_order_release);
+                qWarning() << "Cannot post source open result for pane" << index;
+            }
+        })};
+    if (!accepted)
+    {
+        finishAsyncOpen(index, requestId, mymedia::base::Status::Error(
+            mymedia::base::ErrorCode::Aborted, "Source open rejected"), {});
+        return false;
+    }
     return true;
 }
 
@@ -340,7 +361,7 @@ void MultiPaneController::finishAsyncOpen(int index, uint64_t requestId, const m
     if (!opened.ok())
         return fail(opened.message);
     pane.m_session->setVisible(pane.m_visible);
-    // Route audio before starting the demux pool, including muted audio-only clocks.
+    // Route audio before starting the demux group, including muted audio-only clocks.
     refreshMedia(pane);
     syncAudioTracks();
     const mymedia::base::Status started{pane.m_session->start()};
@@ -881,6 +902,7 @@ void MultiPaneController::shutdown()
     if (m_shutdown)
         return;
     m_shutdown = true;
+    m_openTarget.reset();
     for (Pane& pane : m_panes)
         if (pane.m_cancelFlag)
             pane.m_cancelFlag->store(true, std::memory_order_release);
@@ -888,9 +910,6 @@ void MultiPaneController::shutdown()
     m_scheduler->setWindow(nullptr);
     for (int index{}; index < kMaxMultiPanes; ++index)
         m_scheduler->unregisterPane(index);
-    m_openPool.clear();
-    m_openPool.waitForDone();
-    m_runtime->audioRouter()->stop();
     for (int index{}; index < kMaxMultiPanes; ++index)
         closePane(index);
     m_runtime->shutdown();

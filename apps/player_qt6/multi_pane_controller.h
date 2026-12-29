@@ -12,7 +12,6 @@
 #include <QPointer>
 #include <QString>
 #include <QStringList>
-#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <array>
@@ -84,7 +83,6 @@ class MultiPaneController : public QObject
     Q_PROPERTY(double workingSetMiB READ workingSetMiB NOTIFY metricsChanged)
 public:
     static constexpr int kMaxMultiPanes{64};
-    static constexpr int kOpenThreadPoolMaxThreads{12};
     static constexpr int kMetricsRefreshIntervalMs{250};
     static constexpr int kSeekPreviewThrottleMs{50};
     static constexpr int kRecentUrlsMaxCount{12};
@@ -272,11 +270,13 @@ private:
     int m_zoomedPane{-1};
     int m_audioMixMode{0};
     bool m_shutdown{false};
-    std::unique_ptr<mymedia::engine::SourceManager> m_ffmpegSourceManager{};
+    std::shared_ptr<mymedia::engine::SourceManager> m_ffmpegSourceManager{};
 #if MYMEDIA_HAS_PROTOCOL
-    std::unique_ptr<mymedia::engine::SourceManager> m_protocolSourceManager{};
+    std::shared_ptr<mymedia::engine::SourceManager> m_protocolSourceManager{};
 #endif
-    QThreadPool m_openPool{};
+    // Worker posts hold a short lease on this GUI-thread queue, never on the controller.
+    std::shared_ptr<QObject> m_openTarget{std::make_unique<QObject>().release(),
+        [](QObject* target) { target->deleteLater(); }};
     QTimer m_metricsTimer{};
     AppConfigStore* m_store{};
     I18nManager* m_i18n{};
