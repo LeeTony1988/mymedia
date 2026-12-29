@@ -356,6 +356,18 @@ sequenceDiagram
   - 8 路高质量场景（本地 4K/HEVC10 + 同源/多源直播）长稳通过；
   - 可配 `N = 16 / 32 / 64` 压测报告输出真实 FPS、线程峰值、RAM/VRAM 曲线，无死锁、无泄漏。
 
+### Phase 7：界面可视化交互功能与卡顿阻塞自动化测试（1–2 天）
+- **改动**：
+  - 新增真实完整 QML 可视窗口交互自动化测试套件 `tests/apps/player_qt6/case_ui_visual_interaction.cpp`（独立目标 `mymedia_qt6_ui_visual_tests`，接入 CTest 并打上独立 `ui` 标签，支持一键 `ctest -L ui` 回归，同时不拖慢离屏 `fast` 套件）；
+  - 直接加载完整 `Main.qml` 真实 D3D11 窗口，通过稳定 `objectName` 查找真实控件，使用 `QTest` 注入真实鼠标点击、进度条与音量滑块连续拖拽、键盘快捷键、宫格布局切换（1/4/9/16）、双击缩放、打开/切源/单关/全关、最小化与还原等操作；
+  - 内置三类防卡顿/防阻塞/防花屏自动化探针：
+    1. **GUI 主线程心跳看门狗（Stall Detector）**：独立监控线程 + 10 ms GUI 事件循环心跳，全程统计 `maxEventLoopStallMs` 与 `p99EventLoopDelayMs`，任一真实交互期间主线程卡顿超过阈值（如 `> 50 ms`）即判失败并打印对应交互步骤；
+    2. **渲染线程帧交换监控**：采集操作界面期间 `frameSwapped` 间隔（`maxSwapGapMs` / `p99SwapGapMs`）与 `tick / swap` 比率；
+    3. **可视化像素与状态自检**：结合 `QQuickWindow::grabWindow()` 校验每格非黑屏、无底部绿边、暂停拖 Seek 画面实时变化、音量与 Gain Boost 无跳变、最小化停视频保音频、关闭后画面清空且 `outstandingLeases == 0`；支持可选环境变量导出关键操作截图用于人工视觉留证；
+  - 附带完整打包产物 `mymedia_player_qt6.exe` 真进程启动、加载多路与干净退出黑盒冒烟测试。
+- **门禁**：
+  - `ctest --preset mingw64-laptop-debug -L ui --output-on-failure` 真机桌面 100% 通过，全流程无 GUI 主线程假死、无渲染黑屏/花屏、无残留租约或进程泄漏。
+
 ---
 
 ## 6. 编码与测试规范要求（对齐 `AGENTS.md`）
