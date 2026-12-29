@@ -67,6 +67,8 @@ public:
     AudioTrackId registerTrack(IAudioOutput::ClockUpdateCallback onClockUpdate = {});
     AudioTrackId registerTrack(IAudioOutput::ClockUpdateCallback onClockUpdate, bool initiallyPaused);
     void unregisterTrack(AudioTrackId id) noexcept;
+    // Stop mixing immediately. The next registration can reuse an idle slot.
+    void retireTrackAsync(AudioTrackId id) noexcept;
     bool tryPushChunk(AudioTrackId id, const AudioPcmChunk& chunk) noexcept;
     void advanceMinStreamEpoch(AudioTrackId id, StreamEpoch minEpoch) noexcept;
     void setTrackPaused(AudioTrackId id, bool paused) noexcept;

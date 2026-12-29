@@ -51,7 +51,7 @@ private:
     std::shared_ptr<ThreadManager> m_threads;
 };
 
-struct EngineRuntimeInternal
+struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInternal>
 {
     explicit EngineRuntimeInternal(const EngineRuntimeConfig& config)
         : m_config{config},
@@ -85,10 +85,15 @@ struct EngineRuntimeInternal
     ResourceMonitor m_resourceMonitor;
     HwDeviceContextPtr m_hwDevice{};
     std::unique_ptr<AudioRouter> m_audioRouter{};
+    std::atomic<std::size_t> m_activeSessions{};
     std::atomic<std::size_t> m_visiblePlayingSessions{0U};
+    std::atomic<bool> m_budgetBroadcastPending{};
     std::vector<std::shared_ptr<PlaybackSession>> sessionSnapshot();
     void applyMemoryPressure(MemoryPressureLevel pressure);
-    void broadcastBudgetUpdate(const PlaybackSession::Impl* owner);
+    void scheduleBudgetUpdate() noexcept;
+
+private:
+    void broadcastBudgetUpdate();
 };
 } // namespace mymedia::engine
 

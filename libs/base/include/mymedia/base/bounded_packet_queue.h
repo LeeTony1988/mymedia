@@ -260,6 +260,18 @@ public:
         m_droppingUntilKeyFrame = true;
     }
 
+    // Detach queued owners in constant time so a worker can retire them.
+    std::deque<T> takeAll()
+    {
+        std::deque<T> items{};
+        std::lock_guard lock{m_mutex};
+        items.swap(m_items);
+        m_bytes = 0;
+        m_durationUs = 0;
+        m_droppingUntilKeyFrame = true;
+        return items;
+    }
+
     // A fresh source starts at its own initial epoch. Only reset after detaching the previous source.
     void reset(PacketQueueLimits limits, PacketQueueOverflowPolicy policy)
     {

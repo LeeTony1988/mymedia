@@ -46,6 +46,8 @@ struct Player::Impl final : IPlayerObserver, std::enable_shared_from_this<Player
     // pump condition. Never wait for the pump or the session under this gate.
     void onEvent(const PlayerEvent& event) noexcept override
     {
+        // stop() can disconnect the observer recursively during onEvent().
+        std::shared_ptr<IPlayerObserver> observer{};
         std::lock_guard callbackLock{m_callbacks};
         bool defer{};
         {
@@ -65,8 +67,12 @@ struct Player::Impl final : IPlayerObserver, std::enable_shared_from_this<Player
             }
         }
         m_pumpChanged.notify_one();
-        if (!defer && m_observer)
-            m_observer->onEvent(event);
+        if (!defer)
+        {
+            observer = m_observer;
+            if (observer)
+                observer->onEvent(event);
+        }
     }
 
     void pump(uint64_t generation)
@@ -86,6 +92,7 @@ struct Player::Impl final : IPlayerObserver, std::enable_shared_from_this<Player
             const double now{std::chrono::duration<double>{std::chrono::steady_clock::now().time_since_epoch()}.count()};
             PolledVideoFrame polled{m_session->pollDueFrame(now)};
             const StreamEpoch current{m_session->stats().streamEpoch};
+            std::shared_ptr<IPlayerObserver> observer{};
             std::lock_guard callbackLock{m_callbacks};
             {
                 std::lock_guard lock{m_pumpMutex};
@@ -110,16 +117,18 @@ struct Player::Impl final : IPlayerObserver, std::enable_shared_from_this<Player
             if (completed && m_observer && m_session->stats().streamEpoch == epoch)
             {
                 completed->state = m_session->state();
-                m_observer->onEvent(*completed);
+                observer = m_observer;
+                observer->onEvent(*completed);
             }
         }
     }
 
     void disconnect()
     {
+        std::shared_ptr<IPlayerObserver> detached{};
         std::lock_guard callbackLock{m_callbacks};
         m_videoSink = nullptr;
-        m_observer = nullptr;
+        detached = std::move(m_observer);
     }
 
     void stop()
@@ -171,7 +180,7 @@ struct Player::Impl final : IPlayerObserver, std::enable_shared_from_this<Player
     std::shared_ptr<EngineRuntime> m_runtime{};
     std::shared_ptr<PlaybackSession> m_session{};
     IVideoSink* m_videoSink{};
-    IPlayerObserver* m_observer{};
+    std::shared_ptr<IPlayerObserver> m_observer{};
     std::mutex m_pumpMutex{};
     std::condition_variable m_pumpChanged{};
     std::thread m_pump{};
@@ -196,7 +205,8 @@ Player::~Player()
     stop();
 }
 
-base::Status Player::open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput, IPlayerObserver* observer)
+base::Status Player::open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput,
+                          std::shared_ptr<IPlayerObserver> observer)
 {
     const std::shared_ptr<Impl> impl{m_impl};
     impl->stop();
@@ -206,7 +216,7 @@ base::Status Player::open(const std::string& url, IVideoSink* videoSink, IAudioO
         std::lock_guard callbackLock{impl->m_callbacks};
         std::lock_guard lock{impl->m_pumpMutex};
         impl->m_videoSink = videoSink;
-        impl->m_observer = observer;
+        impl->m_observer = std::move(observer);
         impl->m_deliveredEpoch = kInvalidEpoch;
         impl->m_stopping = false;
     }

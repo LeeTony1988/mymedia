@@ -31,11 +31,12 @@ public:
     Player(const Player&) = delete;
     Player& operator=(const Player&) = delete;
     // Serialize control calls on the owner thread except for callback stop().
-    // Outputs and the observer are borrowed until stop() returns. stop() is
-    // safe from observer and video-sink callbacks. A callback-thread stop
-    // detaches borrowed objects before returning and completes close
-    // asynchronously, while a non-callback stop waits for close completion.
-    base::Status open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput, IPlayerObserver* observer = nullptr);
+    // Outputs are borrowed until stop() returns. The observer is shared until
+    // disconnection and stays alive through any in-flight callback. Calling
+    // stop() from an observer or video sink detaches outputs before returning
+    // and completes close asynchronously. Other callers wait for completion.
+    base::Status open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput,
+                      std::shared_ptr<IPlayerObserver> observer = {});
     base::Status start();
     base::Status pause();
     base::Status resume();

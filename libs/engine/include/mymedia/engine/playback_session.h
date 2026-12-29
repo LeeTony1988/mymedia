@@ -67,16 +67,20 @@ public:
     PlaybackSession(const PlaybackSession&) = delete;
     PlaybackSession& operator=(const PlaybackSession&) = delete;
 
-    base::Status open(const std::string& url, IAudioOutput* audioOutput = nullptr, IPlayerObserver* observer = nullptr);
-    base::Status openWithSource(std::shared_ptr<IMediaSource> source, IAudioOutput* audioOutput = nullptr, IPlayerObserver* observer = nullptr);
+    base::Status open(const std::string& url, IAudioOutput* audioOutput = nullptr,
+                      std::shared_ptr<IPlayerObserver> observer = {});
+    base::Status openWithSource(std::shared_ptr<IMediaSource> source, IAudioOutput* audioOutput = nullptr,
+                                std::shared_ptr<IPlayerObserver> observer = {});
     base::Status start();
     base::Status pause();
     base::Status resume();
     base::Status replay();
     base::Status seek(double targetSec, SeekMode mode = SeekMode::Accurate);
-    // Reentrant and worker callbacks request asynchronous close. Keep borrowed outputs and
-    // observers alive until Stopped or a subsequent non-worker close returns.
+    // Reentrant and worker callbacks request asynchronous close. Keep borrowed
+    // outputs alive until Stopped or a subsequent non-worker close returns.
     void close() noexcept;
+    // Request close without waiting for in-flight callbacks or decoder teardown.
+    void closeAsync() noexcept;
     void setVisible(bool visible) noexcept;
     void setPriority(DecodePriority priority) noexcept;
     void setDecodeTierPolicy(DecodeTierPolicy policy) noexcept;
@@ -101,8 +105,8 @@ private:
     void addRuntimeStats(EngineRuntimeStats& result) const;
     bool prepareOpen();
     base::Status openSource(std::shared_ptr<IMediaSource> source, const std::string* url,
-                            IAudioOutput* audioOutput, IPlayerObserver* observer, bool requireOutputs, bool hasVideoSink,
-                            std::shared_ptr<IPlayerObserver> playerObserver = {});
+                            IAudioOutput* audioOutput, const std::shared_ptr<IPlayerObserver>& observer,
+                            bool requireOutputs, bool hasVideoSink);
     base::Status openForPlayer(const std::string& url, bool hasVideoSink, IAudioOutput* audioOutput, const std::shared_ptr<IPlayerObserver>& observer);
     struct Impl;
     std::shared_ptr<Impl> m_impl;

@@ -22,6 +22,9 @@ constexpr std::size_t kP99{99U};
 inline constexpr std::size_t kFadeFrames{480};
 constexpr std::size_t kDevicePeriodFrames{1024U};
 constexpr float kMaxSample{32767.0F};
+constexpr float kUnityGain{1.0F};
+constexpr float kMinGain{0.0F};
+constexpr float kMaxGain{4.0F};
 constexpr float kLimiterKnee{0.90F * kMaxSample};
 constexpr float kLimiterHeadroom{kMaxSample - kLimiterKnee};
 
@@ -36,15 +39,28 @@ constexpr float limitSample(float sample) noexcept
     const float limited{kLimiterKnee + kLimiterHeadroom * (excess / (kLimiterHeadroom + excess))};
     return sample < 0.0F ? -limited : limited;
 }
-inline constexpr uint32_t kTrackIndexBits{8U};
-inline constexpr uint32_t kTrackIndexMask{(1U << kTrackIndexBits) - 1U};
+constexpr uint32_t kTrackIndexBits{8U};
+constexpr uint32_t kTrackIndexMask{(1U << kTrackIndexBits) - 1U};
+constexpr uint32_t kGenerationMask{UINT32_MAX >> kTrackIndexBits};
 enum class SlotState : uint8_t
 {
     Free,
     Active,
     Retiring,
-    Deferred
+    Draining
 };
+
+// The ID's index bits are available for the lifecycle state inside each slot.
+// A delayed retire must compare the generation and state in the same CAS.
+constexpr uint32_t slotToken(uint32_t generation, SlotState state) noexcept
+{
+    return (generation << kTrackIndexBits) | static_cast<uint32_t>(state);
+}
+
+constexpr SlotState slotState(uint32_t token) noexcept
+{
+    return static_cast<SlotState>(token & kTrackIndexMask);
+}
 
 bool decodeTrackId(AudioTrackId id, std::size_t& index, uint32_t& generation) noexcept
 {
@@ -69,15 +85,15 @@ struct AudioRouter::Impl
         std::array<AudioPcmChunk, kChunkRingCapacity> m_chunks{};
         std::atomic<std::size_t> m_head{};
         std::atomic<std::size_t> m_tail{};
-        std::atomic<uint8_t> m_state{static_cast<uint8_t>(SlotState::Free)};
-        std::atomic<uint32_t> m_generation{};
+        std::atomic<uint32_t> m_token{slotToken(0U, SlotState::Free)};
+        std::atomic<unsigned> m_updates{};
         std::atomic<bool> m_producing{};
         std::atomic<bool> m_consuming{};
         std::atomic<uint64_t> m_consumed{};
         std::atomic<bool> m_paused{false};
         std::atomic<bool> m_muted{false};
         std::atomic<bool> m_solo{false};
-        std::atomic<float> m_gain{1.0F};
+        std::atomic<float> m_gain{kUnityGain};
         std::atomic<StreamEpoch> m_minEpoch{kInvalidEpoch};
         std::atomic<StreamEpoch> m_eofEpoch{kInvalidEpoch};
         std::atomic<uint64_t> m_clockSequence{};
@@ -121,10 +137,15 @@ struct AudioRouter::Impl
 
         bool active() const noexcept
         {
-            return m_state.load() == static_cast<uint8_t>(SlotState::Active);
+            return slotState(m_token.load()) == SlotState::Active;
         }
 
-        bool idle() const noexcept { return !m_producing && !m_consuming; }
+        bool active(uint32_t generation) const noexcept
+        {
+            return m_token.load() == slotToken(generation, SlotState::Active);
+        }
+
+        bool idle() const noexcept { return !m_producing && !m_consuming && !m_updates; }
 
         void release(std::atomic<bool>& busy) noexcept
         {
@@ -176,6 +197,48 @@ struct AudioRouter::Impl
     std::atomic<double> m_latencySec{};
     bool m_started{false};
 
+    template<class Update>
+    void updateTrack(AudioTrackId id, Update update) noexcept
+    {
+        std::size_t index{};
+        uint32_t generation{};
+        if (!decodeTrackId(id, index, generation))
+            return;
+        Track& track{m_tracks[index]};
+        // A previous producer may still be publishing EOF or an epoch fence.
+        ++track.m_updates;
+        if (track.active(generation))
+            update(track);
+        --track.m_updates;
+    }
+
+    Track* retire(AudioTrackId id, SlotState next) noexcept
+    {
+        std::size_t index{};
+        uint32_t generation{};
+        if (!decodeTrackId(id, index, generation))
+            return nullptr;
+        Track& track{m_tracks[index]};
+        uint32_t expected{slotToken(generation, SlotState::Active)};
+        if (!track.m_token.compare_exchange_strong(expected, slotToken(generation, next)))
+            return nullptr;
+        if (m_focusTrack.load(std::memory_order_acquire) == id)
+        {
+            AudioTrackId replacement{kInvalidAudioTrackId};
+            for (std::size_t candidate{}; candidate < m_tracks.size(); ++candidate)
+            {
+                const uint32_t token{m_tracks[candidate].m_token.load(std::memory_order_acquire)};
+                if (slotState(token) == SlotState::Active)
+                {
+                    replacement = encodeTrackId(candidate, token >> kTrackIndexBits);
+                    break;
+                }
+            }
+            m_focusTrack.compare_exchange_strong(id, replacement);
+        }
+        return &track;
+    }
+
     static void renderCallback(void* userData, int16_t* output, std::size_t frames, double latency) noexcept
     {
         static_cast<AudioRouter::Impl*>(userData)->render(output, frames, latency, false);
@@ -210,7 +273,7 @@ struct AudioRouter::Impl
         bool hasSolo{};
         for (const Track& track : m_tracks)
         {
-            if (track.m_state.load(std::memory_order_acquire) != static_cast<uint8_t>(SlotState::Active) ||
+            if (!track.active() ||
                 track.m_paused.load(std::memory_order_relaxed) || track.m_muted.load(std::memory_order_relaxed))
                 continue;
             hasSolo = hasSolo || track.m_solo.load(std::memory_order_relaxed);
@@ -222,7 +285,7 @@ struct AudioRouter::Impl
         for (std::size_t index{}; index < m_tracks.size(); ++index)
         {
             Track& track{m_tracks[index]};
-            if (track.m_state.load(std::memory_order_acquire) != static_cast<uint8_t>(SlotState::Active))
+            if (!track.active())
                 continue;
             if (track.m_consuming.exchange(true))
                 continue;
@@ -232,7 +295,7 @@ struct AudioRouter::Impl
                 continue;
             }
             track.discardStale();
-            const AudioTrackId id{encodeTrackId(index, track.m_generation.load(std::memory_order_relaxed))};
+            const AudioTrackId id{encodeTrackId(index, track.m_token.load(std::memory_order_relaxed) >> kTrackIndexBits)};
             const bool mixSelected{mode == AudioMixMode::MixAll || id == selectedFocus};
             const bool audible{mixSelected &&
                 !track.m_paused.load(std::memory_order_relaxed) && !track.m_muted.load(std::memory_order_relaxed) &&
@@ -249,12 +312,12 @@ struct AudioRouter::Impl
                 track.release(track.m_consuming);
             }
         }
-        const float headroom{audibleCount > 0U ? 1.0F / std::sqrt(static_cast<float>(audibleCount)) : 1.0F};
+        const float headroom{audibleCount > 0U ? kUnityGain / std::sqrt(static_cast<float>(audibleCount)) : kUnityGain};
         std::array<float, kMaxPcmChunkFrames * kDefaultAudioChannels> mixed{};
         for (std::size_t audible{}; audible < audibleCount; ++audible)
         {
             Track& track{*audibleTracks[audible]};
-            for (std::size_t frame{}; frame < frames; ++frame)
+            for (std::size_t frame{}; frame < frames && track.active(); ++frame)
             {
                 if (!track.m_currentValid)
                 {
@@ -266,7 +329,7 @@ struct AudioRouter::Impl
                         const StreamEpoch minimum{track.m_minEpoch.load(std::memory_order_acquire)};
                         const StreamEpoch eof{track.m_eofEpoch.load(std::memory_order_acquire)};
                         if ((eof == kInvalidEpoch || eof < minimum) && !track.m_paused.load(std::memory_order_acquire)
-                            && track.m_state.load(std::memory_order_acquire) == static_cast<uint8_t>(SlotState::Active))
+                            && track.active())
                             m_underrunCount.fetch_add(1U, std::memory_order_relaxed);
                         break;
                     }
@@ -410,28 +473,28 @@ AudioTrackId AudioRouter::registerTrack(IAudioOutput::ClockUpdateCallback callba
 
 AudioTrackId AudioRouter::registerTrack(IAudioOutput::ClockUpdateCallback callback, bool initiallyPaused)
 {
+    IAudioOutput::ClockUpdateCallback retiredCallback{};
     std::lock_guard lock{m_impl->m_controlMutex};
     for (std::size_t index{}; index < m_impl->m_tracks.size(); ++index)
     {
         Impl::Track& track{m_impl->m_tracks[index]};
-        // A callback cannot wait for its own render pass. Reclaim its slot
-        // on the next registration, off the device callback.
-        if (track.m_state.load() == static_cast<uint8_t>(SlotState::Deferred) && track.idle())
-            track.m_state.store(static_cast<uint8_t>(SlotState::Free));
-        uint8_t expected{static_cast<uint8_t>(SlotState::Free)};
-        if (!track.m_state.compare_exchange_strong(expected, static_cast<uint8_t>(SlotState::Retiring), std::memory_order_acq_rel))
+        const uint32_t token{track.m_token.load()};
+        const SlotState state{slotState(token)};
+        // Only an asynchronous retire transfers ownership to the registrar.
+        // A synchronous unregister owns its Draining slot until cleanup ends.
+        if (state != SlotState::Free && !(state == SlotState::Retiring && track.idle()))
             continue;
-        uint32_t generation{track.m_generation.load(std::memory_order_relaxed) + 1U};
+        uint32_t generation{((token >> kTrackIndexBits) + 1U) & kGenerationMask};
         if (generation == 0U)
             generation = 1U;
-        track.m_generation.store(generation, std::memory_order_relaxed);
+        retiredCallback = std::move(track.m_onClockUpdate);
         track.m_head.store(0U, std::memory_order_relaxed);
         track.m_tail.store(0U, std::memory_order_relaxed);
         track.m_consumed.store(0U, std::memory_order_relaxed);
         track.m_paused.store(initiallyPaused, std::memory_order_relaxed);
         track.m_muted.store(false, std::memory_order_relaxed);
         track.m_solo.store(false, std::memory_order_relaxed);
-        track.m_gain.store(1.0F, std::memory_order_relaxed);
+        track.m_gain.store(kUnityGain, std::memory_order_relaxed);
         track.m_minEpoch.store(kInvalidEpoch, std::memory_order_relaxed);
         track.m_eofEpoch.store(kInvalidEpoch, std::memory_order_relaxed);
         track.m_clockSequence.store(0U, std::memory_order_relaxed);
@@ -443,10 +506,10 @@ AudioTrackId AudioRouter::registerTrack(IAudioOutput::ClockUpdateCallback callba
         track.m_currentOffset = 0U;
         track.m_currentSampleOffset = 0U;
         track.m_fadeRemaining = 0U;
-        track.m_state.store(static_cast<uint8_t>(SlotState::Active), std::memory_order_release);
+        track.m_token.store(slotToken(generation, SlotState::Active), std::memory_order_release);
         const AudioTrackId id{encodeTrackId(index, generation)};
-        if (m_impl->m_focusTrack.load(std::memory_order_relaxed) == kInvalidAudioTrackId)
-            m_impl->m_focusTrack.store(id, std::memory_order_release);
+        AudioTrackId empty{kInvalidAudioTrackId};
+        m_impl->m_focusTrack.compare_exchange_strong(empty, id);
         return id;
     }
     return kInvalidAudioTrackId;
@@ -454,39 +517,21 @@ AudioTrackId AudioRouter::registerTrack(IAudioOutput::ClockUpdateCallback callba
 
 void AudioRouter::unregisterTrack(AudioTrackId id) noexcept
 {
-    std::size_t index{};
-    uint32_t generation{};
-    if (!decodeTrackId(id, index, generation))
+    if (Impl::m_rendering == m_impl.get())
+        return retireTrackAsync(id);
+    Impl::Track* const track{m_impl->retire(id, SlotState::Draining)};
+    if (!track)
         return;
-    Impl::Track& track{m_impl->m_tracks[index]};
-    std::unique_lock controlLock{m_impl->m_controlMutex};
-    if (track.m_generation.load() != generation || !track.active())
-        return;
-    const bool deferred{Impl::m_rendering == m_impl.get()};
-    track.m_state.store(static_cast<uint8_t>(deferred ? SlotState::Deferred : SlotState::Retiring));
-    if (m_impl->m_focusTrack.load(std::memory_order_acquire) == id)
-    {
-        AudioTrackId replacement{kInvalidAudioTrackId};
-        for (std::size_t candidate{}; candidate < m_impl->m_tracks.size(); ++candidate)
-        {
-            const Impl::Track& other{m_impl->m_tracks[candidate]};
-            if (other.m_state.load(std::memory_order_acquire) == static_cast<uint8_t>(SlotState::Active))
-            {
-                replacement = encodeTrackId(candidate, other.m_generation.load(std::memory_order_relaxed));
-                break;
-            }
-        }
-        m_impl->m_focusTrack.store(replacement, std::memory_order_release);
-    }
-    controlLock.unlock();
-    if (deferred)
-        return;
-    // Only the retiring control thread waits. The device callback never locks.
-    while (!track.idle())
+    while (!track->idle())
         std::this_thread::sleep_for(kRetireRetryInterval);
-    track.m_onClockUpdate = {};
-    track.m_clockValid.store(false);
-    track.m_state.store(static_cast<uint8_t>(SlotState::Free));
+    track->m_onClockUpdate = {};
+    track->m_clockValid.store(false);
+    track->m_token.store(slotToken(id >> kTrackIndexBits, SlotState::Free));
+}
+
+void AudioRouter::retireTrackAsync(AudioTrackId id) noexcept
+{
+    m_impl->retire(id, SlotState::Retiring);
 }
 
 bool AudioRouter::tryPushChunk(AudioTrackId id, const AudioPcmChunk& chunk) noexcept
@@ -499,7 +544,7 @@ bool AudioRouter::tryPushChunk(AudioTrackId id, const AudioPcmChunk& chunk) noex
     if (track.m_producing.exchange(true))
         return false;
     bool pushed{};
-    if (track.active() && track.m_generation.load() == generation && chunk.streamEpoch >= track.m_minEpoch.load())
+    if (track.active(generation) && chunk.streamEpoch >= track.m_minEpoch.load())
     {
         const std::size_t head{track.m_head.load(std::memory_order_relaxed)};
         const std::size_t next{(head + 1U) % kChunkRingCapacity};
@@ -522,27 +567,53 @@ bool AudioRouter::tryPushChunk(AudioTrackId id, const AudioPcmChunk& chunk) noex
 
 void AudioRouter::advanceMinStreamEpoch(AudioTrackId id, StreamEpoch epoch) noexcept
 {
-    std::size_t index{};
-    uint32_t generation{};
-    if (!decodeTrackId(id, index, generation))
-        return;
-    Impl::Track& track{m_impl->m_tracks[index]};
-    if (!track.active() || track.m_generation.load() != generation)
-        return;
-    StreamEpoch minimum{track.m_minEpoch.load()};
-    while (epoch > minimum && !track.m_minEpoch.compare_exchange_weak(minimum, epoch))
-    {
-    }
-    track.tryDiscardStale();
+    m_impl->updateTrack(id, [epoch](Impl::Track& track) {
+        StreamEpoch minimum{track.m_minEpoch.load()};
+        while (epoch > minimum && !track.m_minEpoch.compare_exchange_weak(minimum, epoch))
+        {
+        }
+        track.tryDiscardStale();
+    });
 }
 
-void AudioRouter::setTrackPaused(AudioTrackId id, bool value) noexcept { std::size_t i{}; uint32_t g{}; if (decodeTrackId(id, i, g) && m_impl->m_tracks[i].m_generation.load() == g) m_impl->m_tracks[i].m_paused.store(value); }
-void AudioRouter::setTrackGain(AudioTrackId id, float value) noexcept { std::size_t i{}; uint32_t g{}; if (decodeTrackId(id, i, g) && m_impl->m_tracks[i].m_generation.load() == g && std::isfinite(value)) m_impl->m_tracks[i].m_gain.store(std::clamp(value, 0.0F, 4.0F)); }
-void AudioRouter::setTrackMuted(AudioTrackId id, bool value) noexcept { std::size_t i{}; uint32_t g{}; if (decodeTrackId(id, i, g) && m_impl->m_tracks[i].m_generation.load() == g) m_impl->m_tracks[i].m_muted.store(value); }
-void AudioRouter::setTrackSolo(AudioTrackId id, bool value) noexcept { std::size_t i{}; uint32_t g{}; if (decodeTrackId(id, i, g) && m_impl->m_tracks[i].m_generation.load() == g) m_impl->m_tracks[i].m_solo.store(value); }
-void AudioRouter::setFocusTrack(AudioTrackId id) noexcept { std::size_t i{}; uint32_t g{}; if (id == kInvalidAudioTrackId || (decodeTrackId(id, i, g) && m_impl->m_tracks[i].m_generation.load() == g)) m_impl->m_focusTrack.store(id); }
-void AudioRouter::setMixMode(AudioMixMode mode) noexcept { m_impl->m_mixMode.store(mode); }
-void AudioRouter::markTrackEof(AudioTrackId id, StreamEpoch epoch) noexcept { std::size_t i{}; uint32_t g{}; if (decodeTrackId(id, i, g) && m_impl->m_tracks[i].m_generation.load() == g) m_impl->m_tracks[i].m_eofEpoch.store(epoch); }
+void AudioRouter::setTrackPaused(AudioTrackId id, bool value) noexcept
+{
+    m_impl->updateTrack(id, [value](Impl::Track& track) { track.m_paused.store(value); });
+}
+
+void AudioRouter::setTrackGain(AudioTrackId id, float value) noexcept
+{
+    if (std::isfinite(value))
+        m_impl->updateTrack(id, [value](Impl::Track& track) { track.m_gain.store(std::clamp(value, kMinGain, kMaxGain)); });
+}
+
+void AudioRouter::setTrackMuted(AudioTrackId id, bool value) noexcept
+{
+    m_impl->updateTrack(id, [value](Impl::Track& track) { track.m_muted.store(value); });
+}
+
+void AudioRouter::setTrackSolo(AudioTrackId id, bool value) noexcept
+{
+    m_impl->updateTrack(id, [value](Impl::Track& track) { track.m_solo.store(value); });
+}
+
+void AudioRouter::setFocusTrack(AudioTrackId id) noexcept
+{
+    if (id == kInvalidAudioTrackId)
+        m_impl->m_focusTrack.store(id);
+    else
+        m_impl->updateTrack(id, [this, id](Impl::Track&) { m_impl->m_focusTrack.store(id); });
+}
+
+void AudioRouter::setMixMode(AudioMixMode mode) noexcept
+{
+    m_impl->m_mixMode.store(mode);
+}
+
+void AudioRouter::markTrackEof(AudioTrackId id, StreamEpoch epoch) noexcept
+{
+    m_impl->updateTrack(id, [epoch](Impl::Track& track) { track.m_eofEpoch.store(epoch); });
+}
 
 bool AudioRouter::isTrackEofDrained(AudioTrackId id, StreamEpoch epoch) const noexcept
 {
@@ -551,7 +622,7 @@ bool AudioRouter::isTrackEofDrained(AudioTrackId id, StreamEpoch epoch) const no
     if (!decodeTrackId(id, index, generation))
         return true;
     const Impl::Track& track{m_impl->m_tracks[index]};
-    if (track.m_generation.load(std::memory_order_acquire) != generation)
+    if (!track.active(generation))
         return true;
     // The consumer advances tail only after the last sample of a chunk.
     return track.m_eofEpoch.load(std::memory_order_acquire) == epoch &&
@@ -565,7 +636,7 @@ std::size_t AudioRouter::queuedChunks(AudioTrackId id) const noexcept
     if (!decodeTrackId(id, index, generation))
         return 0;
     const Impl::Track& track{m_impl->m_tracks[index]};
-    if (!track.active() || track.m_generation.load() != generation)
+    if (!track.active(generation))
         return 0;
     const std::size_t head{track.m_head.load(std::memory_order_acquire)};
     const std::size_t tail{track.m_tail.load(std::memory_order_acquire)};
@@ -579,7 +650,7 @@ uint64_t AudioRouter::consumptionSequence(AudioTrackId id) const noexcept
     if (!decodeTrackId(id, index, generation))
         return 0;
     const Impl::Track& track{m_impl->m_tracks[index]};
-    return track.active() && track.m_generation.load() == generation
+    return track.active(generation)
         ? track.m_consumed.load(std::memory_order_acquire) : 0;
 }
 
@@ -593,7 +664,7 @@ AudioRouterStats AudioRouter::stats() const
     bool hasSolo{};
     for (const Impl::Track& track : m_impl->m_tracks)
     {
-        if (track.m_state.load(std::memory_order_acquire) == static_cast<uint8_t>(SlotState::Active) &&
+        if (track.active() &&
             !track.m_paused.load(std::memory_order_relaxed) && !track.m_muted.load(std::memory_order_relaxed) &&
             track.m_solo.load(std::memory_order_relaxed))
             hasSolo = true;
@@ -601,10 +672,11 @@ AudioRouterStats AudioRouter::stats() const
     for (std::size_t index{}; index < m_impl->m_tracks.size(); ++index)
     {
         const Impl::Track& track{m_impl->m_tracks[index]};
-        if (track.m_state.load(std::memory_order_acquire) == static_cast<uint8_t>(SlotState::Active))
+        const uint32_t token{track.m_token.load(std::memory_order_acquire)};
+        if (slotState(token) == SlotState::Active)
         {
             ++result.activeTrackCount;
-            const AudioTrackId id{encodeTrackId(index, track.m_generation.load(std::memory_order_relaxed))};
+            const AudioTrackId id{encodeTrackId(index, token >> kTrackIndexBits)};
             const bool selected{mode == AudioMixMode::MixAll || id == selectedFocus};
             if (selected && !track.m_paused.load() && !track.m_muted.load() && (!hasSolo || track.m_solo.load()))
                 ++result.audibleTrackCount;
@@ -640,7 +712,7 @@ AudioClockSnapshot AudioRouter::readTrackClockSnapshot(AudioTrackId id) const no
     if (!decodeTrackId(id, index, generation))
         return result;
     const Impl::Track& track{m_impl->m_tracks[index]};
-    if (!track.active() || track.m_generation.load(std::memory_order_acquire) != generation)
+    if (!track.active(generation))
         return result;
     for (unsigned attempt{}; attempt < kClockReadAttempts; ++attempt)
     {
@@ -652,7 +724,7 @@ AudioClockSnapshot AudioRouter::readTrackClockSnapshot(AudioTrackId id) const no
         const bool valid{track.m_clockValid.load(std::memory_order_relaxed)};
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t second{track.m_clockSequence.load(std::memory_order_acquire)};
-        if (first == second)
+        if (first == second && track.active(generation))
         {
             result.ptsSec = pts;
             result.streamEpoch = epoch;

@@ -75,10 +75,15 @@ public:
     std::shared_ptr<StreamRecorder> createRecorder(StreamRecorderOptions options = {});
     void configureMaxStreams(std::size_t maxStreams) noexcept;
     bool submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFlag, std::function<void()> work);
+    void retireVideoBuffer(std::shared_ptr<void> buffer) noexcept;
+    uint32_t outstandingLeases() const noexcept;
     void configureHostD3D11Device(void* device, void* context, uint64_t adapterLuid) noexcept;
     AudioRouter* audioRouter() noexcept;
     base::Status attachAudioDevice(IAudioDevice* device);
     void detachAudioDevice() noexcept;
+    // Matches the active-session accounting in stats() without sampling the OS.
+    std::size_t activeSessionCount() const noexcept;
+    std::size_t visibleSessionCount() const noexcept;
     EngineRuntimeStats stats() const;
     void shutdown() noexcept;
 

@@ -126,6 +126,23 @@ void EngineRuntimeInternal::applyMemoryPressure(MemoryPressureLevel pressure)
         session->reclaimMemory(pressure);
 }
 
+void EngineRuntimeInternal::scheduleBudgetUpdate() noexcept
+{
+    if (m_budgetBroadcastPending.exchange(true, std::memory_order_acq_rel))
+        return;
+    const bool queued{m_closeDispatcher.post(this, [weak = weak_from_this()] {
+        if (const std::shared_ptr<EngineRuntimeInternal> state{weak.lock()})
+        {
+            // Claim all pending changes before the scan. A route changing during
+            // the scan can then schedule one follow-up for sessions already visited.
+            state->m_budgetBroadcastPending.exchange(false, std::memory_order_acq_rel);
+            state->broadcastBudgetUpdate();
+        }
+    })};
+    if (!queued)
+        m_budgetBroadcastPending.store(false, std::memory_order_release);
+}
+
 struct EngineRuntime::Impl
 {
     explicit Impl(const EngineRuntimeConfig& value) : m_state{std::make_shared<EngineRuntimeInternal>(value)} {}
@@ -211,6 +228,29 @@ bool EngineRuntime::submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFla
     return state->m_demuxGroup.submitOpen(std::move(cancelFlag), std::move(work));
 }
 
+void EngineRuntime::retireVideoBuffer(std::shared_ptr<void> buffer) noexcept
+{
+    if (!buffer)
+        return;
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    state.m_closeDispatcher.post(&state, [owner = std::move(buffer)]() mutable { owner.reset(); });
+}
+
+uint32_t EngineRuntime::outstandingLeases() const noexcept
+{
+    return m_impl->m_state->m_hwDevice->outstandingLeases();
+}
+
+std::size_t EngineRuntime::activeSessionCount() const noexcept
+{
+    return m_impl->m_state->m_activeSessions.load(std::memory_order_relaxed);
+}
+
+std::size_t EngineRuntime::visibleSessionCount() const noexcept
+{
+    return m_impl->m_state->m_visiblePlayingSessions.load(std::memory_order_relaxed);
+}
+
 EngineRuntimeStats EngineRuntime::stats() const
 {
     EngineRuntimeStats result{};
@@ -237,7 +277,6 @@ EngineRuntimeStats EngineRuntime::stats() const
     result.reclaimingThreads = threads.reclaimingThreads;
     result.peakThreads = threads.peakThreads;
     result.outstandingLeases = state.m_hwDevice->outstandingLeases();
-    result.activeHwSessions = state.m_hwDevice->activeHwSessions();
     const DecodeSchedulerStats schedulerStats{state.m_decodeScheduler.stats()};
     result.swQueueWaitP95Ms = schedulerStats.swQueueWaitP95Ms;
     result.hwQueueWaitP95Ms = schedulerStats.hwQueueWaitP95Ms;
