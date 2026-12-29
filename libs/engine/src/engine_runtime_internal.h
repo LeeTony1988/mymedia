@@ -58,7 +58,7 @@ struct EngineRuntimeInternal
               ElasticGroupConfig{config.minDemuxWorkers, config.maxStreams + kDemuxReclaimHeadroom},
               std::max(kSingleWorker, config.maxStreams))},
           m_demuxGroup{*m_threads},
-          m_decodeScheduler{config.hwDecodeWorkers, config.swDecodeWorkers},
+          m_decodeScheduler{m_threads, config.hwDecodeWorkers, config.swDecodeWorkers},
           m_legacyAudio{m_threads},
           m_closeDispatcher{m_threads},
           m_resourceGovernor{config.softMemoryBudgetBytes, config.hardMemoryBudgetBytes},

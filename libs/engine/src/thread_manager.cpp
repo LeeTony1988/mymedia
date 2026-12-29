@@ -71,7 +71,7 @@ struct ThreadManager::State
         std::size_t m_peak{};
         std::size_t m_nextIndex{};
         ThreadPriority m_priority{ThreadPriority::Normal};
-        bool m_stopping{};
+        std::atomic<bool> m_stopping{};
         std::atomic<std::size_t> m_pendingCalls{};
     };
 
@@ -419,6 +419,11 @@ ThreadManager::~ThreadManager()
     shutdownAll();
 }
 
+std::size_t ThreadManager::hardwareConcurrency() noexcept
+{
+    return std::thread::hardware_concurrency();
+}
+
 ThreadRole ThreadManager::currentRole() noexcept
 {
     return t_currentRole;
@@ -516,14 +521,17 @@ bool ThreadManager::GroupHandle::ownsCurrentThread() const noexcept
 
 bool ThreadManager::GroupHandle::canContinue() const noexcept
 {
-    return ownsCurrentThread() && !State::t_worker->m_reclaiming
-        && !m_state->m_groups[indexOf(m_role)].m_pendingCalls.load(std::memory_order_relaxed);
+    const State::Group& group{m_state->m_groups[indexOf(m_role)]};
+    return ownsCurrentThread() && !State::t_worker->m_reclaiming && !group.m_stopping
+        && !group.m_pendingCalls.load(std::memory_order_relaxed);
 }
 
 bool ThreadManager::GroupHandle::submitTicket(std::shared_ptr<Ticket> ticket) const noexcept
 try
 {
-    return m_role == ThreadRole::Demux && ticket && m_state->enqueue(m_role, {{}, {}, {}, std::move(ticket)});
+    const bool supported{m_role == ThreadRole::Demux || m_role == ThreadRole::DecodeHw
+        || m_role == ThreadRole::DecodeSw || m_role == ThreadRole::DecodeAudio};
+    return supported && ticket && m_state->enqueue(m_role, {{}, {}, {}, std::move(ticket)});
 }
 catch (...)
 {

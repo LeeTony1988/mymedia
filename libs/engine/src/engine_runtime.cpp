@@ -261,7 +261,7 @@ void EngineRuntime::shutdown() noexcept
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
         }};
         state->m_demuxGroup.shutdown(remaining());
-        state->m_decodeScheduler.shutdown();
+        state->m_decodeScheduler.shutdown(remaining());
         state->m_legacyAudio.shutdown(remaining());
         if (state->m_audioRouter)
             state->m_audioRouter->stop();

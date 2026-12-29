@@ -99,6 +99,7 @@ public:
     // A zero Demux budget is useful for a standalone recorder.
     explicit ThreadManager(ElasticGroupConfig demux = {}, std::size_t recorderSlots = kSingleWorker);
     ~ThreadManager();
+    static std::size_t hardwareConcurrency() noexcept;
     static ThreadRole currentRole() noexcept;
     static bool isEngineWorkerThread() noexcept;
     bool ownsCurrentThread() const noexcept;

@@ -1,18 +1,16 @@
 #ifndef MYMEDIA_ENGINE_DECODE_SCHEDULER_H
 #define MYMEDIA_ENGINE_DECODE_SCHEDULER_H
 
+#include "thread_manager.h"
 #include <mymedia/engine/media_types.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
-#include <vector>
 
 namespace mymedia::engine
 {
@@ -46,23 +44,29 @@ public:
     bool notifyControlWorkAvailable(DecodeScheduler& scheduler, DecodeDomain domain);
     void setPriority(DecodePriority priority) noexcept;
     DecodePriority effectivePriority() const noexcept;
+    void setUrgent(bool urgent) noexcept;
+    bool urgent() const noexcept;
     void setQuantum(Quantum quantum);
     DecodeStrandState state() const noexcept;
+    void closeAsync(std::function<void()> onClosed = {}) noexcept;
     void close() noexcept;
 
 private:
     friend class DecodeScheduler;
     bool schedule(DecodeScheduler& scheduler, DecodeDomain domain);
+    void completeClose(const std::function<void()>& onClosed) noexcept;
     bool executeQuantum();
     std::atomic<DecodeDomain> m_nextDomain{DecodeDomain::SoftwareCompute};
     std::atomic<DecodeStrandState> m_state{DecodeStrandState::Idle};
     std::atomic<DecodePriority> m_priority{DecodePriority::Normal};
     std::atomic<bool> m_controlBoost{false};
-    mutable std::mutex m_mutex{};
+    std::atomic<bool> m_urgent{false};
     std::mutex m_inFlightMutex{};
     std::condition_variable m_inFlightCondition{};
-    std::thread::id m_inFlightThread{};
-    Quantum m_quantum{};
+    ThreadId m_inFlightThread{};
+    ThreadId m_completionThread{};
+    std::shared_ptr<const Quantum> m_quantum{};
+    std::function<void()> m_onClosed{};
     std::atomic<bool> m_closing{false};
 };
 
@@ -78,24 +82,26 @@ struct DecodeSchedulerStats
 class DecodeScheduler
 {
 public:
-    explicit DecodeScheduler(std::size_t hardwareWorkers = 2U, std::size_t softwareWorkers = 0U);
+    explicit DecodeScheduler(std::size_t hardwareWorkers = EngineRuntimeConfig{}.hwDecodeWorkers,
+                             std::size_t softwareWorkers = EngineRuntimeConfig{}.swDecodeWorkers);
+    explicit DecodeScheduler(std::shared_ptr<ThreadManager> threads,
+                             std::size_t hardwareWorkers = EngineRuntimeConfig{}.hwDecodeWorkers,
+                             std::size_t softwareWorkers = EngineRuntimeConfig{}.swDecodeWorkers);
     ~DecodeScheduler();
     DecodeScheduler(const DecodeScheduler&) = delete;
     DecodeScheduler& operator=(const DecodeScheduler&) = delete;
-    bool enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain, DecodePriority priority);
+    bool enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain);
     static bool isWorkerThread() noexcept;
     static DecodeDomain currentDomain() noexcept;
     DecodeSchedulerStats stats(std::chrono::steady_clock::time_point since = {}) const;
     double hwQueueWaitP95Ms() const;
-    void watchAudio(const std::shared_ptr<DecodeStrand>& strand, std::function<void()> check);
-    void shutdown() noexcept;
+    bool watchAudio(const std::shared_ptr<DecodeStrand>& strand, std::function<void()> check) noexcept;
+    void unwatchAudio(const std::shared_ptr<DecodeStrand>& strand) noexcept;
+    void shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
 
 private:
     struct State;
     std::shared_ptr<State> m_state;
-    std::thread m_audioWorker{};
-    std::vector<std::thread> m_hardwareWorkers{};
-    std::vector<std::thread> m_softwareWorkers{};
 };
 } // namespace mymedia::engine
 

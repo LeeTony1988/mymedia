@@ -112,7 +112,7 @@ struct Track
 
 bool EngineRuntimeInternal::inCallback() noexcept
 {
-    return t_sessionCalls || ThreadManager::isEngineWorkerThread() || DecodeScheduler::isWorkerThread();
+    return t_sessionCalls || ThreadManager::isEngineWorkerThread();
 }
 
 struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_this<Impl>
@@ -196,11 +196,58 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
             strand->notifyWorkAvailable(m_services->m_decodeScheduler, DecodeDomain::Audio, DecodePriority::High);
     }
 
+    void updateUrgencyLocked() noexcept
+    {
+        if (const std::shared_ptr<DecodeStrand> strand{std::atomic_load(&m_strand)})
+            strand->setUrgent(!m_closing && m_state == PlayerState::Playing && m_visible && m_info.hasVideo() && m_frames.empty());
+    }
+
+    void updateAudioWatchLocked() noexcept
+    try
+    {
+        const std::shared_ptr<DecodeStrand> strand{std::atomic_load(&m_audioStrand)};
+        if (!strand)
+        {
+            m_audioWatchActive = false;
+            return;
+        }
+        const bool watch{!m_closing && m_state == PlayerState::Playing && m_audible && m_audioRouter};
+        if (watch == m_audioWatchActive)
+            return;
+        if (watch)
+        {
+            m_audioWatchActive = m_services->m_decodeScheduler.watchAudio(strand, [weak = weak_from_this()] {
+                if (const std::shared_ptr<Impl> impl{weak.lock()})
+                    impl->checkAudioConsumption();
+            });
+            return;
+        }
+        m_services->m_decodeScheduler.unwatchAudio(strand);
+        m_audioWatchActive = false;
+    }
+    catch (...)
+    {
+        // Converting the lambda to std::function can allocate before watchAudio runs.
+        m_audioWatchActive = false;
+    }
+
+    void stopDecodeLocked() noexcept
+    {
+        updateAudioWatchLocked();
+        if (const std::shared_ptr<DecodeStrand> strand{std::atomic_load(&m_strand)})
+        {
+            strand->setUrgent(false);
+            strand->closeAsync();
+        }
+        if (const std::shared_ptr<DecodeStrand> audio{std::atomic_load(&m_audioStrand)})
+            audio->closeAsync();
+    }
+
     void checkAudioConsumption()
     {
         {
             std::lock_guard lock{m_mutex};
-            if (m_closing || !active(m_state) || !m_audible || !m_audioRouter
+            if (!m_audioWatchActive
                 || (!m_audioBlockedAt && !m_audio.m_drained
                     && !(m_backpressure == MediaType::Video && audioNeedsPacketsLocked())))
                 return;
@@ -214,7 +261,13 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
 
     void wake(bool control = false)
     {
-        wakeAudio();
+        bool audio{};
+        {
+            std::lock_guard lock{m_mutex};
+            audio = m_audible || m_flushAudio || m_reconfigureAudio;
+        }
+        if (audio)
+            wakeAudio();
         wakeVideo(control);
     }
 
@@ -282,6 +335,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         m_events.clear();
         if (!m_closing.exchange(true))
         {
+            stopDecodeLocked();
             m_closeComplete = false;
             m_rollingBack = true;
             m_deferredClose = true;
@@ -314,6 +368,8 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         if (m_state == state)
             return;
         m_state = state;
+        updateUrgencyLocked();
+        updateAudioWatchLocked();
         if (m_observer)
             m_events.push_back({PlayerEventType::StateChanged, state, m_epoch});
     }
@@ -653,6 +709,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                 }
                 if (!m_audible)
                     retired = std::exchange(m_audioTrackId, kInvalidAudioTrackId);
+                updateAudioWatchLocked();
                 m_clockEnabled = m_audible && m_state == PlayerState::Playing;
                 const double clock{m_clocks.masterTimeSec()};
                 epoch = advanceLocked(isValidPts(clock) ? clock : info.startSec, SeekMode::KeyFrame, false);
@@ -722,6 +779,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         m_ringEmptySince = {};
         m_counters.ringEmptyMs = m_counters.clockLagMs = 0.0;
         m_frames.clear();
+        updateUrgencyLocked();
         m_lastPreroll.reset();
         m_pendingAudioFrame.reset();
         m_pendingAudioOffset = 0;
@@ -773,6 +831,10 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
         m_counters.hardwareDecode = telemetry.state == HwDecodeState::HwActive;
         if (!m_counters.hardwareDecode)
             releaseHwSlotLocked();
+        // Hiding a hardware stream releases its slot, but the teardown
+        // quantum still belongs on its current worker group.
+        if (!m_visible && !m_closing)
+            return;
         m_domain.store(m_counters.hardwareDecode ? DecodeDomain::HardwareSubmit : DecodeDomain::SoftwareCompute,
             std::memory_order_release);
     }
@@ -1057,6 +1119,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
             return time < value.ptsSec;
         })};
         m_frames.insert(position, std::move(frame));
+        updateUrgencyLocked();
         if (m_seekPendingEpoch == epoch)
         {
             m_landing = true;
@@ -1770,6 +1833,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
     bool m_visible{true};
     bool m_legacyVideoSink{false};
     bool m_audible{false};
+    bool m_audioWatchActive{};
     bool m_audioRequested{};
     bool m_configReceived{};
     bool m_counted{true};
@@ -2009,13 +2073,6 @@ Status PlaybackSession::openSource(std::shared_ptr<IMediaSource> source, const s
         m_impl->syncSessionTierLocked();
     }
 
-    if (audioStrand && !audioOutput)
-    {
-        m_impl->m_services->m_decodeScheduler.watchAudio(audioStrand, [weak] {
-            if (const std::shared_ptr<Impl> impl{weak.lock()})
-                impl->checkAudioConsumption();
-        });
-    }
     Status status{};
     {
         std::lock_guard videoLock{m_impl->m_videoGate};
@@ -2248,6 +2305,7 @@ void PlaybackSession::closeImpl(bool detachPlayer) noexcept
             m_impl->m_closeDone.wait(lock, [this] { return m_impl->m_closeComplete; });
             return;
         }
+        m_impl->stopDecodeLocked();
         m_impl->m_closeComplete = false;
         m_impl->m_closeOwner = worker ? ThreadId{} : std::this_thread::get_id();
     }
@@ -2369,6 +2427,7 @@ void PlaybackSession::setVisible(bool visible) noexcept
         m_impl->m_visible = visible;
         m_impl->m_videoDecoder.invalidateSharedFrames();
         m_impl->m_frames.clear();
+        m_impl->updateUrgencyLocked();
         m_impl->m_pendingConversion.reset();
         m_impl->m_lastVideoEndPts = kInvalidPts;
         m_impl->m_lastPreroll.reset();
@@ -2495,6 +2554,7 @@ void PlaybackSession::setAudioAudible(bool audible) noexcept
         if (!m_impl->m_info.hasAudio())
         {
             m_impl->m_audible = false;
+            m_impl->updateAudioWatchLocked();
             return;
         }
         if (m_impl->m_audible == audible)
@@ -2538,6 +2598,7 @@ void PlaybackSession::setAudioAudible(bool audible) noexcept
         m_impl->m_lastAudioSyncSec = kInvalidPts;
         m_impl->m_lastAudioClockSequence = 0;
         m_impl->m_audible = audible;
+        m_impl->updateAudioWatchLocked();
         m_impl->m_clockEnabled = audible && m_impl->m_state == PlayerState::Playing;
         if (audible && !restoreTarget && isValidPts(joinClock))
             m_impl->m_clocks.m_audioClock.setPts(joinClock, epoch);
@@ -2691,6 +2752,7 @@ PolledVideoFrame PlaybackSession::pollDueFrame(double steadyNowSec)
         while (!m_impl->m_frames.empty() && !m_impl->m_frames.front().valid())
         {
             m_impl->m_frames.pop_front();
+            m_impl->updateUrgencyLocked();
             m_impl->m_landing = false;
             ++m_impl->m_counters.droppedVideoFrames;
             m_impl->wakeVideo();
@@ -2741,6 +2803,7 @@ PolledVideoFrame PlaybackSession::pollDueFrame(double steadyNowSec)
         {
             result.frame = std::move(m_impl->m_frames.front());
             m_impl->m_frames.pop_front();
+            m_impl->updateUrgencyLocked();
             m_impl->m_landing = false;
             result.result = FramePollResult::FrameReady;
             ++m_impl->m_counters.presentedVideoFrames;
