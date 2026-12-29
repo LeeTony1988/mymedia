@@ -32,6 +32,13 @@ struct EngineRuntimeConfig
     bool enableSharedP010{true};
 };
 
+enum class MemoryPressureLevel
+{
+    None,
+    Moderate,
+    Critical
+};
+
 struct EngineRuntimeStats
 {
     std::size_t activeThreads{};
@@ -48,6 +55,10 @@ struct EngineRuntimeStats
     double hwLockHoldP95Ms{};
     uint64_t totalQueuedPacketBytes{0};
     uint64_t processWorkingSetBytes{0};
+    uint64_t vramUsageBytes{0};
+    uint64_t vramBudgetBytes{0};
+    double processCpuPercent{0.0};
+    MemoryPressureLevel memoryPressure{MemoryPressureLevel::None};
     uint64_t degradedSessionCount{0};
 };
 

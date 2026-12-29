@@ -16,6 +16,7 @@
 namespace mymedia::engine
 {
 struct EngineRuntimeStats;
+enum class MemoryPressureLevel;
 
 struct PlaybackSessionStats
 {
@@ -94,6 +95,8 @@ public:
 private:
     friend class Player;
     friend class EngineRuntime;
+    friend struct EngineRuntimeInternal;
+    void reclaimMemory(MemoryPressureLevel pressure);
     void closeImpl(bool detachPlayer) noexcept;
     void addRuntimeStats(EngineRuntimeStats& result) const;
     bool prepareOpen();

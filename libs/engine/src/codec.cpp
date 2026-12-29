@@ -1,5 +1,5 @@
 #include "codec.h"
-#include "resource_governor.h"
+#include "resource_monitor.h"
 #include <cstring>
 #include <limits>
 
@@ -119,7 +119,7 @@ Status Codec::open(CodecInput input, int threadCount, AVBufferRef* hwDevice,
         context->get_format = getFormat;
         context->opaque = opaque;
     }
-    context->thread_count = threadCount > 0 ? threadCount : ResourceGovernor::codecThreadCount(1U, false);
+    context->thread_count = threadCount > 0 ? threadCount : ResourceMonitor::codecThreadCount(1U, false);
     ret = avcodec_open2(context.get(), codec, nullptr);
     if (ret < 0)
         return ffError(ErrorCode::OpenFailed, ret);

@@ -32,6 +32,8 @@
 
 当前主线已转入 [architecture_concurrency_refactor.md](architecture_concurrency_refactor.md) 定义的并发、渲染与控制面重构计划（Phase 0–6）。上表记录的是 M4–M7 在重构开始前的现行实现基线，后续阶段将按该架构文档收敛线程、渲染和控制面，避免继续扩展旧的双轨实现。
 
+Phase 3 已移除全局自动降档。只读 `ResourceMonitor` 按需采样进程 CPU、工作集和本地显存，内存压力达到 Critical 时拒绝新会话并收紧包队列。各路按可见会话数分配缓冲和软解线程，焦点路优先获得硬解席位。Auto 模式下，仅本路时钟落后超过 200 ms 且持续 1 秒时跳过非参考帧，落后低于 40 ms 即恢复完整解码。
+
 
 ## M1 实现与验证
 

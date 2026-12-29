@@ -1,5 +1,5 @@
 #include "video_decoder.h"
-#include "resource_governor.h"
+#include "resource_monitor.h"
 #include <cstdint>
 
 extern "C" {
@@ -68,7 +68,7 @@ Status VideoDecoder::open(CodecInput input, double fps, int threadCount, HwDevic
         AVBufferRefPtr device{m_hwDevice->createDevice(adapterLuid, deviceStatus)};
         if (device)
         {
-            const int hwThreads{ResourceGovernor::codecThreadCount(m_hwDevice->activeHwSessions(), true)};
+            const int hwThreads{ResourceMonitor::codecThreadCount(m_hwDevice->activeHwSessions(), true)};
             const Status status{m_codec.open(input, hwThreads, device.get(), &VideoDecoder::getHardwareFormat, this)};
             // FFmpeg selects the hardware pixel format lazily on the first
             // packet.  Requiring hw_frames_ctx here makes every decoder fall
@@ -106,6 +106,20 @@ Status VideoDecoder::open(CodecInput input, double fps, int threadCount, HwDevic
     if (preference == HwDecodePreference::Disabled)
         m_telemetry.state = HwDecodeState::SwOnly;
     return status;
+}
+
+Status VideoDecoder::reopenSoftware(CodecInput input, int threadCount)
+{
+    // Only replace the codec. The prior fallback reason, capacity eligibility
+    // and decoded frame counters belong to the stream, not its thread budget.
+    if (hardwareActive())
+        return Status::Error(ErrorCode::InvalidArgument, "Expected a software decoder");
+    return m_codec.open(input, threadCount);
+}
+
+int VideoDecoder::threadCount() const noexcept
+{
+    return m_codec.m_context ? m_codec.m_context->thread_count : 0;
 }
 
 AVPixelFormat VideoDecoder::getHardwareFormat(AVCodecContext* context, const AVPixelFormat* formats)

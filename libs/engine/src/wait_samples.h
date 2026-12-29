@@ -3,46 +3,37 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
-#include <mutex>
 
 namespace mymedia::engine
 {
-// Keep a rolling diagnostic window, but let governance evaluate only the
-// measurements made since its preceding poll. One burst must not count as
-// sustained pressure simply because a queue went idle afterwards.
+// Diagnostic snapshots tolerate concurrent updates to individual slots.
 class WaitSamples
 {
+    static_assert(std::atomic<double>::is_always_lock_free);
     using Clock = std::chrono::steady_clock;
     static constexpr std::size_t kCapacity{128U};
     static constexpr std::size_t kP95Percentile{95U};
     static constexpr std::size_t kPercentScale{100U};
-    struct Sample
-    {
-        Clock::time_point m_end{};
-        double m_durationMs{};
-    };
 
 public:
     void record(Clock::time_point begin, Clock::time_point end) noexcept
     {
-        std::lock_guard lock{m_mutex};
-        m_samples[m_cursor] = {end, std::chrono::duration<double, std::milli>{end - begin}.count()};
-        m_cursor = (m_cursor + 1U) % kCapacity;
-        m_count = std::min(kCapacity, m_count + 1U);
+        // Writers are serialized by the owning decode queue or device lock.
+        // Publish each slot only after its first value has been stored.
+        const std::size_t written{m_written.load(std::memory_order_relaxed)};
+        m_samples[written % kCapacity].store(std::chrono::duration<double, std::milli>{end - begin}.count(), std::memory_order_relaxed);
+        m_written.store(written + 1U, std::memory_order_release);
     }
 
-    double p95Ms(Clock::time_point since = {}) const noexcept
+    double p95Ms() const noexcept
     {
         std::array<double, kCapacity> values{};
-        std::size_t count{};
-        {
-            std::lock_guard lock{m_mutex};
-            for (std::size_t i{}; i < m_count; ++i)
-                if (m_samples[i].m_end >= since)
-                    values[count++] = m_samples[i].m_durationMs;
-        }
+        const std::size_t count{std::min(kCapacity, m_written.load(std::memory_order_acquire))};
+        for (std::size_t i{}; i < count; ++i)
+            values[i] = m_samples[i].load(std::memory_order_relaxed);
         if (!count)
             return 0.0;
         const std::size_t index{std::min(count - 1U, count * kP95Percentile / kPercentScale)};
@@ -51,10 +42,8 @@ public:
     }
 
 private:
-    mutable std::mutex m_mutex{};
-    std::array<Sample, kCapacity> m_samples{};
-    std::size_t m_cursor{};
-    std::size_t m_count{};
+    std::array<std::atomic<double>, kCapacity> m_samples{};
+    std::atomic<std::size_t> m_written{};
 };
 } // namespace mymedia::engine
 #endif // MYMEDIA_ENGINE_WAIT_SAMPLES_H

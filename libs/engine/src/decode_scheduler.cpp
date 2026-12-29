@@ -321,7 +321,7 @@ bool DecodeScheduler::isWorkerThread() noexcept
     return role == ThreadRole::DecodeHw || role == ThreadRole::DecodeSw || role == ThreadRole::DecodeAudio;
 }
 
-DecodeSchedulerStats DecodeScheduler::stats(Clock::time_point since) const
+DecodeSchedulerStats DecodeScheduler::stats() const
 {
     DecodeSchedulerStats result{};
     {
@@ -333,8 +333,8 @@ DecodeSchedulerStats DecodeScheduler::stats(Clock::time_point since) const
         result.queuedSoftware = m_state->m_software.m_items.size();
     }
     result.executedQuanta = m_state->m_executedQuanta.load(std::memory_order_relaxed);
-    result.hwQueueWaitP95Ms = m_state->m_hardware.m_waitSamples.p95Ms(since);
-    result.swQueueWaitP95Ms = m_state->m_software.m_waitSamples.p95Ms(since);
+    result.hwQueueWaitP95Ms = m_state->m_hardware.m_waitSamples.p95Ms();
+    result.swQueueWaitP95Ms = m_state->m_software.m_waitSamples.p95Ms();
     return result;
 }
 

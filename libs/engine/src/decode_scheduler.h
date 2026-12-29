@@ -93,7 +93,7 @@ public:
     bool enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain);
     static bool isWorkerThread() noexcept;
     static DecodeDomain currentDomain() noexcept;
-    DecodeSchedulerStats stats(std::chrono::steady_clock::time_point since = {}) const;
+    DecodeSchedulerStats stats() const;
     double hwQueueWaitP95Ms() const;
     bool watchAudio(const std::shared_ptr<DecodeStrand>& strand, std::function<void()> check) noexcept;
     void unwatchAudio(const std::shared_ptr<DecodeStrand>& strand) noexcept;

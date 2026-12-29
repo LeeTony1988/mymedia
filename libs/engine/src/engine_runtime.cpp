@@ -107,26 +107,23 @@ void RuntimeDispatcher::shutdown(std::chrono::milliseconds timeout) noexcept
         std::fputs("Runtime dispatcher drain timed out\n", stderr);
 }
 
-ResourceMetrics EngineRuntimeInternal::sampleResources(std::chrono::steady_clock::time_point now)
+std::vector<std::shared_ptr<PlaybackSession>> EngineRuntimeInternal::sessionSnapshot()
 {
-    std::lock_guard lock{m_resourceSampleMutex};
-    if (now >= m_nextResourceSample)
-    {
-        const std::chrono::steady_clock::time_point since{now - kGovernanceInterval};
-        const DecodeSchedulerStats queues{m_decodeScheduler.stats(since)};
-        m_resourceSample.swQueueWaitP95Ms = queues.swQueueWaitP95Ms;
-        m_resourceSample.hwQueueWaitP95Ms = queues.hwQueueWaitP95Ms;
-        m_resourceSample.hwLockWaitP95Ms = m_hwDevice->lockWaitP95Ms(since);
-        const AudioRouterStats audio{m_audioRouter->stats()};
-        const uint64_t callbacks{audio.callbackCount - m_lastCallbacks};
-        m_resourceSample.audioUnderrunRate = callbacks
-            ? static_cast<double>(audio.underrunCount - m_lastUnderruns) / static_cast<double>(callbacks) : 0.0;
-        m_lastCallbacks = audio.callbackCount;
-        m_lastUnderruns = audio.underrunCount;
-        m_resourceSample.processWorkingSetBytes = ResourceGovernor::processWorkingSetBytes();
-        m_nextResourceSample = now + kGovernanceInterval;
-    }
-    return m_resourceSample;
+    std::vector<std::shared_ptr<PlaybackSession>> active{};
+    std::lock_guard lock{m_mutex};
+    m_sessions.erase(std::remove_if(m_sessions.begin(), m_sessions.end(),
+        [](const std::weak_ptr<PlaybackSession>& item) { return item.expired(); }), m_sessions.end());
+    active.reserve(m_sessions.size());
+    for (const std::weak_ptr<PlaybackSession>& weak : m_sessions)
+        if (std::shared_ptr<PlaybackSession> session{weak.lock()})
+            active.push_back(std::move(session));
+    return active;
+}
+
+void EngineRuntimeInternal::applyMemoryPressure(MemoryPressureLevel pressure)
+{
+    for (const std::shared_ptr<PlaybackSession>& session : sessionSnapshot())
+        session->reclaimMemory(pressure);
 }
 
 struct EngineRuntime::Impl
@@ -147,16 +144,34 @@ EngineRuntime::~EngineRuntime()
 
 std::shared_ptr<PlaybackSession> EngineRuntime::createSession()
 {
-    std::lock_guard lock{m_impl->m_state->m_mutex};
-    if (m_impl->m_state->m_shutdown)
-        return {};
-    ResourceMetrics metrics{};
-    metrics.processWorkingSetBytes = ResourceGovernor::processWorkingSetBytes();
-    if (m_impl->m_state->m_resourceGovernor.hardMemoryLimitExceeded(metrics))
-        return {};
-    std::shared_ptr<PlaybackSession> session{std::make_shared<PlaybackSession>(m_impl->m_state)};
-    m_impl->m_state->m_sessions.emplace_back(session);
-    m_impl->m_state->m_activeSessions.fetch_add(1U, std::memory_order_relaxed);
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    std::shared_ptr<PlaybackSession> session{};
+    MemoryPressureLevel pressure{};
+    MemoryPressureLevel previous{};
+    {
+        // Serialize admission, but never hold the session registry across OS
+        // calls or callbacks into a session.
+        std::lock_guard admission{state.m_admissionMutex};
+        std::optional<uint64_t> adapterLuid{};
+        {
+            std::lock_guard lock{state.m_mutex};
+            if (state.m_shutdown)
+                return {};
+            adapterLuid = state.m_config.adapterLuid;
+        }
+        previous = state.m_resourceMonitor.cachedMemoryPressure();
+        pressure = state.m_resourceMonitor.evaluateMemoryPressure(adapterLuid, true);
+        if (pressure != MemoryPressureLevel::Critical)
+        {
+            std::lock_guard lock{state.m_mutex};
+            if (state.m_shutdown)
+                return {};
+            session = std::make_shared<PlaybackSession>(m_impl->m_state);
+            state.m_sessions.emplace_back(session);
+        }
+    }
+    if (pressure != MemoryPressureLevel::None || previous == MemoryPressureLevel::Critical)
+        state.applyMemoryPressure(pressure);
     return session;
 }
 
@@ -199,34 +214,35 @@ bool EngineRuntime::submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFla
 EngineRuntimeStats EngineRuntime::stats() const
 {
     EngineRuntimeStats result{};
-    std::vector<std::shared_ptr<PlaybackSession>> active{};
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    std::optional<uint64_t> adapterLuid{};
     {
-        std::lock_guard lock{m_impl->m_state->m_mutex};
-        std::vector<std::weak_ptr<PlaybackSession>>& sessions{m_impl->m_state->m_sessions};
-        sessions.erase(std::remove_if(sessions.begin(), sessions.end(), [](const std::weak_ptr<PlaybackSession>& item) { return item.expired(); }), sessions.end());
-        active.reserve(sessions.size());
-        for (const std::weak_ptr<PlaybackSession>& weak : sessions)
-        {
-            if (std::shared_ptr<PlaybackSession> session{weak.lock()})
-                active.push_back(std::move(session));
-        }
+        std::lock_guard lock{state.m_mutex};
+        adapterLuid = state.m_config.adapterLuid;
     }
-    for (const std::shared_ptr<PlaybackSession>& session : active)
+    const MemoryPressureLevel previous{state.m_resourceMonitor.cachedMemoryPressure()};
+    const SystemResourceSample sample{state.m_resourceMonitor.sampleSystem(adapterLuid)};
+    if (sample.memoryPressure != MemoryPressureLevel::None || previous == MemoryPressureLevel::Critical)
+        state.applyMemoryPressure(sample.memoryPressure);
+    result.processWorkingSetBytes = sample.processWorkingSetBytes;
+    result.processCpuPercent = sample.processCpuPercent;
+    result.vramUsageBytes = sample.vramUsageBytes;
+    result.vramBudgetBytes = sample.vramBudgetBytes;
+    result.memoryPressure = sample.memoryPressure;
+    for (const std::shared_ptr<PlaybackSession>& session : state.sessionSnapshot())
         session->addRuntimeStats(result);
-    const ThreadManagerStats threads{m_impl->m_state->m_threads->stats()};
+    const ThreadManagerStats threads{state.m_threads->stats()};
     result.activeThreads = threads.activeThreads;
     result.idleThreads = threads.idleThreads;
     result.reclaimingThreads = threads.reclaimingThreads;
     result.peakThreads = threads.peakThreads;
-    result.outstandingLeases = m_impl->m_state->m_hwDevice->outstandingLeases();
-    result.activeHwSessions = m_impl->m_state->m_hwDevice->activeHwSessions();
-    const DecodeSchedulerStats schedulerStats{m_impl->m_state->m_decodeScheduler.stats()};
+    result.outstandingLeases = state.m_hwDevice->outstandingLeases();
+    result.activeHwSessions = state.m_hwDevice->activeHwSessions();
+    const DecodeSchedulerStats schedulerStats{state.m_decodeScheduler.stats()};
     result.swQueueWaitP95Ms = schedulerStats.swQueueWaitP95Ms;
     result.hwQueueWaitP95Ms = schedulerStats.hwQueueWaitP95Ms;
-    result.hwLockWaitP95Ms = m_impl->m_state->m_hwDevice->lockWaitP95Ms();
-    result.hwLockHoldP95Ms = m_impl->m_state->m_hwDevice->lockHoldP95Ms();
-    result.processWorkingSetBytes = ResourceGovernor::processWorkingSetBytes();
-    result.degradedSessionCount = m_impl->m_state->m_resourceGovernor.degradedSessionCount();
+    result.hwLockWaitP95Ms = state.m_hwDevice->lockWaitP95Ms();
+    result.hwLockHoldP95Ms = state.m_hwDevice->lockHoldP95Ms();
     return result;
 }
 

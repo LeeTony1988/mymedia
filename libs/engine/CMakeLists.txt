@@ -7,7 +7,7 @@ add_library(mymedia_engine_internal STATIC
     src/video_decoder.cpp
     src/audio_decoder.cpp
     src/codec.cpp
-    src/resource_governor.cpp
+    src/resource_monitor.cpp
     src/decode_scheduler.cpp
     src/thread_manager.cpp
     src/demux_elastic_group.cpp

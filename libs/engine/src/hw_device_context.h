@@ -85,7 +85,7 @@ public:
     static void recordReadback(std::chrono::steady_clock::duration elapsed);
 
     static std::optional<uint64_t> adapterLuid(void* device) noexcept;
-    double lockWaitP95Ms(std::chrono::steady_clock::time_point since = {}) const noexcept;
+    double lockWaitP95Ms() const noexcept;
     double lockHoldP95Ms() const noexcept;
     void retainSlotLease() noexcept { ++m_outstandingLeases; }
     void releaseSlotLease() noexcept { --m_outstandingLeases; }

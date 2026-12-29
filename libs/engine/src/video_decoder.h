@@ -19,6 +19,8 @@ public:
                       HwDeviceContextPtr hwDevice = {}, HwDecodePreference preference = HwDecodePreference::Disabled,
                       GpuInteropMode interop = GpuInteropMode::GpuCopy, std::optional<uint64_t> adapterLuid = {},
                       bool enableSharedP010 = true);
+    base::Status reopenSoftware(CodecInput input, int threadCount);
+    int threadCount() const noexcept;
     void setDecodeTier(DecodeTier tier);
     // Drain receiveFrame() after each packet. A null packet starts end-of-stream draining.
     base::Status sendPacket(const AVPacket* packet);

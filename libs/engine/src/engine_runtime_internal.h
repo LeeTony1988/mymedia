@@ -2,6 +2,7 @@
 #define MYMEDIA_ENGINE_ENGINE_RUNTIME_INTERNAL_H
 
 #include <mymedia/engine/engine_runtime.h>
+#include <mymedia/engine/playback_session.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -17,7 +18,7 @@
 #include "demux_elastic_group.h"
 #include "hw_device_context.h"
 #include <mymedia/engine/audio_router.h>
-#include "resource_governor.h"
+#include "resource_monitor.h"
 
 namespace mymedia::engine
 {
@@ -61,7 +62,7 @@ struct EngineRuntimeInternal
           m_decodeScheduler{m_threads, config.hwDecodeWorkers, config.swDecodeWorkers},
           m_legacyAudio{m_threads},
           m_closeDispatcher{m_threads},
-          m_resourceGovernor{config.softMemoryBudgetBytes, config.hardMemoryBudgetBytes},
+          m_resourceMonitor{config.softMemoryBudgetBytes, config.hardMemoryBudgetBytes},
           m_hwDevice{std::make_shared<HwDeviceContext>(config.maxHwDecodeSessions)},
           m_audioRouter{std::make_unique<AudioRouter>()}
     {
@@ -70,6 +71,7 @@ struct EngineRuntimeInternal
     static constexpr std::size_t kControlLanes{2U};
     static bool inCallback() noexcept;
     EngineRuntimeConfig m_config{};
+    std::mutex m_admissionMutex{};
     mutable std::mutex m_mutex{};
     bool m_shutdown{false};
     std::vector<std::weak_ptr<PlaybackSession>> m_sessions{};
@@ -80,18 +82,13 @@ struct EngineRuntimeInternal
     // Never queue teardown behind a potentially blocking legacy audio call.
     RuntimeDispatcher m_legacyAudio;
     RuntimeDispatcher m_closeDispatcher;
-    ResourceGovernor m_resourceGovernor;
+    ResourceMonitor m_resourceMonitor;
     HwDeviceContextPtr m_hwDevice{};
     std::unique_ptr<AudioRouter> m_audioRouter{};
-    std::atomic<std::size_t> m_activeSessions{0};
-    std::atomic<uint64_t> m_nextSessionId{1U};
-    static constexpr std::chrono::milliseconds kGovernanceInterval{100};
-    ResourceMetrics sampleResources(std::chrono::steady_clock::time_point now);
-    std::mutex m_resourceSampleMutex{};
-    std::chrono::steady_clock::time_point m_nextResourceSample{};
-    ResourceMetrics m_resourceSample{};
-    uint64_t m_lastUnderruns{};
-    uint64_t m_lastCallbacks{};
+    std::atomic<std::size_t> m_visiblePlayingSessions{0U};
+    std::vector<std::shared_ptr<PlaybackSession>> sessionSnapshot();
+    void applyMemoryPressure(MemoryPressureLevel pressure);
+    void broadcastBudgetUpdate(const PlaybackSession::Impl* owner);
 };
 } // namespace mymedia::engine
 

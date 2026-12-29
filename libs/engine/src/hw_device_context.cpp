@@ -184,9 +184,9 @@ void HwDeviceContext::unlockDevice() noexcept
     m_deviceMutex.unlock();
 }
 
-double HwDeviceContext::lockWaitP95Ms(std::chrono::steady_clock::time_point since) const noexcept
+double HwDeviceContext::lockWaitP95Ms() const noexcept
 {
-    return m_waitSamples.p95Ms(since);
+    return m_waitSamples.p95Ms();
 }
 double HwDeviceContext::lockHoldP95Ms() const noexcept { return m_holdP95.load(std::memory_order_relaxed); }
 
