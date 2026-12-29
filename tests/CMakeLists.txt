@@ -15,7 +15,7 @@ add_library(mymedia_tests_whitebox OBJECT
     libs/engine/case_media_clock.cpp
     libs/engine/case_demux_decode.cpp
     libs/engine/case_decode_scheduler.cpp
-    libs/engine/case_resource_governor.cpp
+    libs/engine/case_resource_monitor.cpp
     integration/case_m0_smoke.cpp)
 target_include_directories(mymedia_tests_whitebox PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(mymedia_tests_whitebox PRIVATE
@@ -101,6 +101,7 @@ set(_test_sources_with_definitions
     ${_stage_b_sources}
     libs/engine/case_demux_elastic_group.cpp
     libs/engine/case_demux_decode.cpp
+    libs/engine/case_resource_monitor.cpp
     libs/engine/case_epoch_fence.cpp
     integration/case_multistream_headless.cpp
     integration/case_player.cpp

@@ -17,6 +17,7 @@ using namespace mymedia::engine;
 using namespace std::chrono_literals;
 constexpr std::size_t kRouteCount{16};
 constexpr uint32_t kHardwareBudget{8};
+constexpr uint32_t kHandoffSlots{1U};
 constexpr std::size_t kThreadLimit{28};
 constexpr uint64_t kWorkingSetLimit{static_cast<uint64_t>(1.2 * 1024 * mymedia::base::kBytesPerMiB)};
 constexpr uint64_t kPriorSuiteFootprint{350ULL * mymedia::base::kBytesPerMiB};
@@ -123,6 +124,9 @@ TEST(StageBStressTest, SixteenRoutesHwBudgetAndAudioRouterSteadyStress)
     const stage_b::Clock::time_point start{stage_b::Clock::now()};
     stage_b::playFor(kHalfWindow, tick);
     const std::array<unsigned, kRouteCount> middle{presented};
+    ASSERT_EQ(routes.front()->hwDecodeTelemetry().state, HwDecodeState::HwActive);
+    ASSERT_EQ(routes.back()->hwDecodeTelemetry().state, HwDecodeState::SwFallbackActive);
+    ASSERT_EQ(runtime.stats().activeHwSessions, kHardwareBudget);
     routes.front()->setPriority(DecodePriority::Normal);
     routes.front()->setAudioAudible(false);
     routes.back()->setPriority(DecodePriority::High);
@@ -143,19 +147,17 @@ TEST(StageBStressTest, SixteenRoutesHwBudgetAndAudioRouterSteadyStress)
         std::cout << " " << middle[index] << "/" << presented[index] - middle[index];
         if (middle[index] && presented[index] > middle[index])
             ++progressed;
-        if (hw.hwFramesDecoded && gpu[index])
-            ++hardware;
-        if (hw.swFramesDecoded)
-            ++software;
         EXPECT_TRUE(route->status().ok()) << route->status().message;
         EXPECT_EQ(route->state(), PlayerState::Playing);
-        if (index < kHardwareBudget)
+        if (hw.state == HwDecodeState::HwActive)
         {
-            EXPECT_EQ(hw.state, HwDecodeState::HwActive) << hw.fallbackReason;
+            ++hardware;
+            EXPECT_GT(hw.hwFramesDecoded, 0U);
             EXPECT_GT(gpu[index], 0U);
         }
         else
         {
+            ++software;
             EXPECT_EQ(hw.state, HwDecodeState::SwFallbackActive);
             EXPECT_GT(hw.swFramesDecoded, 0U);
             EXPECT_GT(hw.rejectedOverCapacity, 0U);
@@ -168,10 +170,14 @@ TEST(StageBStressTest, SixteenRoutesHwBudgetAndAudioRouterSteadyStress)
               << " callbacks=" << end.callbackCount - warm.callbackCount << " p99_us=" << end.callbackDurationP99Us
               << " warmUnderruns=" << warm.underrunCount << " steadyUnderruns=" << end.underrunCount - warm.underrunCount
               << " focusAudioFrames=" << focus.decodedAudioFrames << " audible=" << end.audibleTrackCount << std::endl;
+    EXPECT_EQ(routes.back()->hwDecodeTelemetry().state, HwDecodeState::HwActive);
+    EXPECT_GT(gpu.back(), 0U);
     EXPECT_EQ(progressed, kRouteCount);
     EXPECT_EQ(hardware, kHardwareBudget);
     EXPECT_EQ(software, kRouteCount - kHardwareBudget);
-    EXPECT_EQ(minHw, kHardwareBudget);
+    // One slot can be free until the focused decoder reaches its next IDR.
+    EXPECT_GE(minHw, kHardwareBudget - kHandoffSlots);
+    EXPECT_EQ(runtime.stats().activeHwSessions, kHardwareBudget);
     EXPECT_EQ(maxHw, kHardwareBudget);
     EXPECT_EQ(focus.audioState, AudioActivationState::Active);
     EXPECT_GT(focus.decodedAudioFrames, 0U);

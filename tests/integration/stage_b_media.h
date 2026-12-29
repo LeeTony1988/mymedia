@@ -73,7 +73,6 @@ inline const std::string& samplePath()
 template<std::size_t N>
 void openRoutes(mymedia::engine::EngineRuntime& runtime, std::array<Session, N>& routes)
 {
-    // Create the entire group before opening so the governor sees the intended route count.
     for (Session& route : routes)
     {
         route = runtime.createSession();

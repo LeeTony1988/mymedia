@@ -390,9 +390,7 @@ TEST(DecodeSchedulerTest, AudioProgressesWhileHardwareQueueIsBlockedAndWaitIsSam
     resume.set_value();
     ASSERT_EQ(hwDone.get_future().wait_for(kCompletionWaitTimeout), std::future_status::ready);
     EXPECT_GE(scheduler.hwQueueWaitP95Ms(), kCloseWaitMinimum.count());
-    const Clock::time_point nextSample{Clock::now()};
-    EXPECT_DOUBLE_EQ(scheduler.stats(nextSample).hwQueueWaitP95Ms, 0.0);
-    EXPECT_GE(scheduler.hwQueueWaitP95Ms(), kCloseWaitMinimum.count());
+    EXPECT_DOUBLE_EQ(scheduler.stats().hwQueueWaitP95Ms, scheduler.hwQueueWaitP95Ms());
 }
 
 TEST(DecodeSchedulerTest, HardwareAndSoftwareDomainsArePhysicallyIsolated)

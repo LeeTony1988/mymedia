@@ -8,7 +8,6 @@ BoundedPacketQueueTest.*
 LogAndStatusTest.*
 MediaClockTest.*
 DecodeSchedulerTest.*
-ResourceGovernorTest.*
 DemuxDecodeTest.*
 VideoConverterTest.*
 EpochFenceTest.*
@@ -34,3 +33,4 @@ ProtocolParsersTest.*
 StageCLiveFanoutTest.*
 ThreadManagerTest.*
 DemuxElasticGroupTest.*
+ResourceMonitorTest.*

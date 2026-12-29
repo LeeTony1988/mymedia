@@ -346,6 +346,7 @@ TEST_F(DemuxDecodeTest, SparseTwoSecondGopRecoversFromKeyFrameOnlyWhilePacketsAr
     constexpr std::chrono::seconds kRecoveryLimit{8};
     constexpr std::chrono::milliseconds kStableWindow{300};
     constexpr double kGopSeconds{2.0};
+    constexpr uint64_t kKeysThroughRelease{2U};
     constexpr char kVideoInput[]{" -nostdin -v error -f lavfi -i testsrc2=size=320x192:rate=30:duration=11"
                                  " -c:v libx264 -preset ultrafast -g 60 -bf 0 -sc_threshold 0 "};
     const mymedia::tests::ScopedTestFile fileGuard{"demux-seek.long-gop.mp4"};
@@ -382,9 +383,7 @@ TEST_F(DemuxDecodeTest, SparseTwoSecondGopRecoversFromKeyFrameOnlyWhilePacketsAr
     const Clock::time_point start{Clock::now()};
     const auto releaseAt{start + std::chrono::duration<double>{kGopSeconds}};
     bool released{};
-    bool promoted{};
-    double peakDropLagMs{};
-    double peakDropEmptyMs{};
+    PlaybackSessionStats atRelease{};
     Clock::time_point recovered{};
     std::size_t index{};
     while (Clock::now() < releaseAt + kRecoveryLimit)
@@ -396,36 +395,34 @@ TEST_F(DemuxDecodeTest, SparseTwoSecondGopRecoversFromKeyFrameOnlyWhilePacketsAr
         session->pollDueFrame(std::chrono::duration<double>{now.time_since_epoch()}.count());
         if (!released && now >= releaseAt)
         {
-            ASSERT_EQ(session->stats().decodeTier, DecodeTier::KeyFrameOnly);
+            atRelease = session->stats();
+            ASSERT_EQ(atRelease.decodeTier, DecodeTier::KeyFrameOnly);
             session->setDecodeTierPolicy(DecodeTierPolicy::Auto);
             released = true;
         }
         const DecodeTier tier{session->stats().decodeTier};
-        if (tier == DecodeTier::DropNonRef)
+        if (released)
         {
-            promoted = true;
-            peakDropLagMs = std::max(peakDropLagMs, session->stats().clockLagMs);
-            peakDropEmptyMs = std::max(peakDropEmptyMs, session->stats().ringEmptyMs);
-        }
-        if (tier == DecodeTier::Full)
-        {
+            ASSERT_EQ(tier, DecodeTier::Full);
             if (recovered == Clock::time_point{})
                 recovered = now;
-            if (now - recovered >= kStableWindow)
+            const PlaybackSessionStats progress{session->stats()};
+            if (now - recovered >= kStableWindow && progress.decodedVideoFrames > atRelease.decodedVideoFrames
+                && progress.presentedVideoFrames > std::max(kKeysThroughRelease, atRelease.decodedVideoFrames))
                 break;
         }
         else
             recovered = {};
         std::this_thread::sleep_for(kPollInterval);
     }
-    std::cout << "[SparseGop] peakDropLagMs=" << peakDropLagMs << " peakDropEmptyMs=" << peakDropEmptyMs
-              << " presented=" << session->stats().presentedVideoFrames
-              << " elapsedSec=" << std::chrono::duration<double>{Clock::now() - releaseAt}.count() << std::endl;
-    EXPECT_TRUE(promoted);
+    EXPECT_TRUE(released);
     EXPECT_EQ(session->stats().decodeTier, DecodeTier::Full);
     ASSERT_NE(recovered, Clock::time_point{});
     EXPECT_GE(Clock::now() - recovered, kStableWindow);
-    EXPECT_GT(session->stats().presentedVideoFrames, 1U);
+    const PlaybackSessionStats after{session->stats()};
+    EXPECT_GT(after.decodedVideoFrames, atRelease.decodedVideoFrames);
+    EXPECT_GT(after.presentedVideoFrames, atRelease.presentedVideoFrames);
+    EXPECT_GT(after.presentedVideoFrames, std::max(kKeysThroughRelease, atRelease.decodedVideoFrames));
 }
 
 TEST_F(DemuxDecodeTest, VisibleMutedAudioFileParksUntilAudible)

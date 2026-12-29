@@ -1260,7 +1260,7 @@ TEST_F(EpochFenceTest, ReplayRestartsSameSessionAndResetsCycleOnly)
     ASSERT_TRUE(session->replay().ok());
     const PlaybackSessionStats after{session->stats()};
     EXPECT_EQ(after.streamEpoch, before.streamEpoch + 1U);
-    EXPECT_EQ(after.decodeTier, DecodeTier::Full);
+    EXPECT_EQ(after.decodeTier, DecodeTier::KeyFrameOnly);
     EXPECT_EQ(after.cyclePresentedVideoFrames, 0U);
     EXPECT_EQ(after.presentedVideoFrames, before.presentedVideoFrames);
     EXPECT_EQ(after.decodedVideoFrames, before.decodedVideoFrames + after.cycleDecodedVideoFrames);
