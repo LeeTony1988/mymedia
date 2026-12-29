@@ -7,7 +7,7 @@ struct AppConfig
 {
     static constexpr float kMinVolume{0.0F};
     static constexpr float kDefaultVolume{1.0F};
-    static constexpr float kMaxVolume{4.0F};
+    static constexpr float kMaxVolume{1.0F};
     static constexpr int kMinLoopMode{0};
     static constexpr int kMaxLoopMode{2};
     static constexpr QSize kDefaultWindowSize{1280, 720};
@@ -15,7 +15,7 @@ struct AppConfig
 
     QString language{};
     QString fontFamily{};
-    float volume{kDefaultVolume};
+    double volume{kDefaultVolume};
     bool muted{false};
     int loopMode{kMinLoopMode};
     QSize windowSize{kDefaultWindowSize};

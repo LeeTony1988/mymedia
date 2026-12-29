@@ -194,6 +194,11 @@ Popup {
                         value: panel.current.gain
                         onMoved: panel.controller.setPaneGain(panel.controller.focusPane, gain.value)
                     }
+                    Action {
+                        text: qsTr("Boost (+6 dB)")
+                        activeHighlight: panel.current.gainBoost
+                        onClicked: panel.controller.setPaneGainBoost(panel.controller.focusPane, !panel.current.gainBoost)
+                    }
                 }
                 SegmentBar {
                     Layout.fillWidth: true

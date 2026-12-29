@@ -104,6 +104,10 @@
         <translation>增益</translation>
     </message>
     <message>
+        <source>Boost (+6 dB)</source>
+        <translation>增强（+6 dB）</translation>
+    </message>
+    <message>
         <source>Decode and degradation policy</source>
         <translation>解码与降级策略</translation>
     </message>
@@ -347,8 +351,16 @@
         <translation>帧率：解码 %1 fps | 渲染 %2 fps | 丢帧 %3</translation>
     </message>
     <message>
-        <source>Buffer: Packets %1 (%2 KiB) | Audio: %3 (Gain %4%)</source>
-        <translation>缓冲：%1 个包（%2 KiB）| 音频：%3（增益 %4%）</translation>
+        <source>Buffer: Packets %1 (%2 KiB) | Audio: %3 (Gain %4%, Boost %5)</source>
+        <translation>缓冲：%1 个包（%2 KiB）| 音频：%3（增益 %4%，增强 %5）</translation>
+    </message>
+    <message>
+        <source>On</source>
+        <translation>开</translation>
+    </message>
+    <message>
+        <source>Off</source>
+        <translation>关</translation>
     </message>
     <message>
         <source>Clock: %1 | Epoch %2</source>

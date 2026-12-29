@@ -216,7 +216,7 @@ flowchart TB
 - `kMetricsRefreshIntervalMs = 250`（OSD 与焦点进度刷新间隔）
 - `kSeekPreviewThrottleMs = 50`（进度条拖拽 `KeyFrame` 预览节流）
 - `kRecentUrlsMaxCount = 12`（近期网络流 URL 快捷复选上限）
-- `kMaxTrackGain = 4.0`
+- `kMaxTrackGain = 1.0`
 
 #### QML 属性（`Q_PROPERTY`）
 - **布局与焦点**：

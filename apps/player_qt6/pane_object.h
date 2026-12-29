@@ -1,6 +1,7 @@
 #ifndef MYMEDIA_PLAYER_QT6_PANE_OBJECT_H
 #define MYMEDIA_PLAYER_QT6_PANE_OBJECT_H
 #include "player_keys.h"
+#include "app_config_store.h"
 #include <QtQml/qqmlregistration.h>
 #include <QObject>
 #include <QString>
@@ -28,6 +29,7 @@ class PaneObject final : public QObject
     Q_PROPERTY(bool muted READ muted NOTIFY audioChanged)
     Q_PROPERTY(bool solo READ solo NOTIFY audioChanged)
     Q_PROPERTY(double gain READ gain NOTIFY audioChanged)
+    Q_PROPERTY(bool gainBoost READ gainBoost NOTIFY audioChanged)
     Q_PROPERTY(bool visibleInGrid READ visibleInGrid NOTIFY stateChanged)
     Q_PROPERTY(int hwDecodePreference READ hwDecodePreference NOTIFY policyChanged)
     Q_PROPERTY(int decodeTierPolicy READ decodeTierPolicy NOTIFY policyChanged)
@@ -56,6 +58,7 @@ public:
     bool muted() const noexcept;
     bool solo() const noexcept;
     double gain() const noexcept;
+    bool gainBoost() const noexcept;
     bool visibleInGrid() const noexcept;
     int hwDecodePreference() const noexcept;
     int decodeTierPolicy() const noexcept;
@@ -75,6 +78,7 @@ private:
     void setMuted(bool value);
     void setSolo(bool value);
     void setGain(double value);
+    void setGainBoost(bool value);
     void setHwDecodePreference(int value);
     void setDecodeTierPolicy(int value);
 signals:
@@ -102,7 +106,8 @@ private:
     double m_durationSec{0.0};
     bool m_muted{false};
     bool m_solo{false};
-    double m_gain{1.0};
+    double m_gain{AppConfig::kDefaultVolume};
+    bool m_gainBoost{false};
     bool m_visibleInGrid{false};
     int m_hwDecodePreference{0};
     int m_decodeTierPolicy{0};

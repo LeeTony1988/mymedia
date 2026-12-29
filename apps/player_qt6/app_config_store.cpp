@@ -24,7 +24,9 @@ AppConfig sanitized(AppConfig config)
 {
     if (config.language != "zh_CN" && config.language != "zh" && config.language != "en" && config.language != "en_US")
         config.language.clear();
-    config.volume = std::isfinite(config.volume) ? std::clamp(config.volume, AppConfig::kMinVolume, AppConfig::kMaxVolume) : AppConfig::kDefaultVolume;
+    config.volume = std::isfinite(config.volume)
+        ? std::clamp<double>(config.volume, AppConfig::kMinVolume, AppConfig::kMaxVolume)
+        : AppConfig::kDefaultVolume;
     config.loopMode = std::clamp(config.loopMode, AppConfig::kMinLoopMode, AppConfig::kMaxLoopMode);
     config.windowSize = config.windowSize.expandedTo(AppConfig::kMinimumWindowSize);
     config.playlist.removeIf([](const QString& path) { return path.trimmed().isEmpty(); });
@@ -54,7 +56,7 @@ AppConfig AppConfigStore::load() const
     AppConfig config{};
     config.language = object.value(kLanguageKey).toString();
     config.fontFamily = object.value(kFontFamilyKey).toString();
-    config.volume = static_cast<float>(object.value(kVolumeKey).toDouble(config.volume));
+    config.volume = object.value(kVolumeKey).toDouble(config.volume);
     config.muted = object.value(kMutedKey).toBool(config.muted);
     config.loopMode = object.value(kLoopModeKey).toInt(config.loopMode);
     config.windowSize = {object.value(kWidthKey).toInt(config.windowSize.width()), object.value(kHeightKey).toInt(config.windowSize.height())};

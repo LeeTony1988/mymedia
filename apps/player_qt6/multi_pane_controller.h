@@ -179,6 +179,7 @@ public:
     Q_INVOKABLE void setPaneMuted(int index, bool muted);
     Q_INVOKABLE void setPaneSolo(int index, bool solo);
     Q_INVOKABLE void setPaneGain(int index, double gain);
+    Q_INVOKABLE void setPaneGainBoost(int index, bool enabled);
     Q_INVOKABLE void toggleMute();
     Q_INVOKABLE void adjustVolume(double delta);
     Q_INVOKABLE void playAllPanes();
@@ -231,10 +232,11 @@ private:
         double m_renderFps{};
         bool m_visible{false};
         bool m_paused{false};
-        bool m_pauseRequested{false};
+        bool m_desiredPaused{false};
         bool m_muted{false};
         bool m_solo{false};
-        float m_gain{AppConfig::kDefaultVolume};
+        double m_gain{AppConfig::kDefaultVolume};
+        bool m_gainBoost{false};
         mymedia::engine::AudioTrackId m_audioTrack{mymedia::engine::kInvalidAudioTrackId};
         PaneObject* m_object{};
         QString m_path{};
@@ -242,34 +244,42 @@ private:
         std::shared_ptr<std::atomic<bool>> m_cancelFlag{};
         std::shared_ptr<PaneObserver> m_observer{};
         uint64_t m_sessionGeneration{};
-        std::optional<mymedia::engine::StreamEpoch> m_replayPending{};
+        mymedia::engine::StreamEpoch m_expectedEpoch{mymedia::engine::kInvalidEpoch};
         int m_hwPreference{};
         int m_decodeTierPolicy{};
     };
     void refreshMetrics();
+    void changeFocus(int index);
+    void setPaneActive(Pane& pane, bool active);
+    void seekPane(Pane& pane, double seconds, mymedia::engine::SeekMode mode);
     void sampleRuntimeStats();
     void updateScheduling(int index);
     void savePausedFrame(Pane& pane);
     void restorePausedFrame(Pane& pane);
     void refreshOsd();
     bool refreshMedia(Pane& pane);
-    void releasePane(int index, bool stopped);
+    void releasePane(int index, bool stopped, bool batch = false);
     void tickPane(int index, double steadyNowSec);
     void applyVisibility();
+    using AudioTargets = std::array<bool, kMaxMultiPanes>;
+    AudioTargets audioTargets() const;
     void syncAudioTracks();
-    std::unique_ptr<mymedia::engine::EngineRuntime> m_runtime{};
+    std::shared_ptr<mymedia::engine::EngineRuntime> m_runtime{};
     std::unique_ptr<mymedia::audio_sdl::SdlAudioDevice> m_audioDevice{};
     mymedia::engine::EngineRuntimeStats m_runtimeStats{};
     mymedia::engine::AudioRouterStats m_audioStats{};
     VsyncScheduler* m_scheduler{};
     void queuePaneEvent(int index, uint64_t generation, const mymedia::engine::PlayerEvent& event) noexcept;
-    void finishAsyncOpen(int index, uint64_t requestId, const mymedia::base::Status& status, std::shared_ptr<mymedia::engine::IMediaSource> source);
+    void finishAsyncOpen(int index, uint64_t requestId, const mymedia::base::Status& status,
+                         std::shared_ptr<mymedia::engine::PlaybackSession> session,
+                         const mymedia::engine::SourceCapabilities& capabilities = {});
     std::array<Pane, kMaxMultiPanes> m_panes{};
     int m_layoutCount{1};
     int m_focusPane{0};
     int m_zoomedPane{-1};
     int m_audioMixMode{0};
     bool m_shutdown{false};
+    bool m_windowSuspended{false};
     std::shared_ptr<mymedia::engine::SourceManager> m_ffmpegSourceManager{};
 #if MYMEDIA_HAS_PROTOCOL
     std::shared_ptr<mymedia::engine::SourceManager> m_protocolSourceManager{};

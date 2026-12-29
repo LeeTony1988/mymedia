@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -46,8 +47,11 @@ public:
     ~VideoItem() override;
     void onVideoFrame(mymedia::engine::VideoFrame frame) override;
     void submitGpuFrame(const mymedia::engine::GpuVideoFrame& frame);
+    using CpuFrameRecycler = std::function<void(std::shared_ptr<void>)>;
+    void setCpuFrameRecycler(CpuFrameRecycler recycler);
     Q_INVOKABLE void setPaneActive(bool active);
     Q_INVOKABLE void setPausedSnapshot(bool paused);
+    void preparePausedSeekFrame();
     PausedFrame pausedFrame() const;
     void restorePausedFrame(const PausedFrame& saved);
     PendingCapture takePendingCapture();
@@ -86,9 +90,11 @@ private:
     static void recordTiming(TimingKind kind, const QElapsedTimer& timer);
     mutable std::mutex m_mutex{};
     mymedia::engine::VideoFrame m_pendingFrame{};
+    CpuFrameRecycler m_recycleCpuFrame{};
     std::shared_ptr<SnapshotSlot> m_slot{};
     bool m_paneActive{true};
     bool m_paused{false};
+    bool m_acceptPausedSeekFrame{false};
     bool m_snapshotPendingReset{false};
     bool m_gpuZeroCopyActive{false};
     quint64 m_revision{};

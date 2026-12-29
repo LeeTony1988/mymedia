@@ -67,6 +67,7 @@ constexpr int kUniformBinding{0};
 constexpr int kTextureBindingBase{1};
 constexpr int kVertexCount{4};
 constexpr int kCoordinates{2};
+constexpr float kClearDepth{1.0F};
 constexpr int kVertexStride{kCoordinates * sizeof(float)};
 constexpr float kVertices[kVertexCount][kCoordinates]{{0, 0}, {1, 0}, {0, 1}, {1, 1}};
 
@@ -652,7 +653,7 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
     QRhiCommandBuffer::BeginPassFlags flags{};
     if (capture)
         flags |= QRhiCommandBuffer::ExternalContent;
-    cb->beginPass(renderTarget(), Qt::black, {1.0F, 0}, updates, flags);
+    cb->beginPass(renderTarget(), Qt::black, {kClearDepth, 0}, updates, flags);
 #if defined(Q_OS_WIN)
     if (capture)
     {
@@ -732,12 +733,13 @@ void VideoItem::onVideoFrame(VideoFrame frame)
     bool notifyGpuState{};
     {
         std::lock_guard lock{m_mutex};
-        // An empty paused delegate may receive one seek landing frame.
-        if (!m_paneActive || (m_paused && (m_slot || m_pendingFrame.valid())))
+        if (!m_paneActive || (m_paused && !m_acceptPausedSeekFrame && (m_slot || m_pendingFrame.valid())))
             return;
+        const bool replaceSnapshot{std::exchange(m_acceptPausedSeekFrame, false)};
         if (frame.gpuFrame.valid())
         {
-            if (!m_slot || (m_snapshotPendingReset && !m_paused))
+            // A previous snapshot may still be in flight on the render thread.
+            if (!m_slot || replaceSnapshot || (m_snapshotPendingReset && !m_paused))
                 m_slot = std::make_shared<SnapshotSlot>();
             m_snapshotPendingReset = false;
             notifyGpuState = !m_pendingFrame.gpuFrame.frameLease;
@@ -782,10 +784,17 @@ void VideoItem::submitGpuFrame(const GpuVideoFrame& frame)
     onVideoFrame(std::move(next));
 }
 
+void VideoItem::setCpuFrameRecycler(CpuFrameRecycler recycler)
+{
+    m_recycleCpuFrame = std::move(recycler);
+}
+
 void VideoItem::setPaneActive(bool active)
 {
     {
         std::lock_guard lock{m_mutex};
+        if (m_paneActive == active)
+            return;
         m_paneActive = active;
         if (active)
             return;
@@ -800,11 +809,20 @@ void VideoItem::setPausedSnapshot(bool paused)
         if (m_paused == paused)
             return;
         m_paused = paused;
+        m_acceptPausedSeekFrame = false;
         if (!paused)
             m_snapshotPendingReset = true;
         ++m_revision;
     }
     publishFrame();
+}
+
+void VideoItem::preparePausedSeekFrame()
+{
+    std::lock_guard lock{m_mutex};
+    // Leave the previous image on screen until the controller delivers the
+    // matching epoch. It can no longer be saved as the current paused frame.
+    m_acceptPausedSeekFrame = m_paused;
 }
 
 VideoItem::PausedFrame VideoItem::completedSnapshot(const std::shared_ptr<SnapshotSlot>& slot)
@@ -820,7 +838,7 @@ VideoItem::PausedFrame VideoItem::completedSnapshot(const std::shared_ptr<Snapsh
 VideoItem::PausedFrame VideoItem::pausedFrame() const
 {
     std::lock_guard lock{m_mutex};
-    if (!m_paused)
+    if (!m_paused || m_acceptPausedSeekFrame)
         return {};
     if (m_slot)
         return completedSnapshot(m_slot);
@@ -836,7 +854,7 @@ void VideoItem::restorePausedFrame(const PausedFrame& saved)
         return;
     {
         std::lock_guard lock{m_mutex};
-        if (!m_paused || !m_paneActive || m_pendingFrame.gpuFrame.frameLease)
+        if (!m_paused || m_acceptPausedSeekFrame || !m_paneActive || m_pendingFrame.gpuFrame.frameLease)
             return;
         m_pendingFrame = ready.frame;
         m_slot = ready.slot;
@@ -850,7 +868,7 @@ VideoItem::PendingCapture VideoItem::takePendingCapture()
     PendingCapture capture{};
     {
         std::lock_guard lock{m_mutex};
-        if (!m_paused || !m_slot)
+        if (!m_paused || m_acceptPausedSeekFrame || !m_slot)
             return {};
         // If synchronize already ran, only the slot follows the in-flight render.
         capture = {std::exchange(m_pendingFrame, {}), std::exchange(m_slot, {})};
@@ -868,7 +886,7 @@ void VideoItem::resumeCapture(PendingCapture& capture)
         return;
     {
         std::lock_guard lock{m_mutex};
-        if (!m_paused || !m_paneActive)
+        if (!m_paused || m_acceptPausedSeekFrame || !m_paneActive)
             return;
         m_pendingFrame = std::move(capture.publication);
         m_slot = std::move(capture.slot);
@@ -909,6 +927,10 @@ void VideoItem::clear()
         gpuStateWasActive = std::exchange(m_gpuZeroCopyActive, false) || previous.gpuFrame.frameLease != nullptr;
         ++m_revision;
     }
+    // Clearing a layout can release many large FFmpeg buffers at once.
+    // Only CPU owners go to Control. Native leases follow the swap fence.
+    if (previous.owner && m_recycleCpuFrame)
+        m_recycleCpuFrame(std::move(previous.owner));
     if (gpuStateWasActive)
         emit gpuStateChanged();
     publishFrame();

@@ -108,6 +108,10 @@ double PaneObject::gain() const noexcept
 {
     return m_gain;
 }
+bool PaneObject::gainBoost() const noexcept
+{
+    return m_gainBoost;
+}
 bool PaneObject::visibleInGrid() const noexcept
 {
     return m_visibleInGrid;
@@ -219,6 +223,13 @@ void PaneObject::setGain(double value)
     if (m_gain == value)
         return;
     m_gain = value;
+    emit audioChanged();
+}
+void PaneObject::setGainBoost(bool value)
+{
+    if (m_gainBoost == value)
+        return;
+    m_gainBoost = value;
     emit audioChanged();
 }
 void PaneObject::setHwDecodePreference(int value)

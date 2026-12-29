@@ -42,6 +42,13 @@ constexpr int kSecondsPerMinute{60};
 constexpr int kClockDigits{2};
 constexpr int kRatePrecision{1};
 constexpr double kMillisecondsPerSecond{1000.0};
+constexpr double kNeutralGain{1.0};
+constexpr double kGainBoostMultiplier{2.0};
+
+double effectiveGain(double gain, bool boosted) noexcept
+{
+    return gain * (boosted ? kGainBoostMultiplier : kNeutralGain);
+}
 
 bool networkUrl(const QString& path)
 {
@@ -100,13 +107,17 @@ mymedia::engine::DecodeTierPolicy engineTierPolicy(int value)
 
 struct MultiPaneController::PaneObserver final : mymedia::engine::IPlayerObserver
 {
-    MultiPaneController* m_owner{};
+    std::weak_ptr<QObject> m_queue{};
+    QPointer<MultiPaneController> m_owner{};
     int m_index{};
     uint64_t m_generation{};
     void onEvent(const mymedia::engine::PlayerEvent& event) noexcept override
     {
-        if (m_owner)
-            m_owner->queuePaneEvent(m_index, m_generation, event);
+        if (const std::shared_ptr<QObject> target{m_queue.lock()})
+            QMetaObject::invokeMethod(target.get(), [owner = m_owner, index = m_index, generation = m_generation, event] {
+                if (owner)
+                    owner->queuePaneEvent(index, generation, event);
+            }, Qt::QueuedConnection);
     }
 };
 
@@ -126,6 +137,17 @@ MultiPaneController::MultiPaneController(AppConfigStore* store, I18nManager* i18
 #endif
     m_metricsTimer.setInterval(kMetricsRefreshIntervalMs);
     connect(&m_metricsTimer, &QTimer::timeout, this, &MultiPaneController::refreshMetrics);
+    connect(m_scheduler, &VsyncScheduler::windowSuspendedChanged, this, [this](bool suspended) {
+        if (m_shutdown)
+            return;
+        m_windowSuspended = suspended;
+        for (Pane& pane : m_panes)
+        {
+            if (!pane.m_visible)
+                continue;
+            setPaneActive(pane, !suspended);
+        }
+    });
     const AppConfig config{m_store ? m_store->load() : AppConfig{}};
     m_loopMode = config.loopMode;
     m_windowWidth = config.windowSize.width();
@@ -163,7 +185,7 @@ MultiPaneController::MultiPaneController(AppConfigStore* store, I18nManager* i18
     runtimeConfig.maxStreams = std::max(mymedia::engine::kDefaultStreamCount, static_cast<std::size_t>(m_layoutCount));
     runtimeConfig.enableZeroCopy = host && host->isValid()
         && QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11;
-    m_runtime = std::make_unique<mymedia::engine::EngineRuntime>(runtimeConfig);
+    m_runtime = std::make_shared<mymedia::engine::EngineRuntime>(runtimeConfig);
     if (runtimeConfig.enableZeroCopy)
         m_runtime->configureHostD3D11Device(host->nativeDevice(), host->nativeContext(), host->adapterLuid());
     mymedia::base::Status status{m_runtime->attachAudioDevice(m_audioDevice.get())};
@@ -206,7 +228,7 @@ void MultiPaneController::setLayoutCount(int count)
     m_runtime->configureMaxStreams(std::max(mymedia::engine::kDefaultStreamCount, static_cast<std::size_t>(count)));
     m_zoomedPane = -1;
     if (m_focusPane < 0 || m_focusPane >= count)
-        setFocusPane(0);
+        changeFocus(0);
     applyVisibility();
     emit layoutCountChanged();
     emit zoomedPaneChanged();
@@ -216,6 +238,12 @@ void MultiPaneController::setFocusPane(int index)
 {
     if (index < 0 || index >= kMaxMultiPanes || (m_zoomedPane < 0 && index >= m_layoutCount) || m_focusPane == index)
         return;
+    changeFocus(index);
+    syncAudioTracks();
+}
+
+void MultiPaneController::changeFocus(int index)
+{
     const int previous{m_focusPane};
     m_dragPane = kNoPane;
     m_focusPane = index;
@@ -224,7 +252,6 @@ void MultiPaneController::setFocusPane(int index)
         m_panes[previous].m_session->setPriority(mymedia::engine::DecodePriority::Normal);
     if (m_panes[index].m_session)
         m_panes[index].m_session->setPriority(mymedia::engine::DecodePriority::High);
-    syncAudioTracks();
     emit focusPaneChanged();
     emit focusedPaneChanged();
 }
@@ -233,7 +260,8 @@ void MultiPaneController::toggleZoomPane(int index)
 {
     if (index < 0 || index >= kMaxMultiPanes)
         return;
-    setFocusPane(index);
+    if (m_focusPane != index && (m_zoomedPane >= 0 || index < m_layoutCount))
+        changeFocus(index);
     m_zoomedPane = m_zoomedPane == index ? -1 : index;
     applyVisibility();
     emit zoomedPaneChanged();
@@ -277,21 +305,62 @@ bool MultiPaneController::openPane(int index, const QString& path)
     pane.m_object->setOpening(true);
     pane.m_object->clearError();
     pane.m_object->setState(PlayerKeys::kOpening);
+    pane.m_observer = std::make_shared<PaneObserver>();
+    pane.m_observer->m_queue = m_openTarget;
+    pane.m_observer->m_owner = this;
+    pane.m_observer->m_index = index;
+    pane.m_observer->m_generation = ++pane.m_sessionGeneration;
+    const mymedia::engine::DecodePriority priority{index == m_focusPane
+        ? mymedia::engine::DecodePriority::High : mymedia::engine::DecodePriority::Normal};
     const bool accepted{m_runtime->submitAsyncOpen(cancelFlag,
         [queue = std::weak_ptr<QObject>{m_openTarget}, owner = QPointer<MultiPaneController>{this},
+         runtime = std::weak_ptr<mymedia::engine::EngineRuntime>{m_runtime}, observer = pane.m_observer,
+         priority, hw = engineHwPreference(pane.m_hwPreference), tier = engineTierPolicy(pane.m_decodeTierPolicy),
+         visible = pane.m_visible && !m_windowSuspended,
          index, requestId, url, sourceManager, cancelFlag] {
             std::shared_ptr<mymedia::engine::IMediaSource> source{};
-            const mymedia::base::Status status{sourceManager->acquireSource(url, source, {}, cancelFlag)};
+            mymedia::base::Status status{sourceManager->acquireSource(url, source, {}, cancelFlag)};
+            const std::shared_ptr<mymedia::engine::EngineRuntime> engine{runtime.lock()};
+            if (!engine || cancelFlag->load(std::memory_order_acquire))
+                return;
+            std::shared_ptr<mymedia::engine::PlaybackSession> session{};
+            mymedia::engine::SourceCapabilities capabilities{};
+            if (status.ok() && source)
+            {
+                capabilities = source->capabilities();
+                session = engine->createSession();
+                if (session)
+                {
+                    session->setPriority(priority);
+                    session->setHwDecodePreference(hw);
+                    session->setDecodeTierPolicy(tier);
+                    session->setVisible(visible);
+                    status = session->openWithSource(std::move(source), nullptr, observer);
+                }
+                else
+                {
+                    source->cancel();
+                    status = mymedia::base::Status::Error(mymedia::base::ErrorCode::Aborted, "Session allocation failed");
+                }
+            }
             const std::shared_ptr<QObject> target{queue.lock()};
             if (!target || cancelFlag->load(std::memory_order_acquire))
+            {
+                if (session)
+                    session->closeAsync();
                 return;
+            }
             const bool posted{QMetaObject::invokeMethod(target.get(),
-                [owner, index, requestId, status, source = std::move(source)]() mutable {
+                [owner, index, requestId, status, session, capabilities]() mutable {
                     if (owner)
-                        owner->finishAsyncOpen(index, requestId, status, std::move(source));
+                        owner->finishAsyncOpen(index, requestId, status, std::move(session), capabilities);
+                    else if (session)
+                        session->closeAsync();
                 }, Qt::QueuedConnection)};
             if (!posted)
             {
+                if (session)
+                    session->closeAsync();
                 cancelFlag->store(true, std::memory_order_release);
                 qWarning() << "Cannot post source open result for pane" << index;
             }
@@ -305,62 +374,41 @@ bool MultiPaneController::openPane(int index, const QString& path)
     return true;
 }
 
-void MultiPaneController::finishAsyncOpen(int index, uint64_t requestId, const mymedia::base::Status& status, std::shared_ptr<mymedia::engine::IMediaSource> source)
+void MultiPaneController::finishAsyncOpen(int index, uint64_t requestId, const mymedia::base::Status& status,
+                                           std::shared_ptr<mymedia::engine::PlaybackSession> session,
+                                           const mymedia::engine::SourceCapabilities& capabilities)
 {
-    if (index < 0 || index >= kMaxMultiPanes)
-        return;
-    Pane& pane{m_panes[static_cast<std::size_t>(index)]};
-    if (m_shutdown || requestId != pane.m_openRequestId || !pane.m_cancelFlag
-        || pane.m_cancelFlag->load(std::memory_order_acquire))
+    if (m_shutdown || !pane(index) || requestId != m_panes[index].m_openRequestId || !m_panes[index].m_cancelFlag
+        || m_panes[index].m_cancelFlag->load(std::memory_order_acquire))
     {
-        if (source)
-            source->cancel();
+        if (session)
+            session->closeAsync();
         return;
     }
+    Pane& pane{m_panes[index]};
     pane.m_cancelFlag.reset();
     const auto fail{[this, index, &pane](const std::string& message) {
-        ++pane.m_sessionGeneration;
-        if (pane.m_session)
-        {
-            pane.m_session->close();
-            {
-                std::lock_guard lock{m_sessionMutex};
-                pane.m_session.reset();
-            }
-            pane.m_observer.reset();
-            pane.m_audioTrack = kInvalidAudioTrackId;
-            syncAudioTracks();
-        }
-        pane.m_pauseRequested = false;
-        sampleRuntimeStats();
+        releasePane(index, true);
         pane.m_object->setError(displayUrl(QString::fromStdString(message)));
-        emit metricsChanged();
         if (index == m_focusPane && m_autoExit)
             emit autoExitRequested();
     }};
-    if (!status.ok() || !source)
+    if (!status.ok() || !session)
+    {
+        if (session)
+            session->closeAsync();
         return fail(status.message);
+    }
     {
         std::lock_guard lock{m_sessionMutex};
-        pane.m_session = m_runtime->createSession();
+        pane.m_session = std::move(session);
     }
-    if (!pane.m_session)
-    {
-        source->cancel();
-        return fail("Session allocation failed");
-    }
-    pane.m_capabilities = source->capabilities();
-    pane.m_observer = std::make_shared<PaneObserver>();
-    pane.m_observer->m_owner = this;
-    pane.m_observer->m_index = index;
-    pane.m_observer->m_generation = ++pane.m_sessionGeneration;
+    pane.m_capabilities = capabilities;
+    // Reconcile controls that may have changed while the worker was opening.
+    pane.m_session->setVisible(pane.m_visible && !m_windowSuspended);
     pane.m_session->setPriority(index == m_focusPane ? mymedia::engine::DecodePriority::High : mymedia::engine::DecodePriority::Normal);
     pane.m_session->setHwDecodePreference(engineHwPreference(pane.m_hwPreference));
     pane.m_session->setDecodeTierPolicy(engineTierPolicy(pane.m_decodeTierPolicy));
-    const mymedia::base::Status opened{pane.m_session->openWithSource(std::move(source), nullptr, pane.m_observer.get())};
-    if (!opened.ok())
-        return fail(opened.message);
-    pane.m_session->setVisible(pane.m_visible);
     // Route audio before starting the demux group, including muted audio-only clocks.
     refreshMedia(pane);
     syncAudioTracks();
@@ -373,9 +421,8 @@ void MultiPaneController::finishAsyncOpen(int index, uint64_t requestId, const m
     pane.m_object->setState(PlayerKeys::kPlaying);
     m_scheduler->registerPane(index, [this, index](double now) { tickPane(index, now); });
     updateScheduling(index);
-    if (pane.m_pauseRequested)
+    if (pane.m_desiredPaused)
         setPanePaused(index, true);
-    sampleRuntimeStats();
     emit metricsChanged();
 }
 
@@ -384,7 +431,7 @@ void MultiPaneController::closePane(int index)
     releasePane(index, false);
 }
 
-void MultiPaneController::releasePane(int index, bool stopped)
+void MultiPaneController::releasePane(int index, bool stopped, bool batch)
 {
     if (index < 0 || index >= kMaxMultiPanes)
         return;
@@ -395,26 +442,25 @@ void MultiPaneController::releasePane(int index, bool stopped)
     pane.m_cancelFlag.reset();
     ++pane.m_openRequestId;
     ++pane.m_sessionGeneration;
-    pane.m_replayPending.reset();
+    pane.m_expectedEpoch = mymedia::engine::kInvalidEpoch;
     if (m_dragPane == index)
         m_dragPane = kNoPane;
-    if (pane.m_session)
+    std::shared_ptr<mymedia::engine::PlaybackSession> oldSession{};
     {
-        pane.m_session->close();
-        {
-            std::lock_guard lock{m_sessionMutex};
-            pane.m_session.reset();
-        }
+        std::lock_guard lock{m_sessionMutex};
+        oldSession = std::exchange(pane.m_session, {});
+    }
+    if (oldSession)
+    {
+        oldSession->closeAsync();
         pane.m_audioTrack = kInvalidAudioTrackId;
-        syncAudioTracks();
-        sampleRuntimeStats();
     }
     pane.m_observer.reset();
     pane.m_pausedFrame = {};
     pane.m_pendingCapture = {};
     pane.m_waitForLanding = false;
     pane.m_paused = false;
-    pane.m_pauseRequested = false;
+    pane.m_desiredPaused = false;
     pane.m_info = {};
     pane.m_capabilities = {};
     pane.m_decoded = 0;
@@ -432,7 +478,11 @@ void MultiPaneController::releasePane(int index, bool stopped)
         pane.m_item->setPausedSnapshot(false);
         pane.m_item->clear();
     }
-    emit metricsChanged();
+    if (!batch)
+    {
+        syncAudioTracks();
+        emit metricsChanged();
+    }
     if (index == m_focusPane)
         emit focusedPaneChanged();
 }
@@ -444,11 +494,9 @@ void MultiPaneController::setPanePaused(int index, bool paused)
     Pane& pane{m_panes[static_cast<std::size_t>(index)]};
     if (!pane.m_session && !pane.m_object->opening())
         return;
-    pane.m_pauseRequested = paused;
+    pane.m_desiredPaused = paused;
     if (pane.m_object->opening() || !pane.m_session)
         return;
-    if (paused)
-        pane.m_replayPending.reset();
     if (pane.m_paused == paused)
         return;
     const mymedia::base::Status result{paused ? pane.m_session->pause() : pane.m_session->resume()};
@@ -460,11 +508,11 @@ void MultiPaneController::setPanePaused(int index, bool paused)
     if (pane.m_item)
         pane.m_item->setPausedSnapshot(paused);
     pane.m_pausedFrame = paused && pane.m_item ? pane.m_item->pausedFrame() : VideoItem::PausedFrame{};
-    if (paused && pane.m_visible && pane.m_item && !pane.m_item->hasFrame()
+    if (paused && pane.m_visible && !m_windowSuspended && pane.m_item && !pane.m_item->hasFrame()
         && pane.m_info.hasVideo() && pane.m_object->seekable())
     {
         // Pause may win the race with the first poll, including during async open.
-        pane.m_waitForLanding = pane.m_session->seek(pane.m_object->positionSec(), mymedia::engine::SeekMode::Accurate).ok();
+        seekPane(pane, pane.m_object->positionSec(), mymedia::engine::SeekMode::Accurate);
     }
     pane.m_object->setState(paused ? PlayerKeys::kPaused : PlayerKeys::kPlaying);
     updateScheduling(index);
@@ -487,10 +535,20 @@ void MultiPaneController::attachPaneVideoItem(int index, VideoItem* item)
             detachPaneVideoItem(index, item);
         });
         pane.m_rendered = item->renderedFrames();
-        item->setPaneActive(pane.m_visible);
+        item->setCpuFrameRecycler([runtime = std::weak_ptr<mymedia::engine::EngineRuntime>{m_runtime}](std::shared_ptr<void> buffer) {
+            if (const std::shared_ptr<mymedia::engine::EngineRuntime> engine{runtime.lock()})
+                engine->retireVideoBuffer(std::move(buffer));
+        });
+        item->setPaneActive(pane.m_visible && !m_windowSuspended);
         item->setPausedSnapshot(pane.m_paused);
-        if (pane.m_paused)
+        if (pane.m_paused && pane.m_waitForLanding)
+            item->preparePausedSeekFrame();
+        else if (pane.m_paused && pane.m_visible && !m_windowSuspended)
+        {
             restorePausedFrame(pane);
+            if (!item->hasFrame() && pane.m_info.hasVideo() && pane.m_object->seekable())
+                seekPane(pane, pane.m_object->positionSec(), mymedia::engine::SeekMode::Accurate);
+        }
     }
     updateScheduling(index);
 }
@@ -519,14 +577,11 @@ void MultiPaneController::setAudioMixMode(int mode)
     emit audioMixModeChanged();
 }
 
-void MultiPaneController::syncAudioTracks()
+MultiPaneController::AudioTargets MultiPaneController::audioTargets() const
 {
-    if (m_shutdown)
-        return;
-    AudioRouter& router{*m_runtime->audioRouter()};
-    std::array<bool, kMaxMultiPanes> wanted{};
+    AudioTargets wanted{};
     std::size_t remaining{mymedia::engine::kMaxAudioRouterTracks};
-    const auto select = [&](int index) {
+    const auto select{[&](int index) {
         const Pane& pane{m_panes[index]};
         if (remaining && !wanted[index] && pane.m_visible && pane.m_session
             && (pane.m_info.hasAudio() || (pane.m_capabilities.deliveryMode == mymedia::engine::SourceDeliveryMode::PushAsync && !pane.m_info.hasVideo())))
@@ -534,7 +589,7 @@ void MultiPaneController::syncAudioTracks()
             wanted[index] = true;
             --remaining;
         }
-    };
+    }};
     if (m_focusPane >= 0)
         select(m_focusPane);
     if (m_audioMixMode == kMixAll)
@@ -542,6 +597,15 @@ void MultiPaneController::syncAudioTracks()
         for (int index{}; index < kMaxMultiPanes && remaining; ++index)
             select(index);
     }
+    return wanted;
+}
+
+void MultiPaneController::syncAudioTracks()
+{
+    if (m_shutdown)
+        return;
+    AudioRouter& router{*m_runtime->audioRouter()};
+    const AudioTargets wanted{audioTargets()};
 
     // Retire old owners before requesting any of the bounded router slots.
     for (int index{}; index < kMaxMultiPanes; ++index)
@@ -549,7 +613,9 @@ void MultiPaneController::syncAudioTracks()
         Pane& pane{m_panes[index]};
         if (!pane.m_session)
             continue;
-        pane.m_audioTrack = pane.m_session->audioTrackId();
+        // Only push sources can replace tracks on a configuration callback.
+        if (pane.m_capabilities.deliveryMode == mymedia::engine::SourceDeliveryMode::PushAsync)
+            pane.m_audioTrack = pane.m_session->audioTrackId();
         if (!wanted[index] && (pane.m_audioTrack != kInvalidAudioTrackId || pane.m_capabilities.isLive))
         {
             pane.m_session->setAudioAudible(false);
@@ -569,7 +635,7 @@ void MultiPaneController::syncAudioTracks()
         if (pane.m_audioTrack != kInvalidAudioTrackId)
         {
             router.setTrackMuted(pane.m_audioTrack, pane.m_muted);
-            router.setTrackGain(pane.m_audioTrack, pane.m_gain);
+            router.setTrackGain(pane.m_audioTrack, static_cast<float>(effectiveGain(pane.m_gain, pane.m_gainBoost)));
             router.setTrackSolo(pane.m_audioTrack, pane.m_solo);
         }
     }
@@ -602,42 +668,65 @@ void MultiPaneController::setPaneGain(int index, double gain)
     if (index >= 0 && index < kMaxMultiPanes && std::isfinite(gain))
     {
         Pane& pane{m_panes[index]};
-        pane.m_gain = static_cast<float>(std::clamp(gain, minimumGain(), maximumGain()));
+        pane.m_gain = std::clamp(gain, minimumGain(), maximumGain());
         pane.m_object->setGain(pane.m_gain);
         if (pane.m_audioTrack != kInvalidAudioTrackId)
-            m_runtime->audioRouter()->setTrackGain(pane.m_audioTrack, pane.m_gain);
+            m_runtime->audioRouter()->setTrackGain(pane.m_audioTrack,
+                static_cast<float>(effectiveGain(pane.m_gain, pane.m_gainBoost)));
+        if (index == m_focusPane)
+            refreshOsd();
     }
+}
+
+void MultiPaneController::setPaneGainBoost(int index, bool enabled)
+{
+    if (index < 0 || index >= kMaxMultiPanes)
+        return;
+    Pane& pane{m_panes[static_cast<std::size_t>(index)]};
+    if (pane.m_gainBoost == enabled)
+        return;
+    pane.m_gainBoost = enabled;
+    pane.m_object->setGainBoost(enabled);
+    if (pane.m_audioTrack != kInvalidAudioTrackId)
+        m_runtime->audioRouter()->setTrackGain(pane.m_audioTrack,
+            static_cast<float>(effectiveGain(pane.m_gain, enabled)));
+    if (index == m_focusPane)
+        refreshOsd();
 }
 
 void MultiPaneController::updateScheduling(int index)
 {
     const Pane& pane{m_panes[index]};
-    m_scheduler->setPaneVisible(index, pane.m_session && pane.m_visible && pane.m_item && !pane.m_paused
-        && pane.m_info.hasVideo() && pane.m_object->decodeTierName() != PlayerKeys::kSuspended
-        && (pane.m_object->playing() || pane.m_replayPending.has_value()));
+    m_scheduler->setPaneVisible(index, pane.m_session && pane.m_visible && !m_windowSuspended && pane.m_item
+        && (!pane.m_paused || pane.m_waitForLanding)
+        && pane.m_info.hasVideo() && pane.m_decodeTierPolicy != kForcePaused
+        && (pane.m_object->playing() || pane.m_waitForLanding));
 }
 
 void MultiPaneController::tickPane(int index, double steadyNowSec)
 {
     Pane& pane{m_panes[static_cast<std::size_t>(index)]};
-    if (!pane.m_visible || !pane.m_item || !pane.m_session || pane.m_paused)
+    if (m_windowSuspended || !pane.m_visible || !pane.m_item || !pane.m_session || (pane.m_paused && !pane.m_waitForLanding))
         return;
     const mymedia::engine::PolledVideoFrame frame{pane.m_session->pollDueFrame(steadyNowSec)};
     if (frame.result == mymedia::engine::FramePollResult::EndOfStream)
         m_scheduler->setPaneVisible(index, false);
     if (frame.result != mymedia::engine::FramePollResult::FrameReady)
         return;
-    // Playing is signalled before the asynchronous seek has landed. Do not
-    // clear the pending generation on an old frame, or a later source error
-    // can no longer trigger the single retry-open fallback.
-    if (!pane.m_replayPending || frame.frame.epoch == *pane.m_replayPending)
-        pane.m_replayPending.reset();
+    if (pane.m_expectedEpoch != mymedia::engine::kInvalidEpoch && frame.frame.epoch < pane.m_expectedEpoch)
+        return;
     pane.m_item->onVideoFrame(frame.frame);
+    if (pane.m_waitForLanding)
+    {
+        pane.m_waitForLanding = false;
+        pane.m_pendingCapture = {};
+        updateScheduling(index);
+    }
 }
 
 void MultiPaneController::savePausedFrame(Pane& pane)
 {
-    if (!pane.m_paused || !pane.m_item || !pane.m_item->hasFrame())
+    if (!pane.m_paused || pane.m_waitForLanding || !pane.m_item || !pane.m_item->hasFrame())
         return;
     pane.m_pausedFrame = pane.m_item->pausedFrame();
     if (!pane.m_pausedFrame.slot && !pane.m_pausedFrame.frame.valid())
@@ -646,7 +735,7 @@ void MultiPaneController::savePausedFrame(Pane& pane)
 
 void MultiPaneController::restorePausedFrame(Pane& pane)
 {
-    if (!pane.m_visible || !pane.m_item || pane.m_item->hasFrame())
+    if (m_windowSuspended || !pane.m_visible || !pane.m_item || pane.m_item->hasFrame() || pane.m_waitForLanding)
         return;
     if (pane.m_pendingCapture.slot)
     {
@@ -657,8 +746,28 @@ void MultiPaneController::restorePausedFrame(Pane& pane)
             pane.m_item->resumeCapture(pane.m_pendingCapture);
     }
     pane.m_item->restorePausedFrame(pane.m_pausedFrame);
-    if (pane.m_item->hasFrame())
+}
+
+void MultiPaneController::setPaneActive(Pane& pane, bool active)
+{
+    if (!active && pane.m_paused)
+    {
+        savePausedFrame(pane);
+        // A hidden delegate cannot complete a pending GPU publication.
+        pane.m_pendingCapture.publication = {};
         pane.m_waitForLanding = false;
+    }
+    if (pane.m_session)
+        pane.m_session->setVisible(active);
+    if (pane.m_item)
+        pane.m_item->setPaneActive(active);
+    if (active && pane.m_paused && pane.m_item)
+    {
+        restorePausedFrame(pane);
+        if (!pane.m_item->hasFrame() && pane.m_info.hasVideo() && pane.m_object->seekable())
+            seekPane(pane, pane.m_object->positionSec(), mymedia::engine::SeekMode::Accurate);
+    }
+    updateScheduling(pane.m_object->paneIndex());
 }
 
 void MultiPaneController::applyVisibility()
@@ -667,29 +776,14 @@ void MultiPaneController::applyVisibility()
     {
         Pane& pane{m_panes[static_cast<std::size_t>(index)]};
         const bool visible{m_zoomedPane >= 0 ? index == m_zoomedPane : index < m_layoutCount};
-        if (!visible && pane.m_visible)
-        {
-            savePausedFrame(pane);
-            // Hiding releases decoder slices. On return a seekable source supplies
-            // a fresh landing frame if no private copy finished before the hide.
-            pane.m_pendingCapture.publication = {};
-            pane.m_waitForLanding = pane.m_paused && pane.m_info.hasVideo() && pane.m_object->seekable()
-                && !pane.m_pausedFrame.slot && !pane.m_pausedFrame.frame.valid();
-        }
+        if (visible == pane.m_visible)
+            continue;
         pane.m_visible = visible;
         pane.m_object->setVisibleInGrid(pane.m_visible);
-        if (pane.m_session)
-            pane.m_session->setVisible(pane.m_visible);
-        if (pane.m_item)
-        {
-            pane.m_item->setPaneActive(pane.m_visible);
-            if (pane.m_visible && pane.m_paused && !pane.m_item->hasFrame())
-                restorePausedFrame(pane);
-        }
-        updateScheduling(index);
+        if (!m_windowSuspended)
+            setPaneActive(pane, visible);
     }
     syncAudioTracks();
-    sampleRuntimeStats();
     emit metricsChanged();
 }
 
@@ -719,16 +813,16 @@ std::optional<mymedia::engine::HwDecodeTelemetry> MultiPaneController::paneHardw
 
 uint32_t MultiPaneController::outstandingLeases() const
 {
-    return m_runtime->stats().outstandingLeases;
+    return m_runtime->outstandingLeases();
 }
 
 int MultiPaneController::runtimeActiveSessions() const
 {
-    return static_cast<int>(m_runtimeStats.activeSessions);
+    return static_cast<int>(m_runtime->activeSessionCount());
 }
 int MultiPaneController::runtimeVisibleSessions() const
 {
-    return static_cast<int>(m_runtimeStats.visibleSessions);
+    return static_cast<int>(m_runtime->visibleSessionCount());
 }
 int MultiPaneController::runtimeHwSessions() const
 {
@@ -781,33 +875,35 @@ void MultiPaneController::sampleRuntimeStats()
 void MultiPaneController::refreshMetrics()
 {
     bool routingChanged{};
+    const AudioTargets wanted{audioTargets()};
     for (Pane& pane : m_panes)
     {
         if (!pane.m_session)
             continue;
         if (refreshMedia(pane) || pane.m_session->audioTrackId() != pane.m_audioTrack)
             routingChanged = true;
-        if (pane.m_paused && pane.m_visible && pane.m_item && !pane.m_pausedFrame.slot
-            && !pane.m_pausedFrame.frame.valid())
+        if (wanted[pane.m_object->paneIndex()] && pane.m_info.hasAudio() && pane.m_audioTrack == kInvalidAudioTrackId
+            && (pane.m_object->playing() || pane.m_paused))
+            routingChanged = true;
+        if (pane.m_paused && pane.m_visible && !m_windowSuspended && pane.m_item)
         {
-            restorePausedFrame(pane);
+            if (!pane.m_item->hasFrame())
+                restorePausedFrame(pane);
             if (pane.m_waitForLanding)
             {
                 const double now{std::chrono::duration<double>{std::chrono::steady_clock::now().time_since_epoch()}.count()};
-                const mymedia::engine::PolledVideoFrame landing{pane.m_session->pollDueFrame(now)};
-                if (landing.result == mymedia::engine::FramePollResult::FrameReady)
-                {
-                    pane.m_waitForLanding = false;
-                    pane.m_pendingCapture = {};
-                    pane.m_item->onVideoFrame(landing.frame);
-                }
+                tickPane(pane.m_object->paneIndex(), now);
             }
-            pane.m_pausedFrame = pane.m_item->pausedFrame();
+            if (!pane.m_waitForLanding && pane.m_item->hasFrame())
+            {
+                const VideoItem::PausedFrame snapshot{pane.m_item->pausedFrame()};
+                if (snapshot.slot || snapshot.frame.valid())
+                    pane.m_pausedFrame = snapshot;
+            }
         }
         const mymedia::engine::PlaybackSessionStats stats{pane.m_session->stats()};
-        if (pane.m_replayPending && (stats.streamEpoch > *pane.m_replayPending
-            || (!pane.m_info.hasVideo() && stats.cycleDecodedAudioFrames)))
-            pane.m_replayPending.reset();
+        if (pane.m_expectedEpoch != mymedia::engine::kInvalidEpoch && stats.streamEpoch < pane.m_expectedEpoch)
+            continue;
         if (pane.m_object->paneIndex() != m_dragPane && mymedia::engine::isValidPts(stats.masterClockSec))
             pane.m_object->setPosition(stats.masterClockSec);
         pane.m_object->setMetrics(stats.hardwareDecode, tierName(stats.decodeTier));
@@ -892,7 +988,10 @@ QString MultiPaneController::osdMetricsSummary() const
           << tr("Codec: Video %1 / Audio %2").arg(codec(pane.m_info.video.codec), codec(pane.m_info.audio.codec))
           << tr("State: %1 | %2 | Tier: %3").arg(pane.m_object->displayState(), stats.hardwareDecode ? tr("HW (D3D11VA)") : tr("SW"), pane.m_object->displayTier())
           << tr("Rate: Decode %1 fps | Render %2 fps | Drop %3").arg(rate(pane.m_decodeFps), rate(pane.m_renderFps)).arg(stats.droppedVideoFrames)
-          << tr("Buffer: Packets %1 (%2 KiB) | Audio: %3 (Gain %4%)").arg(stats.queuedPacketItems).arg(rate(stats.queuedPacketBytes / kBytesPerKiB)).arg(audioState).arg(qRound(pane.m_gain * kPercent))
+          << tr("Buffer: Packets %1 (%2 KiB) | Audio: %3 (Gain %4%, Boost %5)")
+                 .arg(stats.queuedPacketItems).arg(rate(stats.queuedPacketBytes / kBytesPerKiB)).arg(audioState)
+                 .arg(qRound(effectiveGain(pane.m_gain, pane.m_gainBoost) * kPercent))
+                 .arg(pane.m_gainBoost ? tr("On") : tr("Off"))
           << tr("Clock: %1 | Epoch %2").arg(clock).arg(stats.streamEpoch);
     return lines.join('\n');
 }
@@ -911,7 +1010,8 @@ void MultiPaneController::shutdown()
     for (int index{}; index < kMaxMultiPanes; ++index)
         m_scheduler->unregisterPane(index);
     for (int index{}; index < kMaxMultiPanes; ++index)
-        closePane(index);
+        releasePane(index, false, true);
+    syncAudioTracks();
     m_runtime->shutdown();
     m_runtime->detachAudioDevice();
     if (m_store)
@@ -925,7 +1025,7 @@ void MultiPaneController::shutdown()
         config.playlist = m_playlistModel ? m_playlistModel->paths() : QStringList{};
         if (m_focusPane >= 0)
         {
-            config.volume = static_cast<float>(volume());
+            config.volume = volume();
             config.muted = muted();
         }
         m_store->save(config);
@@ -1193,7 +1293,9 @@ void MultiPaneController::clearHiddenPanes()
 {
     for (int index{}; index < kMaxMultiPanes; ++index)
         if (!m_panes[static_cast<std::size_t>(index)].m_visible)
-            closePane(index);
+            releasePane(index, false, true);
+    syncAudioTracks();
+    emit metricsChanged();
 }
 void MultiPaneController::togglePlayPause()
 {
@@ -1219,10 +1321,26 @@ void MultiPaneController::replay()
 void MultiPaneController::beginSeekDrag()
 {
     m_dragPane = seekable() && !isLive() ? m_focusPane : kNoPane;
-    if (m_dragPane != kNoPane)
-        m_panes[m_dragPane].m_replayPending.reset();
     m_seekPreviewClock.invalidate();
 }
+
+void MultiPaneController::seekPane(Pane& pane, double seconds, mymedia::engine::SeekMode mode)
+{
+    if (!pane.m_session || !pane.m_session->seek(seconds, mode).ok())
+        return;
+    pane.m_expectedEpoch = pane.m_session->stats().streamEpoch;
+    pane.m_waitForLanding = pane.m_paused && pane.m_info.hasVideo() && pane.m_visible && !m_windowSuspended;
+    if (pane.m_paused)
+    {
+        pane.m_pausedFrame = {};
+        pane.m_pendingCapture = {};
+        if (pane.m_item)
+            pane.m_item->preparePausedSeekFrame();
+    }
+    pane.m_object->setPosition(seconds);
+    updateScheduling(pane.m_object->paneIndex());
+}
+
 void MultiPaneController::seekDragTo(double seconds)
 {
     if (!seekable() || isLive() || m_dragPane != m_focusPane || !std::isfinite(seconds))
@@ -1232,8 +1350,7 @@ void MultiPaneController::seekDragTo(double seconds)
     pane.m_object->setPosition(seconds);
     if (!m_seekPreviewClock.isValid() || m_seekPreviewClock.elapsed() >= kSeekPreviewThrottleMs)
     {
-        if (pane.m_session)
-            pane.m_session->seek(seconds, mymedia::engine::SeekMode::KeyFrame);
+        seekPane(pane, seconds, mymedia::engine::SeekMode::KeyFrame);
         m_seekPreviewClock.restart();
     }
 }
@@ -1251,9 +1368,7 @@ void MultiPaneController::seekAccurate(double seconds)
     if (!pane.m_session || !seekable() || isLive() || !std::isfinite(seconds))
         return;
     seconds = std::clamp(seconds, 0.0, std::max(0.0, durationSec()));
-    pane.m_replayPending.reset();
-    if (pane.m_session->seek(seconds, mymedia::engine::SeekMode::Accurate).ok())
-        pane.m_object->setPosition(seconds);
+    seekPane(pane, seconds, mymedia::engine::SeekMode::Accurate);
 }
 void MultiPaneController::seekRelative(double seconds)
 {
@@ -1313,14 +1428,18 @@ void MultiPaneController::stopAllPanes()
     {
         if (!m_panes[static_cast<std::size_t>(index)].m_session && !m_panes[static_cast<std::size_t>(index)].m_object->opening())
             continue;
-        releasePane(index, true);
+        releasePane(index, true, true);
     }
+    syncAudioTracks();
+    emit metricsChanged();
     emit focusedPaneChanged();
 }
 void MultiPaneController::closeAllPanes()
 {
     for (int index{}; index < kMaxMultiPanes; ++index)
-        closePane(index);
+        releasePane(index, false, true);
+    syncAudioTracks();
+    emit metricsChanged();
 }
 void MultiPaneController::setPaneHwDecodePreference(int index, int preference)
 {
@@ -1346,6 +1465,7 @@ void MultiPaneController::setPaneDecodeTierPolicy(int index, int policy)
     pane.m_object->setDecodeTierPolicy(pane.m_decodeTierPolicy);
     if (pane.m_session)
         pane.m_session->setDecodeTierPolicy(engineTierPolicy(pane.m_decodeTierPolicy));
+    updateScheduling(index);
 }
 void MultiPaneController::setAllPanesDecodeTierPolicy(int policy)
 {
@@ -1373,20 +1493,16 @@ void MultiPaneController::queuePaneEvent(int index, uint64_t generation, const m
         using namespace mymedia::engine;
         if (!pane.m_session && event.type != PlayerEventType::Error)
             return;
+        if (pane.m_expectedEpoch != kInvalidEpoch && event.epoch != kInvalidEpoch && event.epoch < pane.m_expectedEpoch)
+            return;
         if (event.type == PlayerEventType::Error)
         {
-            if (pane.m_replayPending == event.epoch)
-            {
-                pane.m_replayPending.reset();
-                retryOpen(index);
-                return;
-            }
+            const bool expectedError{pane.m_expectedEpoch != kInvalidEpoch && event.epoch == pane.m_expectedEpoch};
             if (pane.m_session && event.epoch != kInvalidEpoch
-                && event.epoch != pane.m_session->stats().streamEpoch)
+                && event.epoch != pane.m_session->stats().streamEpoch && !expectedError)
                 return;
             releasePane(index, true);
             pane.m_object->setError(displayUrl(QString::fromStdString(event.error.message)));
-            emit metricsChanged();
             if (index == m_focusPane && m_autoExit)
                 emit autoExitRequested();
             return;
@@ -1412,7 +1528,7 @@ void MultiPaneController::queuePaneEvent(int index, uint64_t generation, const m
         {
             if (event.epoch != pane.m_session->stats().streamEpoch)
                 return;
-            pane.m_replayPending.reset();
+            pane.m_expectedEpoch = kInvalidEpoch;
             m_scheduler->setPaneVisible(index, false);
             pane.m_object->setState(PlayerKeys::kEndOfFile);
             if (generation != pane.m_sessionGeneration || !pane.m_session || pane.m_paused
@@ -1425,10 +1541,11 @@ void MultiPaneController::queuePaneEvent(int index, uint64_t generation, const m
                 const mymedia::base::Status status{pane.m_session->replay()};
                 if (!status.ok())
                 {
-                    retryOpen(index);
+                    releasePane(index, true);
+                    pane.m_object->setError(displayUrl(QString::fromStdString(status.message)));
                     return;
                 }
-                pane.m_replayPending = pane.m_session->stats().streamEpoch;
+                pane.m_expectedEpoch = pane.m_session->stats().streamEpoch;
                 updateScheduling(index);
             }
             else if (index == m_focusPane && count > 0 && (m_loopMode == kLoopPlaylist || (current >= 0 && current + 1 < count)))
@@ -1438,7 +1555,7 @@ void MultiPaneController::queuePaneEvent(int index, uint64_t generation, const m
             break;
         }
         default: break;
-        } }, Qt::QueuedConnection);
+        } }, Qt::AutoConnection);
 }
 
 bool MultiPaneController::protocolBackendAvailable() const noexcept
