@@ -1,4 +1,3 @@
-#include "worker_thread.h"
 #include "decode_scheduler.h"
 #include "wait_samples.h"
 #include <algorithm>
@@ -21,6 +20,12 @@ constexpr uint64_t kAgingHighLowMargin{4U};
 constexpr std::size_t kWorkerThreadOffset{2U};
 thread_local DecodeDomain t_domain{DecodeDomain::SoftwareCompute};
 thread_local bool t_isDecodeWorker{false};
+
+void retireDecodeWorker(std::thread& worker) noexcept
+{
+    if (worker.joinable())
+        worker.get_id() == std::this_thread::get_id() ? worker.detach() : worker.join();
+}
 
 struct DecodeWorkerScope
 {
@@ -357,11 +362,11 @@ void DecodeScheduler::shutdown() noexcept
     m_state->m_audioCondition.notify_all();
     m_state->m_hardwareCondition.notify_all();
     m_state->m_softwareCondition.notify_all();
-    retireWorker(m_audioWorker);
+    retireDecodeWorker(m_audioWorker);
     for (std::thread& worker : m_hardwareWorkers)
-        retireWorker(worker);
+        retireDecodeWorker(worker);
     for (std::thread& worker : m_softwareWorkers)
-        retireWorker(worker);
+        retireDecodeWorker(worker);
     m_hardwareWorkers.clear();
     m_softwareWorkers.clear();
 }

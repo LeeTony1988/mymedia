@@ -1,19 +1,14 @@
-#include "worker_thread.h"
 #include <mymedia/engine/engine_runtime.h>
 #include <mymedia/engine/playback_session.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <mutex>
 #include <vector>
 #include "engine_runtime_internal.h"
 
 namespace mymedia::engine
 {
-namespace
-{
-thread_local bool t_isDispatcherWorker{false};
-}
-
 struct RuntimeDispatcher::State
 {
     struct Job
@@ -23,17 +18,17 @@ struct RuntimeDispatcher::State
     };
     void run();
     std::mutex m_mutex{};
-    std::condition_variable m_ready{};
+    std::condition_variable m_drained{};
+    ThreadId m_runner{};
+    bool m_scheduled{};
     std::deque<Job> m_jobs{};
 
     bool m_stopping{false};
 };
 
-RuntimeDispatcher::RuntimeDispatcher() : m_state{std::make_shared<State>()} {}
-
-bool RuntimeDispatcher::isWorkerThread() noexcept
+RuntimeDispatcher::RuntimeDispatcher(std::shared_ptr<ThreadManager> threads)
+    : m_state{std::make_shared<State>()}, m_threads{std::move(threads)}
 {
-    return t_isDispatcherWorker;
 }
 
 RuntimeDispatcher::~RuntimeDispatcher()
@@ -43,16 +38,25 @@ RuntimeDispatcher::~RuntimeDispatcher()
 
 bool RuntimeDispatcher::enqueue(const void* owner, std::function<void()> work)
 {
+    std::lock_guard lock{m_state->m_mutex};
+    if (m_state->m_stopping)
+        return false;
+    m_state->m_jobs.push_back({owner, std::move(work)});
+    if (!m_state->m_scheduled)
     {
-        std::lock_guard lock{m_state->m_mutex};
-        if (m_state->m_stopping)
-            return false;
-        if (!m_thread.joinable())
-            m_thread = std::thread{[state = m_state] { state->run(); }};
-        m_state->m_jobs.push_back({owner, std::move(work)});
+        try
+        {
+            m_state->m_scheduled = m_threads->submit(ThreadRole::Control, [state = m_state] { state->run(); });
+        }
+        catch (...)
+        {
+            m_state->m_jobs.pop_back();
+            throw;
+        }
+        if (!m_state->m_scheduled)
+            m_state->m_jobs.pop_back();
     }
-    m_state->m_ready.notify_one();
-    return true;
+    return m_state->m_scheduled;
 }
 
 bool RuntimeDispatcher::cancelQueued(const void* owner)
@@ -67,32 +71,40 @@ bool RuntimeDispatcher::cancelQueued(const void* owner)
 
 void RuntimeDispatcher::State::run()
 {
-    t_isDispatcherWorker = true;
     for (;;)
     {
         std::function<void()> job{};
         {
-            std::unique_lock lock{m_mutex};
-            m_ready.wait(lock, [this] { return m_stopping || !m_jobs.empty(); });
+            std::lock_guard lock{m_mutex};
             if (m_jobs.empty())
+            {
+                m_scheduled = false;
+                m_runner = {};
+                m_drained.notify_all();
                 return;
+            }
+            m_runner = std::this_thread::get_id();
             job = std::move(m_jobs.front().m_work);
             m_jobs.pop_front();
         }
-        job();
+        try
+        {
+            job();
+        }
+        catch (...)
+        {
+            std::fputs("Runtime dispatcher job failed\n", stderr);
+        }
     }
 }
 
-void RuntimeDispatcher::shutdown() noexcept
+void RuntimeDispatcher::shutdown(std::chrono::milliseconds timeout) noexcept
 {
-    {
-        std::lock_guard lock{m_state->m_mutex};
-        if (m_state->m_stopping)
-            return;
-        m_state->m_stopping = true;
-    }
-    m_state->m_ready.notify_all();
-    retireWorker(m_thread);
+    std::unique_lock lock{m_state->m_mutex};
+    m_state->m_stopping = true;
+    if (m_state->m_runner != std::this_thread::get_id()
+        && !m_state->m_drained.wait_for(lock, timeout, [this] { return !m_state->m_scheduled; }))
+        std::fputs("Runtime dispatcher drain timed out\n", stderr);
 }
 
 ResourceMetrics EngineRuntimeInternal::sampleResources(std::chrono::steady_clock::time_point now)
@@ -148,6 +160,42 @@ std::shared_ptr<PlaybackSession> EngineRuntime::createSession()
     return session;
 }
 
+std::shared_ptr<StreamRecorder> EngineRuntime::createRecorder(StreamRecorderOptions options)
+{
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    std::lock_guard lock{state.m_mutex};
+    if (state.m_shutdown)
+        return {};
+    auto recorder{std::make_shared<StreamRecorder>(options)};
+    recorder->bindRuntime(state.m_threads);
+    auto& recorders{state.m_recorders};
+    recorders.erase(std::remove_if(recorders.begin(), recorders.end(),
+        [](const std::weak_ptr<StreamRecorder>& entry) { return entry.expired(); }), recorders.end());
+    recorders.emplace_back(recorder);
+    return recorder;
+}
+
+void EngineRuntime::configureMaxStreams(std::size_t maxStreams) noexcept
+{
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    std::lock_guard lock{state.m_mutex};
+    if (state.m_shutdown || !maxStreams)
+        return;
+    state.m_config.maxStreams = maxStreams;
+    state.m_threads->setDemuxMaxWorkers(maxStreams + kDemuxReclaimHeadroom);
+}
+
+bool EngineRuntime::submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFlag, std::function<void()> work)
+{
+    const std::shared_ptr<EngineRuntimeInternal> state{m_impl->m_state};
+    {
+        std::lock_guard lock{state->m_mutex};
+        if (state->m_shutdown)
+            return false;
+    }
+    return state->m_demuxGroup.submitOpen(std::move(cancelFlag), std::move(work));
+}
+
 EngineRuntimeStats EngineRuntime::stats() const
 {
     EngineRuntimeStats result{};
@@ -165,6 +213,11 @@ EngineRuntimeStats EngineRuntime::stats() const
     }
     for (const std::shared_ptr<PlaybackSession>& session : active)
         session->addRuntimeStats(result);
+    const ThreadManagerStats threads{m_impl->m_state->m_threads->stats()};
+    result.activeThreads = threads.activeThreads;
+    result.idleThreads = threads.idleThreads;
+    result.reclaimingThreads = threads.reclaimingThreads;
+    result.peakThreads = threads.peakThreads;
     result.outstandingLeases = m_impl->m_state->m_hwDevice->outstandingLeases();
     result.activeHwSessions = m_impl->m_state->m_hwDevice->activeHwSessions();
     const DecodeSchedulerStats schedulerStats{m_impl->m_state->m_decodeScheduler.stats()};
@@ -183,25 +236,38 @@ void EngineRuntime::shutdown() noexcept
         return;
     const std::shared_ptr<EngineRuntimeInternal> state{m_impl->m_state};
     std::vector<std::weak_ptr<PlaybackSession>> sessions{};
+    std::vector<std::weak_ptr<StreamRecorder>> recorders{};
     {
         std::lock_guard lock{state->m_mutex};
         if (state->m_shutdown)
             return;
         state->m_shutdown = true;
         sessions.swap(state->m_sessions);
+        recorders.swap(state->m_recorders);
     }
     for (const std::weak_ptr<PlaybackSession>& weak : sessions)
     {
         if (std::shared_ptr<PlaybackSession> session{weak.lock()})
             session->close();
     }
+    for (const std::weak_ptr<StreamRecorder>& weak : recorders)
+        if (const std::shared_ptr<StreamRecorder> recorder{weak.lock()})
+            recorder->retireRuntime();
     const auto finish{[state] {
-        state->m_fileDemuxPool.shutdown();
+        using Clock = std::chrono::steady_clock;
+        const Clock::time_point deadline{Clock::now() + kDefaultShutdownTimeoutMs};
+        const auto remaining{[deadline] {
+            return std::max(std::chrono::milliseconds::zero(),
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+        }};
+        state->m_demuxGroup.shutdown(remaining());
         state->m_decodeScheduler.shutdown();
-        state->m_legacyAudio.shutdown();
+        state->m_legacyAudio.shutdown(remaining());
         if (state->m_audioRouter)
             state->m_audioRouter->stop();
-        state->m_closeDispatcher.shutdown();
+        state->m_closeDispatcher.shutdown(remaining());
+        state->m_threads->shutdownGroup(ThreadRole::Control, remaining());
+        state->m_threads->shutdownAll(remaining());
     }};
     // A queued close may itself be waiting for this callback to return.
     // Drain it before retiring the workers, keeping the services alive.

@@ -4,16 +4,18 @@
 #include <mymedia/engine/media_source.h>
 #include <atomic>
 #include <condition_variable>
-#include <thread>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include "demuxer.h"
+#include "thread_manager.h"
 
 namespace mymedia::engine
 {
-inline constexpr std::size_t kFileDemuxBatchSize{6};
+inline constexpr std::size_t kFileDemuxBatchSize{6U};
+inline constexpr std::chrono::microseconds kDemuxBatchBudgetUs{2000};
 
 class FFmpegFileSource final : public IMediaSource
 {
@@ -37,6 +39,8 @@ public:
     void cancel() noexcept override;
 
 private:
+    friend class DemuxElasticGroup;
+    bool reserveOpen(CancelFlag& cancel);
     struct PendingSeek
     {
         double m_target{};
@@ -49,7 +53,7 @@ private:
 
     mutable std::mutex m_mutex{};
     std::condition_variable m_idle{};
-    std::thread::id m_callbackThread{};
+    ThreadId m_callbackThread{};
     bool m_ioActive{};
     std::optional<PendingSeek> m_pendingSeek{};
     AVFormatContextPtr m_snapshot{};
@@ -62,6 +66,7 @@ private:
     std::atomic<bool> m_demandActive{true};
     std::atomic<bool> m_cancelled{false};
     std::shared_ptr<std::atomic<bool>> m_cancelFlag{};
+    std::weak_ptr<std::atomic<bool>> m_pendingOpen{};
     std::mutex m_cancelMutex{};
     bool m_live{};
     bool m_seekable{};

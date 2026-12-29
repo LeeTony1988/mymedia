@@ -4,6 +4,9 @@
 #include <mymedia/engine/engine_exports.h>
 #include <mymedia/engine/gpu_interop.h>
 #include <mymedia/engine/audio_router.h>
+#include <mymedia/engine/stream_recorder.h>
+#include <atomic>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -11,9 +14,13 @@
 
 namespace mymedia::engine
 {
+inline constexpr std::size_t kMinDemuxWorkers{2U};
+inline constexpr std::size_t kDefaultStreamCount{8U};
+
 struct EngineRuntimeConfig
 {
-    std::size_t fileDemuxWorkers{2};
+    std::size_t maxStreams{kDefaultStreamCount};
+    std::size_t minDemuxWorkers{kMinDemuxWorkers};
     std::size_t hwDecodeWorkers{2};
     std::size_t swDecodeWorkers{0};
     uint32_t maxHwDecodeSessions{8};
@@ -27,6 +34,10 @@ struct EngineRuntimeConfig
 
 struct EngineRuntimeStats
 {
+    std::size_t activeThreads{};
+    std::size_t idleThreads{};
+    std::size_t reclaimingThreads{};
+    std::size_t peakThreads{};
     std::size_t activeSessions{0};
     std::size_t visibleSessions{0};
     uint32_t activeHwSessions{0};
@@ -50,6 +61,9 @@ public:
     EngineRuntime(const EngineRuntime&) = delete;
     EngineRuntime& operator=(const EngineRuntime&) = delete;
     std::shared_ptr<PlaybackSession> createSession();
+    std::shared_ptr<StreamRecorder> createRecorder(StreamRecorderOptions options = {});
+    void configureMaxStreams(std::size_t maxStreams) noexcept;
+    bool submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFlag, std::function<void()> work);
     void configureDecodeAdapterLuid(uint64_t adapterLuid) noexcept;
     AudioRouter* audioRouter() noexcept;
     base::Status attachAudioDevice(IAudioDevice* device);

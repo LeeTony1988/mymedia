@@ -11,11 +11,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <utility>
 #include <vector>
 #include "decode_scheduler.h"
-#include "file_demux_pool.h"
+#include "demux_elastic_group.h"
 #include "hw_device_context.h"
 #include <mymedia/engine/audio_router.h>
 #include "resource_governor.h"
@@ -26,7 +25,7 @@ namespace mymedia::engine
 class RuntimeDispatcher
 {
 public:
-    RuntimeDispatcher();
+    explicit RuntimeDispatcher(std::shared_ptr<ThreadManager> threads);
     ~RuntimeDispatcher();
     template<class Work>
     bool post(const void* owner, Work&& work) noexcept
@@ -42,37 +41,45 @@ public:
         }
     }
     bool cancelQueued(const void* owner);
-    static bool isWorkerThread() noexcept;
-    void shutdown() noexcept;
+    void shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
 
 private:
     bool enqueue(const void* owner, std::function<void()> work);
     struct State;
     std::shared_ptr<State> m_state;
-    std::thread m_thread{};
+    std::shared_ptr<ThreadManager> m_threads;
 };
 
 struct EngineRuntimeInternal
 {
     explicit EngineRuntimeInternal(const EngineRuntimeConfig& config)
         : m_config{config},
-          m_fileDemuxPool{std::clamp(config.fileDemuxWorkers, kMinimumFileDemuxWorkers, kMaximumFileDemuxWorkers)},
+          m_threads{std::make_shared<ThreadManager>(
+              ElasticGroupConfig{config.minDemuxWorkers, config.maxStreams + kDemuxReclaimHeadroom},
+              std::max(kSingleWorker, config.maxStreams))},
+          m_demuxGroup{*m_threads},
           m_decodeScheduler{config.hwDecodeWorkers, config.swDecodeWorkers},
+          m_legacyAudio{m_threads},
+          m_closeDispatcher{m_threads},
           m_resourceGovernor{config.softMemoryBudgetBytes, config.hardMemoryBudgetBytes},
           m_hwDevice{std::make_shared<HwDeviceContext>(config.maxHwDecodeSessions)},
           m_audioRouter{std::make_unique<AudioRouter>()}
     {
+        m_threads->configureFixed(ThreadRole::Control, {kControlLanes});
     }
+    static constexpr std::size_t kControlLanes{2U};
     static bool inCallback() noexcept;
     EngineRuntimeConfig m_config{};
     mutable std::mutex m_mutex{};
     bool m_shutdown{false};
     std::vector<std::weak_ptr<PlaybackSession>> m_sessions{};
-    FileDemuxPool m_fileDemuxPool;
+    std::vector<std::weak_ptr<StreamRecorder>> m_recorders{};
+    std::shared_ptr<ThreadManager> m_threads;
+    DemuxElasticGroup m_demuxGroup;
     DecodeScheduler m_decodeScheduler;
     // Never queue teardown behind a potentially blocking legacy audio call.
-    RuntimeDispatcher m_legacyAudio{};
-    RuntimeDispatcher m_closeDispatcher{};
+    RuntimeDispatcher m_legacyAudio;
+    RuntimeDispatcher m_closeDispatcher;
     ResourceGovernor m_resourceGovernor;
     HwDeviceContextPtr m_hwDevice{};
     std::unique_ptr<AudioRouter> m_audioRouter{};

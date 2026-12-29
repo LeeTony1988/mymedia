@@ -47,6 +47,9 @@ public:
     StreamRecorderStats stats() const;
 
 private:
+    friend class EngineRuntime;
+    void bindRuntime(std::shared_ptr<class ThreadManager> threads);
+    void retireRuntime() noexcept;
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

@@ -12,6 +12,19 @@ FFmpegFileSource::~FFmpegFileSource()
     m_demuxer.close();
 }
 
+// Arm cancellation before submission, including time waiting for a Demux slot.
+// A rejected or discarded task releases its reservation automatically.
+bool FFmpegFileSource::reserveOpen(CancelFlag& cancel)
+{
+    std::lock_guard lock{m_cancelMutex};
+    if (const CancelFlag pending{m_pendingOpen.lock()}; pending && !pending->load(std::memory_order_acquire))
+        return false;
+    if (!cancel)
+        cancel = std::make_shared<std::atomic<bool>>(false);
+    m_pendingOpen = cancel;
+    return true;
+}
+
 base::Status FFmpegFileSource::open(const std::string& url, const DemuxerOpenOptions& options)
 {
     std::lock_guard lock{m_mutex};
@@ -25,9 +38,11 @@ base::Status FFmpegFileSource::open(const std::string& url, const DemuxerOpenOpt
     {
         // Never wait for the demux mutex in cancel(): it is held across blocking I/O.
         std::lock_guard cancelLock{m_cancelMutex};
+        if (m_pendingOpen.lock() == options.sourceCancelFlag)
+            m_pendingOpen.reset();
         if (options.cancelled())
             return Status::Error(ErrorCode::Aborted, "Open cancelled");
-        m_cancelFlag = std::make_shared<std::atomic<bool>>(false);
+        m_cancelFlag = options.sourceCancelFlag ? options.sourceCancelFlag : std::make_shared<std::atomic<bool>>(false);
         effective.sourceCancelFlag = m_cancelFlag;
         m_cancelled = false;
     }
@@ -117,7 +132,7 @@ void FFmpegFileSource::detachSink() noexcept
     m_sink = nullptr;
     m_pendingPacket.reset();
     if (m_callbackThread != std::this_thread::get_id())
-        m_idle.wait(lock, [this] { return m_callbackThread == std::thread::id{}; });
+        m_idle.wait(lock, [this] { return m_callbackThread == ThreadId{}; });
 }
 
 IMediaPacketSink* FFmpegFileSource::beginCallback(StreamEpoch epoch)
@@ -147,15 +162,19 @@ base::Status FFmpegFileSource::pullBatch(std::size_t maxPackets, StreamEpoch epo
             return Status::Error(ErrorCode::InvalidArgument, "Source has no sink");
         m_ioActive = true;
     }
+    ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock, m_cancelFlag};
     const Status status{readBatch(maxPackets, epoch, reachedEof)};
     return finishIo(status, reachedEof);
 }
 
 base::Status FFmpegFileSource::readBatch(std::size_t maxPackets, StreamEpoch epoch, bool& reachedEof)
 {
+    const std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::now() + kDemuxBatchBudgetUs};
     const std::size_t packetLimit{std::min(maxPackets, kFileDemuxBatchSize)};
     for (std::size_t index{}; index < packetLimit && demandActive(); ++index)
     {
+        if (index && std::chrono::steady_clock::now() >= deadline)
+            break;
         std::optional<MediaPacket> pending{};
         {
             std::lock_guard lock{m_mutex};
@@ -228,6 +247,7 @@ base::Status FFmpegFileSource::requestSeek(double targetSec, SeekMode, StreamEpo
         m_ioActive = true;
     }
     bool reachedEof{};
+    ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock, m_cancelFlag};
     return finishIo(Status::Ok(), reachedEof);
 }
 
@@ -300,6 +320,8 @@ void FFmpegFileSource::cancel() noexcept
 {
     std::lock_guard cancelLock{m_cancelMutex};
     m_cancelled.store(true, std::memory_order_release);
+    if (const CancelFlag pending{m_pendingOpen.lock()})
+        pending->store(true, std::memory_order_release);
     if (m_cancelFlag)
         m_cancelFlag->store(true, std::memory_order_release);
 }

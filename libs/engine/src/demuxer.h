@@ -8,7 +8,7 @@
 
 namespace mymedia::engine
 {
-inline constexpr int64_t kDefaultNetworkTimeoutUs{10'000'000};
+inline constexpr int64_t kDefaultNetworkTimeoutUs{4'000'000};
 
 struct DemuxerOpenOptions
 {

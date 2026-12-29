@@ -9,7 +9,8 @@ add_library(mymedia_engine_internal STATIC
     src/codec.cpp
     src/resource_governor.cpp
     src/decode_scheduler.cpp
-    src/file_demux_pool.cpp
+    src/thread_manager.cpp
+    src/demux_elastic_group.cpp
     src/hw_device_context.cpp
     src/d3d11_shared_frame_ring.cpp
     src/live_stream_hub.cpp

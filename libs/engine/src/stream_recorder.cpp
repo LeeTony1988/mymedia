@@ -7,9 +7,9 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
-#include <thread>
 #include <utility>
 #include "codec.h"
+#include "thread_manager.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -339,7 +339,26 @@ struct StreamRecorder::Impl final : IMediaPacketSink
         finishLocked(error);
     }
 
-    void writeLoop(std::unique_ptr<RecordingFile> file, std::shared_ptr<IMediaSource> source)
+    void writeLoop(std::unique_ptr<RecordingFile> file, std::shared_ptr<IMediaSource> source) noexcept
+    {
+        try
+        {
+            drain(file, source);
+        }
+        catch (...)
+        {
+            {
+                std::lock_guard lock{m_mutex};
+                finishLocked(Status::Error(ErrorCode::InternalError, "Recording writer failed"));
+                m_queue.clear();
+                m_bytes = 0;
+            }
+            if (source)
+                source->detachSink();
+        }
+    }
+
+    void drain(std::unique_ptr<RecordingFile>& file, std::shared_ptr<IMediaSource>& source)
     {
         bool written{};
         Status status{};
@@ -403,8 +422,8 @@ struct StreamRecorder::Impl final : IMediaPacketSink
                 finishLocked(cancel ? Status::Error(ErrorCode::Aborted, "Recording cancelled") : Status::Ok());
             }
         }
-        if (m_writer.joinable())
-            m_writer.join();
+        m_writer.wait();
+        m_standalone.reset();
         std::lock_guard lock{m_mutex};
         return m_stats.lastError;
     }
@@ -413,7 +432,11 @@ struct StreamRecorder::Impl final : IMediaPacketSink
     std::mutex m_control{};
     std::mutex m_mutex{};
     std::condition_variable m_ready{};
-    std::thread m_writer{};
+    static constexpr std::size_t kNoDemuxWorkers{};
+    std::shared_ptr<ThreadManager> m_threads{};
+    std::unique_ptr<ThreadManager> m_standalone{};
+    bool m_runtimeRetired{};
+    ThreadManager::DedicatedLease m_writer{};
     StreamRecorderStats m_stats{};
     std::deque<MediaPacket> m_queue{};
     std::size_t m_bytes{};
@@ -431,6 +454,19 @@ StreamRecorder::~StreamRecorder()
     stop();
 }
 
+void StreamRecorder::bindRuntime(std::shared_ptr<ThreadManager> threads)
+{
+    m_impl->m_threads = std::move(threads);
+}
+
+void StreamRecorder::retireRuntime() noexcept
+{
+    std::lock_guard lock{m_impl->m_mutex};
+    m_impl->m_runtimeRetired = true;
+    if (m_impl->m_stats.state == RecorderState::Recording)
+        m_impl->finishLocked(Status::Ok());
+}
+
 Status StreamRecorder::start(LiveStreamHub& hub, const std::string& outputPath)
 {
     const SubscriberOptions options{SlowConsumerPolicy::ErrorAndDetach,
@@ -443,8 +479,13 @@ Status StreamRecorder::start(LiveStreamHub& hub, const std::string& outputPath)
 Status StreamRecorder::start(std::shared_ptr<IMediaSource> subscription, const std::string& outputPath)
 {
     std::lock_guard control{m_impl->m_control};
-    if (m_impl->m_writer.joinable())
+    if (m_impl->m_writer.valid())
         return Status::Error(ErrorCode::InvalidArgument, "Stop the previous recording first");
+    {
+        std::lock_guard lock{m_impl->m_mutex};
+        if (m_impl->m_runtimeRetired)
+            return Status::Error(ErrorCode::Aborted, "Runtime stopped");
+    }
     if (!subscription || !subscription->capabilities().isLive
         || subscription->capabilities().deliveryMode != SourceDeliveryMode::PushAsync)
         return Status::Error(ErrorCode::NotSupported, "Expected a live subscription");
@@ -461,6 +502,8 @@ Status StreamRecorder::start(std::shared_ptr<IMediaSource> subscription, const s
     const MediaInfo info{subscription->mediaInfo()};
     {
         std::lock_guard lock{m_impl->m_mutex};
+        if (m_impl->m_runtimeRetired)
+            return Status::Error(ErrorCode::Aborted, "Runtime stopped");
         m_impl->m_info = info;
         m_impl->m_stats = {};
         m_impl->m_stats.state = RecorderState::Recording;
@@ -482,14 +525,24 @@ Status StreamRecorder::start(std::shared_ptr<IMediaSource> subscription, const s
         }
         if (status.ok())
         {
-            m_impl->m_writer = std::thread{&Impl::writeLoop, m_impl.get(), std::move(file), subscription};
-            return Status::Ok();
+            if (!m_impl->m_threads)
+                m_impl->m_standalone = std::make_unique<ThreadManager>(
+                    ElasticGroupConfig{Impl::kNoDemuxWorkers, Impl::kNoDemuxWorkers});
+            ThreadManager& threads{m_impl->m_threads ? *m_impl->m_threads : *m_impl->m_standalone};
+            m_impl->m_writer = threads.acquireDedicated(
+                [impl = m_impl.get(), file = std::move(file), subscription]() mutable {
+                    impl->writeLoop(std::move(file), std::move(subscription));
+                });
+            if (m_impl->m_writer.valid())
+                return Status::Ok();
+            status = Status::Error(ErrorCode::OpenFailed, "Recording worker unavailable");
         }
     }
     catch (...)
     {
         status = Status::Error(ErrorCode::OpenFailed, "Cannot start recording");
     }
+    m_impl->m_standalone.reset();
     // A rejected attach may belong to an already attached consumer.
     if (attached)
         subscription->detachSink();

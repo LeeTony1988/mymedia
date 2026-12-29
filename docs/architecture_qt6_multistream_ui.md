@@ -1,6 +1,7 @@
 # MyMedia Qt6/QML 异步高并发与多路播放界面接入方案设计
 
-> 状态：设计定稿（待确认后进入编码实施）  
+> **已归档**　本文保留早期 Qt6 多路播放界面的设计背景。当前并发模型和分阶段实施计划请参阅 [并发、渲染与控制面重构架构设计](architecture_concurrency_refactor.md)。
+>
 > 前置基线：[architecture_high_concurrency.md](architecture_high_concurrency.md)、[architecture_qt6_ui.md](architecture_qt6_ui.md)、[AGENTS.md](../AGENTS.md)  
 > 交互参考：`D:\learnspace\git\xmediaplayer\apps\player_qt6`  
 > 适用范围：`libs/engine`、`apps/player_qt6`、`tests/` 及构建/部署配置

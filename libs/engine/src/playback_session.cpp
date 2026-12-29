@@ -112,8 +112,7 @@ struct Track
 
 bool EngineRuntimeInternal::inCallback() noexcept
 {
-    return t_sessionCalls || DecodeScheduler::isWorkerThread() || RuntimeDispatcher::isWorkerThread()
-        || FileDemuxPool::isWorkerThread();
+    return t_sessionCalls || ThreadManager::isEngineWorkerThread() || DecodeScheduler::isWorkerThread();
 }
 
 struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_this<Impl>
@@ -918,7 +917,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
             track.m_mayReceive = !discard;
         }
         if (refill)
-            m_services->m_fileDemuxPool.wake(refill);
+            m_services->m_demuxGroup.wake(refill);
         if (discard)
             return Status::Ok();
 
@@ -1519,7 +1518,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
             }
         }
         if (refill)
-            m_services->m_fileDemuxPool.wake(refill);
+            m_services->m_demuxGroup.wake(refill);
         if (more)
             wakeAudio();
     }
@@ -1682,7 +1681,7 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
                 flushOutputCurrentEpoch(paused);
             if (file)
             {
-                if (!m_services->m_fileDemuxPool.enqueueSeek(file, target, mode, epoch))
+                if (!m_services->m_demuxGroup.enqueueSeek(file, target, mode, epoch))
                 {
                     failed = true;
                     failure = Status::Error(ErrorCode::Aborted, "Demux pool stopped");
@@ -1811,10 +1810,10 @@ struct PlaybackSession::Impl final : IMediaPacketSink, std::enable_shared_from_t
     std::optional<Submission> m_legacyResult{};
     std::condition_variable m_legacyIdle{};
     bool m_legacyBusy{false};
-    std::thread::id m_legacyThread{};
+    ThreadId m_legacyThread{};
     bool m_closeComplete{false};
     bool m_deferredClose{};
-    std::thread::id m_closeOwner{};
+    ThreadId m_closeOwner{};
     std::condition_variable m_closeDone{};
 
     // Strand-owned, never touched by controls until the strand is closed.
@@ -1886,7 +1885,7 @@ Status PlaybackSession::openSource(std::shared_ptr<IMediaSource> source, const s
                 return Status::Error(ErrorCode::Aborted, "Session closing");
             m_impl->m_openCancel = options.cancelFlag;
         }
-        Status status{file->open(*url, options)};
+        Status status{m_impl->m_services->m_demuxGroup.open(file, *url, options)};
         {
             std::lock_guard lock{m_impl->m_mutex};
             m_impl->m_openCancel.reset();
@@ -2113,7 +2112,7 @@ Status PlaybackSession::start()
     }
     m_impl->deliverEvents();
     if (file && !m_impl->m_closing)
-        m_impl->m_services->m_fileDemuxPool.addSource(file, file->currentEpoch());
+        m_impl->m_services->m_demuxGroup.addSource(file, file->currentEpoch());
     m_impl->wake();
     return Status::Ok();
 }
@@ -2243,14 +2242,14 @@ void PlaybackSession::closeImpl(bool detachPlayer) noexcept
             }
             if (m_impl->m_closeComplete && m_impl->m_state == PlayerState::Error)
                 m_impl->stateLocked(PlayerState::Stopped);
-            const std::thread::id self{std::this_thread::get_id()};
+            const ThreadId self{std::this_thread::get_id()};
             if (m_impl->m_closeOwner == self || worker)
                 return;
             m_impl->m_closeDone.wait(lock, [this] { return m_impl->m_closeComplete; });
             return;
         }
         m_impl->m_closeComplete = false;
-        m_impl->m_closeOwner = worker ? std::thread::id{} : std::this_thread::get_id();
+        m_impl->m_closeOwner = worker ? ThreadId{} : std::this_thread::get_id();
     }
     const std::shared_ptr<Impl> impl{m_impl};
     if (detachPlayer)
@@ -2306,7 +2305,7 @@ void PlaybackSession::Impl::finishClose() noexcept
         if (source)
         {
             if (file)
-                m_services->m_fileDemuxPool.removeSource(file);
+                m_services->m_demuxGroup.removeSource(file);
             source->detachSink();
         }
         const std::shared_ptr<DecodeStrand> strand{std::atomic_exchange(&m_strand, std::shared_ptr<DecodeStrand>{})};
@@ -2416,7 +2415,7 @@ void PlaybackSession::setVisible(bool visible) noexcept
     controlLock.unlock();
     m_impl->deliverEvents();
     if (refill)
-        m_impl->m_services->m_fileDemuxPool.wake(refill);
+        m_impl->m_services->m_demuxGroup.wake(refill);
     m_impl->wake(true);
 }
 
@@ -2461,7 +2460,7 @@ void PlaybackSession::setDecodeTierPolicy(DecodeTierPolicy policy) noexcept
         }
     }
     if (refill)
-        m_impl->m_services->m_fileDemuxPool.wake(refill);
+        m_impl->m_services->m_demuxGroup.wake(refill);
     m_impl->wake();
 }
 
@@ -2575,7 +2574,7 @@ void PlaybackSession::setAudioAudible(bool audible) noexcept
     controlLock.unlock();
     m_impl->deliverEvents();
     if (refill)
-        m_impl->m_services->m_fileDemuxPool.wake(refill);
+        m_impl->m_services->m_demuxGroup.wake(refill);
     m_impl->wake(true);
 }
 

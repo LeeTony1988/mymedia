@@ -1,4 +1,5 @@
 #include "demuxer.h"
+#include "thread_manager.h"
 #include <cmath>
 #include <limits>
 
@@ -77,7 +78,10 @@ Status Demuxer::open(const std::string& url, const DemuxerOpenOptions& options)
             ret = av_dict_set(&formatOptions, "stimeout", timeout.c_str(), 0);
     }
     if (ret >= 0)
+    {
+        ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock, options.cancelFlag, options.sourceCancelFlag};
         ret = avformat_open_input(&ctx, url.c_str(), nullptr, &formatOptions);
+    }
     av_dict_free(&formatOptions);
     AVFormatContextPtr context{ctx};
     if (ret < 0)
@@ -87,7 +91,10 @@ Status Demuxer::open(const std::string& url, const DemuxerOpenOptions& options)
         return ffError(ErrorCode::OpenFailed, ret);
     }
 
-    ret = avformat_find_stream_info(ctx, nullptr);
+    {
+        ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock, options.cancelFlag, options.sourceCancelFlag};
+        ret = avformat_find_stream_info(ctx, nullptr);
+    }
     if (ret < 0)
     {
         if (ret == AVERROR_EXIT || options.cancelled())
