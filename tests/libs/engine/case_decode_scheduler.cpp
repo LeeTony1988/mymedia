@@ -21,6 +21,11 @@ using mymedia::engine::DecodeScheduler;
 using mymedia::engine::DecodeSchedulerStats;
 using mymedia::engine::DecodeStrand;
 using mymedia::engine::DecodeStrandState;
+using mymedia::engine::ElasticGroupConfig;
+using mymedia::engine::ThreadManager;
+using mymedia::engine::ThreadManagerStats;
+using mymedia::engine::ThreadRole;
+using mymedia::engine::ThreadRoleStats;
 using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kSingleWorker{1U};
@@ -52,6 +57,18 @@ constexpr std::chrono::milliseconds kInFlightQuantumDuration{30ms};
 constexpr std::chrono::milliseconds kCloseWaitMinimum{10ms};
 constexpr std::chrono::milliseconds kCloseWaitTimeout{2000ms};
 constexpr std::chrono::milliseconds kAfterCloseObservation{80ms};
+
+constexpr ElasticGroupConfig kNoDemuxWorkers{0U, 0U};
+constexpr std::size_t kLazySoftwareWorkers{4U};
+constexpr std::size_t kCompetingStrands{2U};
+constexpr std::chrono::milliseconds kHardwareAgingDelay{25ms};
+constexpr std::chrono::milliseconds kAsyncCloseLimit{25ms};
+constexpr std::chrono::milliseconds kBlockedQuantumDuration{150ms};
+constexpr std::chrono::milliseconds kIdleCallbackHold{100ms};
+constexpr std::chrono::milliseconds kAudioObservation{40ms};
+constexpr std::chrono::milliseconds kPollCheckInterval{1ms};
+constexpr std::size_t kMinimumAudioPolls{2U};
+constexpr std::chrono::milliseconds kManagedShutdownTimeout{1500ms};
 
 template <typename Predicate>
 bool waitFor(std::mutex& mutex, std::condition_variable& condition, std::chrono::milliseconds timeout, Predicate predicate)
@@ -91,6 +108,263 @@ struct PriorityProbe
     std::shared_ptr<DecodeStrand> m_strand{};
 };
 
+void waitUntilDeadline(Clock::time_point deadline)
+{
+    // A single Windows sleep can return before the measured interval has elapsed.
+    while (Clock::now() < deadline)
+        std::this_thread::sleep_until(deadline);
+}
+
+void runDomainProbe(DecodeScheduler& scheduler, DecodeDomain domain, ThreadRole role)
+{
+    auto completed{std::make_shared<std::promise<void>>()};
+    auto strand{std::make_shared<DecodeStrand>([completed, domain, role] {
+        EXPECT_EQ(ThreadManager::currentRole(), role);
+        EXPECT_TRUE(DecodeScheduler::isWorkerThread());
+        EXPECT_EQ(DecodeScheduler::currentDomain(), domain);
+        completed->set_value();
+    })};
+    ASSERT_TRUE(strand->notifyWorkAvailable(scheduler, domain, DecodePriority::Normal));
+    ASSERT_EQ(completed->get_future().wait_for(kCompletionWaitTimeout), std::future_status::ready);
+    strand->close();
+}
+
+void expectNeverStarted(const ThreadManagerStats& stats, ThreadRole role)
+{
+    SCOPED_TRACE(static_cast<int>(role));
+    const ThreadRoleStats& group{stats.forRole(role)};
+    EXPECT_EQ(group.active, 0U);
+    EXPECT_EQ(group.idle, 0U);
+    EXPECT_EQ(group.peak, 0U);
+}
+
+TEST(DecodeSchedulerTest, LazyStartSoftwareAndAudioWorkersStayZeroUnderHwOnlyWork)
+{
+    auto threads{std::make_shared<ThreadManager>(kNoDemuxWorkers)};
+    DecodeScheduler scheduler{threads, kHardwareWorkerCount, kLazySoftwareWorkers};
+    const ThreadManagerStats initial{threads->stats()};
+    for (const ThreadRole role : {ThreadRole::DecodeHw, ThreadRole::DecodeSw, ThreadRole::DecodeAudio})
+        expectNeverStarted(initial, role);
+
+    runDomainProbe(scheduler, DecodeDomain::HardwareSubmit, ThreadRole::DecodeHw);
+    const ThreadManagerStats hwOnly{threads->stats()};
+    EXPECT_GE(hwOnly.forRole(ThreadRole::DecodeHw).peak, kSingleWorker);
+    expectNeverStarted(hwOnly, ThreadRole::DecodeSw);
+    expectNeverStarted(hwOnly, ThreadRole::DecodeAudio);
+
+    runDomainProbe(scheduler, DecodeDomain::SoftwareCompute, ThreadRole::DecodeSw);
+    runDomainProbe(scheduler, DecodeDomain::Audio, ThreadRole::DecodeAudio);
+}
+
+enum class Candidate { Normal, High, UrgentNormal, Control };
+
+void expectPickOrder(DecodeDomain domain, Candidate first, Candidate second, Candidate winner,
+                     std::chrono::milliseconds delay = 0ms)
+{
+    SCOPED_TRACE(static_cast<int>(domain));
+    SCOPED_TRACE(static_cast<int>(winner));
+    std::mutex mutex{};
+    std::condition_variable condition{};
+    std::vector<Candidate> picks{};
+    Clock::time_point firstPick{};
+    DecodeScheduler scheduler{kSingleWorker, kSoftwareWorkerCount};
+    std::promise<void> releaseOne{};
+    std::promise<void> releaseRest{};
+    const std::shared_future<void> firstGate{releaseOne.get_future().share()};
+    const std::shared_future<void> remainingGate{releaseRest.get_future().share()};
+    const std::size_t workers{domain == DecodeDomain::HardwareSubmit ? kSingleWorker : kSoftwareWorkerCount};
+    for (std::size_t index{}; index < workers; ++index)
+    {
+        auto entered{std::make_shared<std::promise<void>>()};
+        const std::shared_future<void> gate{index == 0U ? firstGate : remainingGate};
+        auto blocker{std::make_shared<DecodeStrand>([entered, gate] {
+            entered->set_value();
+            EXPECT_EQ(gate.wait_for(kCompletionWaitTimeout), std::future_status::ready);
+        })};
+        ASSERT_TRUE(blocker->notifyWorkAvailable(scheduler, domain, DecodePriority::Normal));
+        ASSERT_EQ(entered->get_future().wait_for(kStartWaitTimeout), std::future_status::ready);
+    }
+
+    const auto submit{[&](Candidate candidate) {
+        auto strand{std::make_shared<DecodeStrand>([&, candidate] {
+            std::lock_guard lock{mutex};
+            if (picks.empty())
+                firstPick = Clock::now();
+            picks.push_back(candidate);
+            condition.notify_all();
+        })};
+        strand->setUrgent(candidate == Candidate::UrgentNormal);
+        if (candidate == Candidate::Control)
+            return strand->notifyControlWorkAvailable(scheduler, domain);
+        const DecodePriority priority{candidate == Candidate::High ? DecodePriority::High : DecodePriority::Normal};
+        return strand->notifyWorkAvailable(scheduler, domain, priority);
+    }};
+    const Clock::time_point beforeSubmit{Clock::now()};
+    ASSERT_TRUE(submit(first));
+    const Clock::time_point deadline{Clock::now() + delay};
+    waitUntilDeadline(deadline);
+    ASSERT_TRUE(submit(second));
+    // Keep the other software worker parked until both callbacks have run.
+    releaseOne.set_value();
+    ASSERT_TRUE(waitFor(mutex, condition, kCompletionWaitTimeout, [&] { return picks.size() == kCompetingStrands; }));
+    releaseRest.set_value();
+    scheduler.shutdown();
+    ASSERT_EQ(picks.size(), kCompetingStrands);
+    EXPECT_EQ(picks.front(), winner);
+    EXPECT_EQ(picks.back(), winner == first ? second : first);
+    if (delay != 0ms)
+    {
+        EXPECT_GE(firstPick, deadline);
+        EXPECT_LT(firstPick - beforeSubmit, kAgingThresholdUs);
+    }
+}
+
+TEST(DecodeSchedulerTest, UrgentEmptyRingPreemptsNonUrgentHighPriorityAndControlBeatsUrgent)
+{
+    for (const DecodeDomain domain : {DecodeDomain::HardwareSubmit, DecodeDomain::SoftwareCompute})
+    {
+        expectPickOrder(domain, Candidate::High, Candidate::UrgentNormal, Candidate::UrgentNormal);
+        expectPickOrder(domain, Candidate::UrgentNormal, Candidate::Control, Candidate::Control);
+    }
+}
+
+TEST(DecodeSchedulerTest, HardwareDomainAgingThresholdIs16MsNot60Ms)
+{
+    expectPickOrder(DecodeDomain::HardwareSubmit, Candidate::Normal, Candidate::High, Candidate::Normal,
+                    kHardwareAgingDelay);
+}
+
+TEST(DecodeSchedulerTest, DecodeStrandCloseAsyncIsNonBlockingAndFiresOnClosedOnce)
+{
+    std::promise<void> entered{};
+    std::promise<void> release{};
+    std::promise<void> closed{};
+    std::atomic<bool> exited{};
+    std::atomic<unsigned> callbacks{};
+    std::atomic<unsigned> idleCallbacks{};
+    DecodeScheduler scheduler{kSingleWorker, kSoftwareWorkerCount};
+    auto strand{std::make_shared<DecodeStrand>([&] {
+        entered.set_value();
+        EXPECT_EQ(release.get_future().wait_for(kCloseWaitTimeout), std::future_status::ready);
+        exited.store(true);
+    })};
+    const auto onClosed{[&] {
+        EXPECT_TRUE(exited.load());
+        if (++callbacks == 1U)
+            closed.set_value();
+    }};
+    ASSERT_TRUE(strand->notifyWorkAvailable(scheduler, DecodeDomain::HardwareSubmit, DecodePriority::Normal));
+    ASSERT_EQ(entered.get_future().wait_for(kStartWaitTimeout), std::future_status::ready);
+    const Clock::time_point start{Clock::now()};
+    strand->closeAsync(onClosed);
+    EXPECT_LT(Clock::now() - start, kAsyncCloseLimit);
+    EXPECT_EQ(callbacks.load(), 0U);
+    waitUntilDeadline(start + kBlockedQuantumDuration);
+    EXPECT_FALSE(exited.load());
+    EXPECT_EQ(callbacks.load(), 0U);
+    release.set_value();
+    ASSERT_EQ(closed.get_future().wait_for(kCloseWaitTimeout), std::future_status::ready);
+    EXPECT_EQ(callbacks.load(), 1U);
+    strand->closeAsync(onClosed);
+    strand->close();
+    EXPECT_EQ(callbacks.load(), 1U);
+
+    auto idle{std::make_shared<DecodeStrand>()};
+    const std::thread::id caller{std::this_thread::get_id()};
+    idle->closeAsync([&, caller] {
+        EXPECT_EQ(std::this_thread::get_id(), caller);
+        ++idleCallbacks;
+    });
+    EXPECT_EQ(idleCallbacks.load(), 1U);
+    EXPECT_FALSE(idle->notifyWorkAvailable(scheduler, DecodeDomain::HardwareSubmit, DecodePriority::Normal));
+    idle->close();
+    EXPECT_EQ(idleCallbacks.load(), 1U);
+}
+
+TEST(DecodeSchedulerTest, CloseWaitsForIdleCloseAsyncCallbackToFinish)
+{
+    auto strand{std::make_shared<DecodeStrand>()};
+    ASSERT_EQ(strand->state(), DecodeStrandState::Idle);
+    std::promise<void> entered{};
+    std::promise<void> closing{};
+    std::atomic<bool> callbackFinished{false};
+    std::future<void> worker{std::async(std::launch::async, [&] {
+        const std::thread::id caller{std::this_thread::get_id()};
+        strand->closeAsync([&, caller] {
+            entered.set_value();
+            EXPECT_EQ(std::this_thread::get_id(), caller);
+            ASSERT_EQ(closing.get_future().wait_for(kStartWaitTimeout), std::future_status::ready);
+            waitUntilDeadline(Clock::now() + kIdleCallbackHold);
+            strand->close();
+            callbackFinished.store(true);
+        });
+    })};
+
+    ASSERT_EQ(entered.get_future().wait_for(kStartWaitTimeout), std::future_status::ready);
+    const Clock::time_point start{Clock::now()};
+    closing.set_value();
+    strand->close();
+    // Check before joining the callback thread so a premature return cannot be hidden.
+    EXPECT_TRUE(callbackFinished.load());
+    EXPECT_GE(Clock::now() - start, kIdleCallbackHold);
+    worker.get();
+}
+
+TEST(DecodeSchedulerTest, AudioWatchOnlyPollsActiveStrandsAndStopsAfterUnwatch)
+{
+    std::atomic<std::size_t> pollsA{};
+    std::atomic<std::size_t> pollsB{};
+    auto strandA{std::make_shared<DecodeStrand>()};
+    auto strandB{std::make_shared<DecodeStrand>()};
+    auto threads{std::make_shared<ThreadManager>(kNoDemuxWorkers)};
+    DecodeScheduler scheduler{threads, kSingleWorker, kSoftwareWorkerCount};
+    // Count at callback entry so unwatch cannot hold up an in-flight increment.
+    scheduler.watchAudio(strandA, [&] { ++pollsA; });
+    scheduler.watchAudio(strandB, [&] { ++pollsB; });
+    const Clock::time_point deadline{Clock::now() + kStartWaitTimeout};
+    while ((pollsA.load() < kMinimumAudioPolls || pollsB.load() < kMinimumAudioPolls) && Clock::now() < deadline)
+        std::this_thread::sleep_for(kPollCheckInterval);
+    ASSERT_GE(pollsA.load(), kMinimumAudioPolls);
+    ASSERT_GE(pollsB.load(), kMinimumAudioPolls);
+
+    scheduler.unwatchAudio(strandB);
+    pollsA.store(0U);
+    pollsB.store(0U);
+    waitUntilDeadline(Clock::now() + kAudioObservation);
+    EXPECT_GE(pollsA.load(), kMinimumAudioPolls);
+    EXPECT_EQ(pollsB.load(), 0U);
+
+    scheduler.unwatchAudio(strandA);
+    pollsA.store(0U);
+    waitUntilDeadline(Clock::now() + kAudioObservation);
+    EXPECT_EQ(pollsA.load(), 0U);
+    EXPECT_EQ(pollsB.load(), 0U);
+    scheduler.shutdown();
+    EXPECT_EQ(threads->reclaimingCount(), 0U);
+}
+
+TEST(DecodeSchedulerTest, DecodeSchedulerShutdownDrainsManagedGroupsCleanly)
+{
+    auto threads{std::make_shared<ThreadManager>(kNoDemuxWorkers)};
+    DecodeScheduler scheduler{threads, kHardwareWorkerCount, kSoftwareWorkerCount};
+    runDomainProbe(scheduler, DecodeDomain::HardwareSubmit, ThreadRole::DecodeHw);
+    runDomainProbe(scheduler, DecodeDomain::SoftwareCompute, ThreadRole::DecodeSw);
+    runDomainProbe(scheduler, DecodeDomain::Audio, ThreadRole::DecodeAudio);
+    scheduler.shutdown(kManagedShutdownTimeout);
+    const ThreadManagerStats stopped{threads->stats()};
+    for (const ThreadRole role : {ThreadRole::DecodeHw, ThreadRole::DecodeSw, ThreadRole::DecodeAudio})
+    {
+        SCOPED_TRACE(static_cast<int>(role));
+        const ThreadRoleStats& group{stopped.forRole(role)};
+        EXPECT_EQ(group.active, 0U);
+        EXPECT_EQ(group.idle, 0U);
+        EXPECT_EQ(group.reclaiming, 0U);
+    }
+    for (const DecodeDomain domain : {DecodeDomain::HardwareSubmit, DecodeDomain::SoftwareCompute, DecodeDomain::Audio})
+        EXPECT_FALSE(scheduler.enqueue(std::make_shared<DecodeStrand>(), domain));
+    EXPECT_TRUE(threads->shutdownAll(kManagedShutdownTimeout));
+}
+
 TEST(DecodeSchedulerTest, AudioProgressesWhileHardwareQueueIsBlockedAndWaitIsSampled)
 {
     std::promise<void> started{};
@@ -103,7 +377,8 @@ TEST(DecodeSchedulerTest, AudioProgressesWhileHardwareQueueIsBlockedAndWaitIsSam
     })};
     auto hw{std::make_shared<DecodeStrand>([&] { hwDone.set_value(); })};
     auto audio{std::make_shared<DecodeStrand>([&] { audioDone.set_value(DecodeScheduler::currentDomain()); })};
-    DecodeScheduler scheduler{kSingleWorker, kSoftwareWorkerCount};
+    auto threads{std::make_shared<ThreadManager>(ElasticGroupConfig{0U, 0U})};
+    DecodeScheduler scheduler{threads, kSingleWorker, kSoftwareWorkerCount};
     ASSERT_TRUE(blocker->notifyWorkAvailable(scheduler, DecodeDomain::HardwareSubmit, DecodePriority::High));
     ASSERT_EQ(started.get_future().wait_for(kStartWaitTimeout), std::future_status::ready);
     ASSERT_TRUE(hw->notifyWorkAvailable(scheduler, DecodeDomain::HardwareSubmit, DecodePriority::High));
@@ -359,7 +634,7 @@ TEST(DecodeSchedulerTest, WorkerCanShutDownOwnScheduler)
     ASSERT_TRUE(strand->notifyControlWorkAvailable(scheduler, DecodeDomain::SoftwareCompute));
     EXPECT_EQ(returned.get_future().wait_for(kCompletionWaitTimeout), std::future_status::ready);
     strand->close();
-    EXPECT_FALSE(scheduler.enqueue(strand, DecodeDomain::SoftwareCompute, DecodePriority::Normal));
+    EXPECT_FALSE(scheduler.enqueue(strand, DecodeDomain::SoftwareCompute));
 }
 
 TEST(DecodeSchedulerTest, CrossWorkerCloseWaitsForTargetQuantum)
