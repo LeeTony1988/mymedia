@@ -1,5 +1,7 @@
 # MyMedia M2 架构设计文档（完整单路点播）
 
+> **状态横幅**：本文档已由 [architecture_concurrency_refactor.md](architecture_concurrency_refactor.md) 取代并归档，仅保留作历史背景参考。
+
 > 状态：已完成并验收（含 Player 三模块拆分与审查 P1 全清）  
 > 前置基线：[architecture_m1.md](architecture_m1.md)、[AGENTS.md](../AGENTS.md)  
 > 适用范围：`libs/base`、`libs/engine`、`apps/player_sdl` 及对应 `tests/` 单元与集成测试

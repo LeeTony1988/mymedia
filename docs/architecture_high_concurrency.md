@@ -1,5 +1,7 @@
 # MyMedia 高并发多路调度架构设计文档（32–64+ 路视频墙引擎）
 
+> **状态横幅**：本文档已由 [architecture_concurrency_refactor.md](architecture_concurrency_refactor.md) 取代并归档，仅保留作历史背景参考。
+
 > 状态：架构设计评审稿（待拍板后按阶段 A → B → C 推进实施）  
 > 前置基线：[roadmap.md](roadmap.md)、[architecture_m1.md](architecture_m1.md)、[architecture_m2.md](architecture_m2.md)、[architecture_qt6_ui.md](architecture_qt6_ui.md)、[AGENTS.md](../AGENTS.md)  
 > 适用范围：`libs/base`、`libs/engine`、`libs/backends/audio_sdl`、`libs/protocol`（阶段 C）、`apps/player_qt6` 及对应 `tests/`

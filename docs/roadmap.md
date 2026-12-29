@@ -25,10 +25,12 @@
 | **M1：最小可播原型** | 已完成 | 单路本地文件解封装 + 软解音视频 + 最简音画同步 + SDL2 画面与声音输出 |
 | **M2：完整单路点播** | 已完成 | 已实现暂停/恢复、Seek、代次（Epoch）控制、队列刷新与时钟重置，完成 `PlayerControl` / `PlayerPipeline` / `Player` 三模块拆分，提供 `mymedia_player_sdl_core`，101+ 项测试通过 |
 | **M3：音频后端解耦与 Qt6/QML 界面（提前落地）** | 已完成 | 已提炼 `libs/backends/audio_sdl`（补齐音量/静音），清理 `apps/player_sdl`；完成 Qt6.9 Quick/RHI（`YUV420P`/`NV12` GPU Shader）深灰简约模块化 QML 界面、本地播放列表、3 态循环、OSD 与中英多语言（详见 [architecture_qt6_ui.md](architecture_qt6_ui.md)） |
-| **M4：硬解零拷贝与字幕** | 待讨论 | D3D11VA 硬解零拷贝导入与软解回退、内嵌/外挂字幕解析与渲染 |
-| **M5：多路与实时混音** | 待讨论 | 多实例会话、1/4/9/16 分屏、RT-Safe 无锁音频路由/混音/保调变速 |
-| **M6：网络流与直播** | 待讨论 | 网络源超时/重连/取消、`SourceManager` 单飞复用、`LiveStreamHub` 1→N 扇出、无转码直录 |
-| **M7：自研协议（可选）** | 待讨论 | Boost.Asio RTMP 客户端/服务端与协议源工厂动态切换 |
+| **M4：硬解零拷贝与字幕** | 已落地（现行实现） | 已落地 D3D11VA 硬件解码、共享帧导入、P010/NV12 路径与软解回退，并有 GPU/CPU 对照测试；字幕解析与渲染尚未纳入现行实现 |
+| **M5：多路与实时混音** | 已落地（现行实现） | 已落地 `EngineRuntime` / `PlaybackSession` 多实例会话、1/4/9/16/32/64 路窗格、`AudioRouter` RT-Safe 混音、焦点音频与无头多流测试 |
+| **M6：网络流与直播** | 已落地（现行实现） | 已落地 `SourceManager` 单飞复用、`LiveStreamHub` 1→N 扇出、FFmpeg 网络源取消与重连策略、无转码直录接口及集成测试 |
+| **M7：自研协议（可选）** | 已落地（现行实现） | 已落地可选 `libs/protocol` Boost.Asio `IoContextPool`、RTMP/RTSP/HTTP-FLV 客户端与协议源工厂回退路径，并覆盖解析器和 loopback 集成测试 |
+
+当前主线已转入 [architecture_concurrency_refactor.md](architecture_concurrency_refactor.md) 定义的并发、渲染与控制面重构计划（Phase 0–6）。上表记录的是 M4–M7 在重构开始前的现行实现基线，后续阶段将按该架构文档收敛线程、渲染和控制面，避免继续扩展旧的双轨实现。
 
 
 ## M1 实现与验证
