@@ -68,7 +68,7 @@ void pump(std::chrono::milliseconds duration)
 // through a test-only member pointer without changing the production class or ABI.
 struct RuntimeMember
 {
-    using Pointer = std::unique_ptr<EngineRuntime> MultiPaneController::*;
+    using Pointer = std::shared_ptr<EngineRuntime> MultiPaneController::*;
     friend Pointer runtimeMember(RuntimeMember);
 };
 
@@ -154,6 +154,7 @@ constexpr double kLoopProgressThresholdSec{0.4};
 constexpr double kLoopRestartThresholdSec{0.3};
 constexpr std::array<double, 5> kSeekDragTargets{0.1, 0.2, 0.3, 0.4, 0.5};
 constexpr double kPersistedVolume{0.42};
+constexpr double kBoostTestVolume{0.6};
 constexpr int kPersistedWindowWidth{1440};
 constexpr int kPersistedWindowHeight{900};
 
@@ -279,7 +280,9 @@ TEST_F(MultiPaneControllerTest, PlaybackErrorReleasesResourcesAndAllowsRetry)
     error.error.message = "Playback failed";
     (controller.*eventMember(EventMember{}))(kFirst, pane.m_sessionGeneration, error);
     ASSERT_TRUE(waitUntil([&] { return controller.hasError(); }));
-    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+    EXPECT_TRUE(waitUntil([&] {
+        return controller.runtimeActiveSessions() == 0 && router.stats().activeTrackCount == 0U;
+    }));
     EXPECT_EQ(scheduled.count(kFirst), 0U);
     EXPECT_EQ(router.stats().activeTrackCount, 0U);
     EXPECT_EQ(pane.m_audioTrack, kInvalidAudioTrackId);
@@ -335,31 +338,50 @@ TEST_F(MultiPaneControllerTest, PlayAllCancelsOpeningPauseWithoutChangingIdlePan
     ASSERT_TRUE(controller.openFile(m_videoPath));
     ASSERT_TRUE(controller.opening());
     controller.pauseAllPanes();
-    EXPECT_TRUE(panes[kFirst].m_pauseRequested);
-    EXPECT_FALSE(panes[kSecond].m_pauseRequested);
+    EXPECT_TRUE(panes[kFirst].m_desiredPaused);
+    EXPECT_FALSE(panes[kSecond].m_desiredPaused);
     controller.playAllPanes();
-    EXPECT_FALSE(panes[kFirst].m_pauseRequested);
+    EXPECT_FALSE(panes[kFirst].m_desiredPaused);
     ASSERT_TRUE(waitUntil([&] { return !controller.opening(); }));
     EXPECT_TRUE(controller.playing());
     EXPECT_EQ(sessionAt(controller, kFirst)->state(), PlayerState::Playing);
 }
 
-TEST_F(MultiPaneControllerTest, AmplifiedGainSurvivesShortcutAndShutdown)
+TEST_F(MultiPaneControllerTest, ShortcutPersistsNormalizedVolumeWithoutBoost)
 {
-    constexpr double kBoost{1.75};
+    constexpr double kMinimum{0.0};
+    constexpr double kMaximum{1.0};
     constexpr double kStep{0.125};
+    constexpr double kAdjustedVolume{kBoostTestVolume - kStep};
     AppConfigStore store{m_directory.path()};
     MultiPaneController controller{&store};
+    PaneObject* const pane{controller.pane(kFirst)};
+    ASSERT_NE(pane, nullptr);
+    EXPECT_DOUBLE_EQ(controller.minimumGain(), kMinimum);
+    EXPECT_DOUBLE_EQ(controller.maximumGain(), kMaximum);
     EXPECT_DOUBLE_EQ(controller.volume(), AppConfig::kDefaultVolume);
-    controller.setPaneGain(kFirst, kBoost);
+    controller.setPaneGain(kFirst, kMaximum + kStep);
+    EXPECT_DOUBLE_EQ(controller.volume(), kMaximum);
+    EXPECT_FALSE(pane->gainBoost());
+    controller.setPaneGain(kFirst, kBoostTestVolume);
+    controller.setPaneGainBoost(kFirst, true);
+    EXPECT_TRUE(pane->gainBoost());
+    EXPECT_DOUBLE_EQ(controller.volume(), kBoostTestVolume);
+    EXPECT_DOUBLE_EQ(pane->gain(), kBoostTestVolume);
     controller.adjustVolume(-kStep);
-    EXPECT_DOUBLE_EQ(controller.volume(), kBoost - kStep);
+    EXPECT_TRUE(pane->gainBoost());
+    EXPECT_DOUBLE_EQ(controller.volume(), kAdjustedVolume);
+    controller.setPaneGainBoost(kFirst, false);
+    EXPECT_FALSE(pane->gainBoost());
+    EXPECT_DOUBLE_EQ(controller.volume(), kAdjustedVolume);
+    controller.setPaneGainBoost(kFirst, true);
     controller.shutdown();
-    EXPECT_FLOAT_EQ(store.load().volume, kBoost - kStep);
+    EXPECT_DOUBLE_EQ(store.load().volume, kAdjustedVolume);
     MultiPaneController restored{&store};
-    EXPECT_DOUBLE_EQ(restored.volume(), kBoost - kStep);
-    restored.setFocusedVolume(restored.maximumGain() + kStep);
-    EXPECT_DOUBLE_EQ(restored.volume(), AppConfig::kMaxVolume);
+    EXPECT_DOUBLE_EQ(restored.volume(), kAdjustedVolume);
+    EXPECT_FALSE(restored.pane(kFirst)->gainBoost());
+    restored.setFocusedVolume(kMinimum - kStep);
+    EXPECT_DOUBLE_EQ(restored.volume(), kMinimum);
 }
 
 TEST_F(MultiPaneControllerTest, SchedulerStopsAfterReentrantRemovalAndVisibilityChange)
@@ -405,6 +427,56 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_01_AudioOnlyActivatesFocusedTrack)
     EXPECT_GT(sessionAt(controller, kFirst)->stats().decodedAudioFrames, 0U);
 }
 
+TEST_F(MultiPaneControllerTest, FocusedVideoRetriesFullAudioRouterAndRetiresTrackOnClose)
+{
+    VideoItem item{};
+    MultiPaneController controller{};
+    controller.attachPaneVideoItem(kFirst, &item);
+    AudioRouter& router{*(controller.*runtimeMember(RuntimeMember{}))->audioRouter()};
+    const auto& pane{(controller.*panesMember(PanesMember{}))[kFirst]};
+    std::array<AudioTrackId, kMaxAudioRouterTracks> reserved{};
+    const auto cleanup{qScopeGuard([&] {
+        for (const AudioTrackId id : reserved)
+            if (id != kInvalidAudioTrackId)
+                router.unregisterTrack(id);
+    })};
+    for (AudioTrackId& id : reserved)
+    {
+        id = router.registerTrack({}, true);
+        ASSERT_NE(id, kInvalidAudioTrackId);
+    }
+    ASSERT_EQ(router.stats().activeTrackCount, kMaxAudioRouterTracks);
+    ASSERT_TRUE(controller.openFile(QString::fromStdString(stage_b::samplePath())));
+    ASSERT_TRUE(waitUntil([&] { return controller.playing() && item.hasFrame(); }))
+        << controller.errorMessage().toStdString();
+    ASSERT_TRUE(controller.hasAudio());
+    const std::shared_ptr<PlaybackSession> session{pane.m_session};
+    ASSERT_NE(session, nullptr);
+    ASSERT_EQ(pane.m_audioTrack, kInvalidAudioTrackId);
+    ASSERT_EQ(session->audioTrackId(), kInvalidAudioTrackId);
+    ASSERT_EQ(router.stats().audibleTrackCount, 0U);
+
+    // Only the periodic metrics refresh can retry this unchanged route.
+    router.unregisterTrack(reserved.back());
+    reserved.back() = kInvalidAudioTrackId;
+    ASSERT_TRUE(waitUntil([&] {
+        return pane.m_audioTrack != kInvalidAudioTrackId && pane.m_audioTrack == session->audioTrackId()
+            && session->stats().audioState == AudioActivationState::Active
+            && router.readTrackClockSnapshot(pane.m_audioTrack).valid;
+    }));
+    const AudioTrackId recovered{pane.m_audioTrack};
+    ASSERT_EQ(router.stats().activeTrackCount, kMaxAudioRouterTracks);
+    ASSERT_EQ(router.stats().audibleTrackCount, kSingle);
+
+    // Inspect the router before pumping events or waiting for the close dispatcher.
+    controller.closePane(kFirst);
+    EXPECT_EQ(session->audioTrackId(), kInvalidAudioTrackId);
+    EXPECT_EQ(pane.m_audioTrack, kInvalidAudioTrackId);
+    EXPECT_FALSE(router.readTrackClockSnapshot(recovered).valid);
+    EXPECT_EQ(router.stats().activeTrackCount, kMaxAudioRouterTracks - kSingle);
+    EXPECT_EQ(router.stats().audibleTrackCount, 0U);
+}
+
 TEST_F(MultiPaneControllerTest, TC_CTRL_01_PersistenceExcludesLayoutAndMixMode)
 {
     ASSERT_NO_FATAL_FAILURE(generateShortMedia());
@@ -432,7 +504,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_01_PersistenceExcludesLayoutAndMixMode)
         ASSERT_TRUE(QFile::exists(store.filePath()));
         const AppConfig saved{store.load()};
         EXPECT_EQ(saved.language, i18n.language());
-        EXPECT_FLOAT_EQ(saved.volume, static_cast<float>(kPersistedVolume));
+        EXPECT_DOUBLE_EQ(saved.volume, kPersistedVolume);
         EXPECT_TRUE(saved.muted);
         EXPECT_EQ(saved.playlist.join('|').toStdString(), m_audioPath.toStdString());
     }
@@ -441,7 +513,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_01_PersistenceExcludesLayoutAndMixMode)
     MultiPaneController restored{&store, &i18n};
     EXPECT_TRUE(i18n.isChinese());
     EXPECT_EQ(restored.fontFamily(), fonts.front());
-    EXPECT_FLOAT_EQ(restored.volume(), static_cast<float>(kPersistedVolume));
+    EXPECT_DOUBLE_EQ(restored.volume(), kPersistedVolume);
     EXPECT_TRUE(restored.muted());
     EXPECT_EQ(restored.loopMode(), kLoopSingle);
     EXPECT_EQ(restored.windowWidth(), kPersistedWindowWidth);
@@ -471,12 +543,17 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_02_ThrottlesDragSeekAndCompletesAccurate
         controller.seekDragTo(target);
     const StreamEpoch preview{session->stats().streamEpoch};
     EXPECT_EQ(preview, initial + 1);
+    controller.setPanePaused(kFirst, true);
+    const auto& pane{(controller.*panesMember(PanesMember{}))[kFirst]};
+    EXPECT_EQ(pane.m_expectedEpoch, preview);
+    ASSERT_TRUE(waitUntil([&] { return item.pausedFrame().frame.epoch == preview && !pane.m_waitForLanding; }));
     controller.endSeekDrag(kSeekTargetSec);
     pump(kRefresh);
     EXPECT_GT(session->stats().streamEpoch, preview);
     EXPECT_TRUE(waitUntil([&] { return std::abs(controller.positionSec() - kSeekTargetSec) < kSeekToleranceSec; },
         kSeekWaitTimeout));
     EXPECT_NEAR(controller.positionSec(), kSeekTargetSec, kSeekToleranceSec);
+    EXPECT_EQ(item.pausedFrame().frame.epoch, session->stats().streamEpoch);
     EXPECT_TRUE(controller.paused());
     EXPECT_EQ(session->state(), PlayerState::Paused);
 }
@@ -519,7 +596,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_03_LoopSingle)
     ASSERT_NE(scheduler, nullptr);
     const auto& scheduled{scheduler->*scheduledPanesMember(ScheduledPanesMember{})};
     ASSERT_EQ(scheduled.count(kFirst), 1U);
-    EXPECT_TRUE(scheduled.at(kFirst).visible);
+    EXPECT_TRUE(scheduled.at(kFirst).m_visible);
     EXPECT_TRUE(waitUntil([&] {
         return controller.playing() && controller.positionSec() >= kLoopProgressThresholdSec;
     }, kLoopWaitTimeout));
@@ -527,7 +604,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_03_LoopSingle)
     EXPECT_FALSE(controller.hasError());
 }
 
-TEST_F(MultiPaneControllerTest, LoopSingleReplayErrorFallsBackToRetryOpen)
+TEST_F(MultiPaneControllerTest, LoopSingleReplayErrorSurfacesError)
 {
     ASSERT_NO_FATAL_FAILURE(generateShortMedia());
     VideoItem item{};
@@ -535,38 +612,46 @@ TEST_F(MultiPaneControllerTest, LoopSingleReplayErrorFallsBackToRetryOpen)
     controller.attachPaneVideoItem(kFirst, &item);
     controller.setLoopMode(kLoopSingle);
     ASSERT_TRUE(controller.openFile(m_videoPath));
-    ASSERT_TRUE(waitUntil([&] { return controller.playing(); }));
+    ASSERT_TRUE(waitUntil([&] { return controller.playing() && item.hasFrame(); }));
     PlaybackSession* const original{sessionAt(controller, kFirst)};
     ASSERT_NE(original, nullptr);
     auto& pane{(controller.*panesMember(PanesMember{}))[kFirst]};
+    VsyncScheduler* const scheduler{controller.findChild<VsyncScheduler*>()};
+    ASSERT_NE(scheduler, nullptr);
+    const auto& scheduled{scheduler->*scheduledPanesMember(ScheduledPanesMember{})};
+    AudioRouter& router{*(controller.*runtimeMember(RuntimeMember{}))->audioRouter()};
+    ASSERT_EQ(scheduled.count(kFirst), 1U);
+    ASSERT_NE(pane.m_audioTrack, kInvalidAudioTrackId);
+    ASSERT_EQ(router.stats().activeTrackCount, kSingle);
     const StreamEpoch epoch{original->stats().streamEpoch};
-    const uint64_t generation{pane.m_sessionGeneration};
     // Replay advances the stream epoch before its asynchronous seek lands.
-    // An error tagged with that pending epoch must fall back to one retry-open
-    // instead of terminating the session.
+    // A failure tagged with that epoch is surfaced to the user.
     const StreamEpoch replayEpoch{epoch + 1U};
-    pane.m_replayPending = replayEpoch;
+    pane.m_expectedEpoch = replayEpoch;
     PlayerEvent error{};
     error.type = PlayerEventType::Error;
     error.epoch = replayEpoch;
     error.error.message = "Replay seek failed";
     (controller.*eventMember(EventMember{}))(kFirst, pane.m_sessionGeneration, error);
-    const bool retried{waitUntil([&] {
-        return pane.m_sessionGeneration > generation && sessionAt(controller, kFirst) != nullptr
-            && controller.playing() && !controller.opening();
-    })};
-    ASSERT_TRUE(retried) << "state=" << controller.stateName().toStdString()
-        << " opening=" << controller.opening()
-        << " generation=" << generation << "->" << pane.m_sessionGeneration
-        << " session=" << (sessionAt(controller, kFirst) != nullptr)
-        << " epoch=" << replayEpoch << " current=" << (sessionAt(controller, kFirst)
-            ? sessionAt(controller, kFirst)->stats().streamEpoch : kInvalidEpoch)
-        << " replayPending=" << pane.m_replayPending.has_value()
-        << " error=" << controller.errorMessage().toStdString();
-    EXPECT_FALSE(pane.m_replayPending.has_value());
-    EXPECT_FALSE(controller.hasError());
+    ASSERT_TRUE(waitUntil([&] { return controller.hasError(); }));
+    const uint64_t failedRequest{pane.m_openRequestId};
+    EXPECT_TRUE(waitUntil([&] {
+        return controller.runtimeActiveSessions() == 0 && router.stats().activeTrackCount == 0U;
+    }));
+    pump(kSettle);
+    EXPECT_EQ(pane.m_openRequestId, failedRequest);
+    EXPECT_EQ(sessionAt(controller, kFirst), nullptr);
+    EXPECT_EQ(scheduled.count(kFirst), 0U);
+    EXPECT_EQ(pane.m_audioTrack, kInvalidAudioTrackId);
+    EXPECT_FALSE(item.hasFrame());
+    EXPECT_FALSE(item.hasGpuLease());
+    EXPECT_EQ(pane.m_expectedEpoch, kInvalidEpoch);
+    EXPECT_TRUE(controller.hasError());
+    EXPECT_EQ(controller.stateName(), PlayerKeys::kError);
+    EXPECT_EQ(controller.errorMessage(), QString::fromStdString(error.error.message));
+    EXPECT_FALSE(controller.opening());
+    EXPECT_FALSE(controller.hasMedia());
     EXPECT_EQ(controller.currentPath(), m_videoPath);
-    ASSERT_TRUE(waitUntil([&] { return item.hasFrame() || item.hasGpuLease(); }));
 }
 
 TEST_F(MultiPaneControllerTest, TC_CTRL_03_PlaylistAdvanceAndWrap)
@@ -708,7 +793,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_04_CancelAndReplaceInFlightOpen)
         else
         {
             EXPECT_TRUE(pane->stateName() == "Stopped" || pane->stateName() == "Idle");
-            EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+            EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
         }
     }
 }
@@ -888,7 +973,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_06_LayoutsAndDoubleClickZoomVisibility)
     for (int index{kSecond}; index < kQuad; ++index)
         EXPECT_EQ(sessionAt(controller, index), nullptr);
     controller.shutdown();
-    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+    EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
 }
 
 TEST_F(MultiPaneControllerTest, WindowDestroyedBeforeControllerShutdownDoesNotCrash)
@@ -900,7 +985,7 @@ TEST_F(MultiPaneControllerTest, WindowDestroyedBeforeControllerShutdownDoesNotCr
     window.reset();
     ASSERT_TRUE(observed.isNull());
     EXPECT_NO_THROW(controller.shutdown());
-    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+    EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
 }
 
 TEST_F(MultiPaneControllerTest, VideoItemKeepsFirstGpuPublicationUntilRenderOrDeactivation)
@@ -1043,6 +1128,29 @@ TEST_F(MultiPaneControllerTest, PauseBeforeFirstSyncDrawsAndRestoresFirstFrame)
     const VideoItem::PausedFrame saved{first.pausedFrame()};
     EXPECT_FALSE(saved.frame.gpuFrame.frameLease);
     ASSERT_TRUE(d3d ? saved.slot != nullptr : saved.frame.valid());
+    VsyncScheduler* const scheduler{controller.findChild<VsyncScheduler*>()};
+    ASSERT_NE(scheduler, nullptr);
+    const StreamEpoch pausedEpoch{controller.paneSessionStats(kFirst)->streamEpoch};
+    scheduler->setWindowSuspended(true);
+    EXPECT_FALSE(first.hasFrame());
+    EXPECT_FALSE(controller.paneSessionStats(kFirst)->visible);
+    controller.setLayoutCount(kQuad);
+    VideoItem hidden{};
+    controller.attachPaneVideoItem(kSecond, &hidden);
+    ASSERT_TRUE(controller.openPane(kSecond, QString::fromStdString(stage_b::samplePath())));
+    ASSERT_TRUE(waitUntil([&] { return controller.pane(kSecond)->playing(); }));
+    pump(kSettle);
+    ASSERT_TRUE(controller.paneSessionStats(kSecond).has_value());
+    EXPECT_FALSE(controller.paneSessionStats(kSecond)->visible);
+    EXPECT_EQ(controller.paneSessionStats(kSecond)->decodedVideoFrames, 0U);
+    EXPECT_FALSE(hidden.hasFrame());
+    scheduler->setWindowSuspended(false);
+    EXPECT_TRUE(first.hasFrame());
+    EXPECT_TRUE(controller.paneSessionStats(kFirst)->visible);
+    EXPECT_EQ(controller.paneSessionStats(kFirst)->streamEpoch, pausedEpoch);
+    EXPECT_EQ(first.pausedFrame().slot, saved.slot);
+    ASSERT_TRUE(waitUntil([&] { return hidden.hasFrame(); }));
+    controller.closePane(kSecond);
     controller.detachPaneVideoItem(kFirst, &first);
     first.setVisible(false);
     VideoItem second{window.contentItem()};
@@ -1099,13 +1207,13 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_07_BatchFillTransportAndClose)
     pump(kSettle);
     for (int index{}; index < kQuad; ++index)
         EXPECT_EQ(controller.pane(index)->stateName().toStdString(), "Stopped") << index;
-    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+    EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
     ASSERT_EQ(controller.fillCurrentGrid(first), kQuad);
     ASSERT_TRUE(waitUntil([&] { return allPlaying(controller); }));
     controller.closeAllPanes();
     pump(kSettle);
     EXPECT_TRUE(allPanes(controller, [](const PaneObject& pane) { return !pane.hasMedia() && !pane.playing(); }));
-    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+    EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
 }
 
 TEST_F(MultiPaneControllerTest, TC_CTRL_07_UiPoliciesReachPlaybackSessions)
@@ -1322,7 +1430,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_08_FocusOnlyKeepsNonFocusPanesDormantAnd
     EXPECT_DOUBLE_EQ(controller.pane(kNewFocus)->gain(), kInitialGain);
     controller.adjustVolume(kVolumeDelta);
     EXPECT_DOUBLE_EQ(controller.volume(), kInitialGain + kVolumeDelta);
-    EXPECT_FLOAT_EQ(panes[kNewFocus].m_gain, kInitialGain + kVolumeDelta);
+    EXPECT_DOUBLE_EQ(panes[kNewFocus].m_gain, kInitialGain + kVolumeDelta);
     controller.setPaneMuted(kOther, true);
     pump(kSettle);
     EXPECT_EQ(router.stats().audibleTrackCount, kFourTracks - kOneTrack);
@@ -1367,7 +1475,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_08_FocusOnlyKeepsNonFocusPanesDormantAnd
 
     controller.shutdown();
     EXPECT_EQ(router.stats().activeTrackCount, 0U);
-    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+    EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
 }
 TEST_F(MultiPaneControllerTest, TC_CTRL_09_RuntimeAndFocusedOsdSwitchLanguages)
 {
@@ -1381,6 +1489,8 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_09_RuntimeAndFocusedOsdSwitchLanguages)
     controller.setOsdVisible(true);
     ASSERT_TRUE(controller.openFocused(QString::fromStdString(stage_b::samplePath())));
     ASSERT_TRUE(waitUntil([&] { return controller.playing(); }));
+    controller.setFocusedVolume(kBoostTestVolume);
+    controller.setPaneGainBoost(kFirst, true);
     pump(kRefresh);
     EngineRuntime& runtime{*(controller.*runtimeMember(RuntimeMember{}))};
     const AudioRouterStats audio{runtime.audioRouter()->stats()};
@@ -1406,6 +1516,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_09_RuntimeAndFocusedOsdSwitchLanguages)
     EXPECT_TRUE(global.contains(audioLine)) << audioLine.toStdString();
     EXPECT_TRUE(global.contains(controller.streamBackend(), Qt::CaseInsensitive));
     EXPECT_TRUE(focused.contains(controller.focusedPaneObject()->displaySource()));
+    EXPECT_TRUE(focused.contains(QStringLiteral("120%")));
     for (const char* field : {"Source", "Playing", "Tier", "fps", "Packets", "Clock"})
         EXPECT_TRUE(focused.contains(QLatin1String{field}, Qt::CaseInsensitive)) << field;
     EXPECT_TRUE(focused.contains(controller.focusedPaneObject()->hwActive() ? "HW" : "SW"));
@@ -1564,7 +1675,7 @@ TEST_F(MultiPaneControllerTest, TC_QML_01_AllComponentsLoadWithoutWarnings)
         controller.shutdown();
         object.reset();
         pump(kSettle);
-        EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+        EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
     }
 }
 
@@ -1800,7 +1911,7 @@ TEST_F(MultiPaneControllerTest, TC_QML_02_MainRuntimeLoadersAndShutdown)
         ASSERT_TRUE(waitUntil([&] { return allPlaying(controller); }));
         ASSERT_NO_FATAL_FAILURE(checkPaneItems(*window, controller, count, true));
         controller.closeAllPanes();
-        EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+        EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
     }
     controller.setOsdVisible(true);
     pump(kRefresh);
@@ -1846,7 +1957,7 @@ TEST_F(MultiPaneControllerTest, TC_QML_02_MainRuntimeLoadersAndShutdown)
     controller.shutdown();
     root.reset();
     pump(kSettle);
-    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+    EXPECT_TRUE(waitUntil([&] { return controller.runtimeActiveSessions() == 0; }));
 }
 
 TEST_F(MultiPaneControllerTest, TC_QML_02_KeepsTransportCenteredAndPlaybackIconsInSync)

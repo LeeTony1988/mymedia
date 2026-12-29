@@ -706,11 +706,11 @@ TEST_F(EpochFenceTest, ConcurrentCloseWaitsForSingleStoppedCallbackOnSameSession
 {
     constexpr std::size_t kCallers{8U};
     constexpr std::chrono::milliseconds kEarlyReturnProbe{50ms};
-    CloseObserver observer{};
+    auto observer{std::make_shared<CloseObserver>()};
     EngineRuntime runtime{};
     std::shared_ptr<PlaybackSession> session{runtime.createSession()};
     ASSERT_NE(session, nullptr);
-    ASSERT_TRUE(session->open(m_longClip, nullptr, &observer).ok());
+    ASSERT_TRUE(session->open(m_longClip, nullptr, observer).ok());
     ASSERT_TRUE(session->start().ok());
     const Clock::time_point deadline{Clock::now() + kStablePollTimeout};
     while (session->stats().decodedVideoFrames == 0U && Clock::now() < deadline)
@@ -725,33 +725,33 @@ TEST_F(EpochFenceTest, ConcurrentCloseWaitsForSingleStoppedCallbackOnSameSession
     {
         callers.emplace_back([&, session] {
             {
-                std::unique_lock lock{observer.m_mutex};
+                std::unique_lock lock{observer->m_mutex};
                 ++ready;
-                observer.m_condition.notify_all();
-                observer.m_condition.wait(lock, [&] { return start; });
+                observer->m_condition.notify_all();
+                observer->m_condition.wait(lock, [&] { return start; });
             }
             session->close();
-            std::lock_guard lock{observer.m_mutex};
-            EXPECT_TRUE(observer.m_finished);
+            std::lock_guard lock{observer->m_mutex};
+            EXPECT_TRUE(observer->m_finished);
             EXPECT_EQ(session->state(), PlayerState::Stopped);
             ++returned;
-            observer.m_condition.notify_all();
+            observer->m_condition.notify_all();
         });
     }
     {
-        std::unique_lock lock{observer.m_mutex};
-        EXPECT_TRUE(observer.m_condition.wait_for(lock, kCloseTimeoutBudget, [&] { return ready == kCallers; }));
+        std::unique_lock lock{observer->m_mutex};
+        EXPECT_TRUE(observer->m_condition.wait_for(lock, kCloseTimeoutBudget, [&] { return ready == kCallers; }));
         start = true;
-        observer.m_condition.notify_all();
-        EXPECT_TRUE(observer.m_condition.wait_for(lock, kCloseTimeoutBudget, [&] { return observer.m_stops > 0U; }));
-        EXPECT_FALSE(observer.m_condition.wait_for(lock, kEarlyReturnProbe, [&] { return returned > 0U; }));
-        observer.m_release = true;
-        observer.m_condition.notify_all();
+        observer->m_condition.notify_all();
+        EXPECT_TRUE(observer->m_condition.wait_for(lock, kCloseTimeoutBudget, [&] { return observer->m_stops > 0U; }));
+        EXPECT_FALSE(observer->m_condition.wait_for(lock, kEarlyReturnProbe, [&] { return returned > 0U; }));
+        observer->m_release = true;
+        observer->m_condition.notify_all();
     }
     for (std::thread& caller : callers)
         caller.join();
     EXPECT_LT(Clock::now() - begin, kCloseTimeoutBudget);
-    EXPECT_EQ(observer.m_stops, 1U);
+    EXPECT_EQ(observer->m_stops, 1U);
     EXPECT_EQ(returned, kCallers);
     const mymedia::engine::EngineRuntimeStats closed{runtime.stats()};
     EXPECT_EQ(closed.activeSessions, 0U);
@@ -865,8 +865,8 @@ struct Observer final : IPlayerObserver
 
 TEST_F(EpochFenceTest, CloseDrainsStartPauseResumeAndObserverBeforeStopped)
 {
-    enum class Operation { Start, Pause, Resume, Observe };
-    for (Operation op : {Operation::Start, Operation::Pause, Operation::Resume, Operation::Observe})
+    enum class Operation { Start, Pause, Resume, Observe, AsyncObserve };
+    for (Operation op : {Operation::Start, Operation::Pause, Operation::Resume, Operation::Observe, Operation::AsyncObserve})
     {
         SCOPED_TRACE(static_cast<int>(op));
         std::promise<void> entered{};
@@ -878,19 +878,21 @@ TEST_F(EpochFenceTest, CloseDrainsStartPauseResumeAndObserverBeforeStopped)
             release.get_future().wait_for(kCloseTimeoutBudget);
             inside = false;
         }};
-        Observer observer{};
+        auto observer{std::make_shared<Observer>()};
+        auto source{std::make_shared<Source>()};
         Output output{};
         EngineRuntime runtime{};
-        const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
-        ASSERT_TRUE(session->openWithSource(std::make_shared<Source>(), &output, &observer).ok());
+        std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+        ASSERT_TRUE(session->openWithSource(source, &output, observer).ok());
         if (op != Operation::Start)
             ASSERT_TRUE(session->start().ok());
         if (op == Operation::Resume)
             ASSERT_TRUE(session->pause().ok());
-        if (op != Operation::Observe)
+        const bool observing{op == Operation::Observe || op == Operation::AsyncObserve};
+        if (!observing)
             output.m_control = block;
-        observer.m_event = [&](const PlayerEvent& event) {
-            if (op == Operation::Observe && event.state == PlayerState::Paused)
+        observer->m_event = [&](const PlayerEvent& event) {
+            if (observing && event.state == PlayerState::Paused)
                 block();
             if (event.state == PlayerState::Stopped)
             {
@@ -904,16 +906,41 @@ TEST_F(EpochFenceTest, CloseDrainsStartPauseResumeAndObserverBeforeStopped)
             return op == Operation::Resume ? session->resume() : session->pause();
         })};
         ASSERT_EQ(entered.get_future().wait_for(kCloseTimeoutBudget), std::future_status::ready);
+        if (op == Operation::AsyncObserve)
+        {
+            const std::weak_ptr<PlaybackSession> heldSession{session};
+            const std::weak_ptr<Observer> heldObserver{observer};
+            // Cancellation must be able to re-enter the session while an
+            // observer is still on another thread's callback stack.
+            source->m_cancel = [heldSession] {
+                if (const std::shared_ptr<PlaybackSession> active{heldSession.lock()})
+                    EXPECT_EQ(active->state(), PlayerState::Paused);
+            };
+            session->closeAsync();
+            observer.reset();
+            session.reset();
+            EXPECT_FALSE(heldSession.expired());
+            EXPECT_FALSE(heldObserver.expired());
+            EXPECT_EQ(output.m_closes.load(), 0U);
+            release.set_value();
+            EXPECT_TRUE(action.get().ok());
+            runtime.shutdown();
+            EXPECT_TRUE(heldSession.expired());
+            EXPECT_TRUE(heldObserver.expired());
+            EXPECT_EQ(output.m_closes.load(), 1U);
+            EXPECT_EQ(runtime.activeSessionCount(), 0U);
+            continue;
+        }
         std::future<void> closing{std::async(std::launch::async, [&] { session->close(); })};
         EXPECT_EQ(closing.wait_for(kBlockedProbe), std::future_status::timeout);
         EXPECT_EQ(output.m_stops.load(), 0U);
         EXPECT_EQ(output.m_closes.load(), 0U);
-        EXPECT_EQ(observer.m_stops.load(), 0U);
+        EXPECT_EQ(observer->m_stops.load(), 0U);
         release.set_value();
         closing.get();
         const Status result{action.get()};
         EXPECT_TRUE(result.ok() || (op == Operation::Start && result.code == ErrorCode::Aborted));
-        EXPECT_EQ(observer.m_stops.load(), 1U);
+        EXPECT_EQ(observer->m_stops.load(), 1U);
         EXPECT_EQ(session->state(), PlayerState::Stopped);
     }
 }
@@ -922,13 +949,13 @@ TEST_F(EpochFenceTest, DecodeObserverCanShutdownOrReleaseLastRuntime)
 {
     for (bool release : {false, true})
     {
-        Observer observer{};
+        auto observer{std::make_shared<Observer>()};
         std::promise<void> returned{};
         auto runtime{std::make_shared<EngineRuntime>()};
         const std::shared_ptr<PlaybackSession> session{runtime->createSession()};
         auto source{std::make_shared<Source>()};
         const std::thread::id caller{std::this_thread::get_id()};
-        observer.m_event = [&](const PlayerEvent& event) {
+        observer->m_event = [&](const PlayerEvent& event) {
             if (event.type != PlayerEventType::Error)
                 return;
             EXPECT_NE(caller, std::this_thread::get_id());
@@ -938,12 +965,12 @@ TEST_F(EpochFenceTest, DecodeObserverCanShutdownOrReleaseLastRuntime)
                 runtime->shutdown();
             returned.set_value();
         };
-        ASSERT_TRUE(session->openWithSource(source, nullptr, &observer).ok());
+        ASSERT_TRUE(session->openWithSource(source, nullptr, observer).ok());
         ASSERT_TRUE(session->start().ok());
         source->m_sink->onSourceError(Status::Error(ErrorCode::DecodeFailed, "Test error"), kInitialEpoch);
         ASSERT_EQ(returned.get_future().wait_for(kCloseTimeoutBudget), std::future_status::ready);
         session->close();
-        EXPECT_EQ(observer.m_stops.load(), 1U);
+        EXPECT_EQ(observer->m_stops.load(), 1U);
         EXPECT_EQ(session->state(), PlayerState::Stopped);
     }
 }
@@ -969,8 +996,8 @@ TEST_F(EpochFenceTest, FailedAttachClosesBorrowedOutputBeforeReturn)
     auto source{std::make_shared<Source>()};
     source->m_attach = [] { return Status::Error(ErrorCode::OpenFailed, "Attach failed"); };
     auto output{std::make_unique<Output>()};
-    auto observer{std::make_unique<Observer>()};
-    EXPECT_FALSE(session->openWithSource(source, output.get(), observer.get()).ok());
+    auto observer{std::make_shared<Observer>()};
+    EXPECT_FALSE(session->openWithSource(source, output.get(), observer).ok());
     EXPECT_EQ(output->m_closes.load(), 1U);
     EXPECT_EQ(source->m_sink, nullptr);
     output.reset();
@@ -1044,7 +1071,7 @@ TEST_F(EpochFenceTest, ParkedSeekCompletesAtRequestedClock)
 {
     for (bool video : {false, true})
     {
-        Observer observer{};
+        auto observer{std::make_shared<Observer>()};
         EngineRuntime runtime{};
         const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
         auto source{std::make_shared<Source>()};
@@ -1054,7 +1081,7 @@ TEST_F(EpochFenceTest, ParkedSeekCompletesAtRequestedClock)
             session->setVisible(false);
         }
         std::atomic<unsigned> completed{};
-        observer.m_event = [&](const PlayerEvent& event) {
+        observer->m_event = [&](const PlayerEvent& event) {
             if (event.type == PlayerEventType::SeekCompleted)
             {
                 EXPECT_DOUBLE_EQ(event.positionSec, kSeekMaxTargetSec);
@@ -1062,7 +1089,7 @@ TEST_F(EpochFenceTest, ParkedSeekCompletesAtRequestedClock)
                 ++completed;
             }
         };
-        ASSERT_TRUE(session->openWithSource(source, nullptr, &observer).ok());
+        ASSERT_TRUE(session->openWithSource(source, nullptr, observer).ok());
         ASSERT_TRUE(session->start().ok());
         ASSERT_TRUE(session->pause().ok());
         ASSERT_TRUE(session->seek(kSeekMaxTargetSec).ok());

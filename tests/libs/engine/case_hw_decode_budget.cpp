@@ -73,6 +73,50 @@ void checkHardware(const Session& route)
     EXPECT_GT(hw.hwFramesDecoded, 0U);
 }
 
+TEST(HwDecodeBudgetTest, PausingAfterPlayingSeekDoesNotPinAnUnpolledGpuFrame)
+{
+    constexpr double kPlayingTargetSec{2.0};
+    constexpr double kPausedTargetSec{3.0};
+    HostD3D11Device host{};
+    if (!host.initialize())
+        GTEST_SKIP() << "D3D11 device unavailable";
+    EngineRuntime runtime{budget(kSingleSlot)};
+    ASSERT_NO_FATAL_FAILURE(attachHost(host, runtime));
+    const Session session{runtime.createSession()};
+    ASSERT_TRUE(session);
+    ASSERT_TRUE(session->open(stage_b::samplePath()).ok());
+    ASSERT_TRUE(session->start().ok());
+    const Clock::time_point deadline{Clock::now() + kUpgradeWindow};
+    while (!session->stats().presentedVideoFrames && Clock::now() < deadline)
+    {
+        session->pollDueFrame(stage_b::nowSec());
+        std::this_thread::sleep_for(stage_b::kPollInterval);
+    }
+    ASSERT_GT(session->stats().presentedVideoFrames, 0U);
+    checkHardware(session);
+    ASSERT_TRUE(session->seek(kPlayingTargetSec).ok());
+    ASSERT_TRUE(session->pause().ok());
+    // No UI poll consumes an in-flight playing seek once pause has won.
+    std::this_thread::sleep_for(kBeforeHide);
+    EXPECT_EQ(runtime.outstandingLeases(), 0U);
+    EXPECT_EQ(session->pollDueFrame(stage_b::nowSec()).result, FramePollResult::NoChange);
+
+    ASSERT_TRUE(session->seek(kPausedTargetSec).ok());
+    const StreamEpoch epoch{session->stats().streamEpoch};
+    const Clock::time_point landingDeadline{Clock::now() + kUpgradeWindow};
+    PolledVideoFrame frame{};
+    while (!frame.hasGpuFrame() && Clock::now() < landingDeadline)
+    {
+        frame = session->pollDueFrame(stage_b::nowSec());
+        std::this_thread::sleep_for(stage_b::kPollInterval);
+    }
+    ASSERT_TRUE(frame.hasGpuFrame());
+    EXPECT_EQ(frame.frame.epoch, epoch);
+    EXPECT_NEAR(frame.frame.ptsSec, kPausedTargetSec, kFrameSec);
+    frame = {};
+    EXPECT_EQ(runtime.outstandingLeases(), 0U);
+}
+
 TEST(HwDecodeBudgetTest, HwBudgetCapsActiveSessionsAndFallsBackCleanlyToSw)
 {
     HostD3D11Device host{};

@@ -64,6 +64,7 @@ if(MYMEDIA_BUILD_QT6_PLAYER)
         apps/player_qt6/case_playlist_model.cpp
         apps/player_qt6/case_video_geometry.cpp
         apps/player_qt6/case_multi_pane_controller.cpp
+        apps/player_qt6/case_optimistic_ui.cpp
         apps/player_qt6/case_d3d11_zero_copy.cpp)
 endif()
 add_library(mymedia_tests_public OBJECT ${_public_test_sources})
@@ -111,6 +112,7 @@ list(APPEND _test_sources_with_definitions ${_stage_c_sources})
 if(MYMEDIA_BUILD_QT6_PLAYER)
     list(APPEND _test_sources_with_definitions
         apps/player_qt6/case_multi_pane_controller.cpp
+        apps/player_qt6/case_optimistic_ui.cpp
         apps/player_qt6/case_local_file_dialog.cpp
         apps/player_qt6/case_d3d11_zero_copy.cpp)
 endif()

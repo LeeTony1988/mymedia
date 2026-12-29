@@ -2,13 +2,13 @@
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
-#include <QTextStream>
 #include "app_config_store.h"
 
 namespace
 {
 TEST(AppConfigStoreTest, SavesAndLoadsAllFieldsAndCreatesDirectory)
 {
+    constexpr double kStoredVolume{0.42};
     QTemporaryDir root{};
     ASSERT_TRUE(root.isValid());
     const QString directory{root.filePath(QStringLiteral("nested/config"))};
@@ -16,7 +16,7 @@ TEST(AppConfigStoreTest, SavesAndLoadsAllFieldsAndCreatesDirectory)
     AppConfig expected{};
     expected.language = QStringLiteral("zh_CN");
     expected.fontFamily = QStringLiteral("Test Font");
-    expected.volume = 0.42F;
+    expected.volume = kStoredVolume;
     expected.muted = true;
     expected.loopMode = 2;
     expected.windowSize = {1440, 900};
@@ -26,7 +26,7 @@ TEST(AppConfigStoreTest, SavesAndLoadsAllFieldsAndCreatesDirectory)
     const AppConfig actual{store.load()};
     EXPECT_EQ(actual.language, expected.language);
     EXPECT_EQ(actual.fontFamily, expected.fontFamily);
-    EXPECT_FLOAT_EQ(actual.volume, expected.volume);
+    EXPECT_DOUBLE_EQ(actual.volume, expected.volume);
     EXPECT_EQ(actual.muted, expected.muted);
     EXPECT_EQ(actual.loopMode, expected.loopMode);
     EXPECT_EQ(actual.windowSize, expected.windowSize);
@@ -35,6 +35,8 @@ TEST(AppConfigStoreTest, SavesAndLoadsAllFieldsAndCreatesDirectory)
 
 TEST(AppConfigStoreTest, HandlesMissingCorruptAndOutOfRangeData)
 {
+    constexpr double kUnityGain{1.0};
+    constexpr double kNegativeVolume{-2.0};
     QTemporaryDir root{};
     ASSERT_TRUE(root.isValid());
     const QString directory{root.filePath(QStringLiteral("config"))};
@@ -55,21 +57,22 @@ TEST(AppConfigStoreTest, HandlesMissingCorruptAndOutOfRangeData)
 
     QFile valid{missing.filePath()};
     ASSERT_TRUE(valid.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    valid.write(R"({"volume":9.9,"loopMode":99,"width":10,"height":-5,"playlist":["", "x.mp4"]})");
+    // Amplified volumes were valid in earlier versions.
+    valid.write(R"({"volume":2.5,"loopMode":99,"width":10,"height":-5,"playlist":["", "x.mp4"]})");
     valid.close();
     const AppConfig clamped{missing.load()};
-    EXPECT_FLOAT_EQ(clamped.volume, AppConfig::kMaxVolume);
+    EXPECT_DOUBLE_EQ(clamped.volume, kUnityGain);
     EXPECT_EQ(clamped.loopMode, AppConfig::kMaxLoopMode);
     EXPECT_EQ(clamped.windowSize, AppConfig::kMinimumWindowSize);
     EXPECT_EQ(clamped.playlist, QStringList{QStringLiteral("x.mp4")});
 
     AppConfig negative{};
-    negative.volume = -2.0F;
+    negative.volume = kNegativeVolume;
     negative.loopMode = -1;
     negative.windowSize = {10, -5};
     ASSERT_TRUE(missing.save(negative));
     const AppConfig savedClamped{missing.load()};
-    EXPECT_FLOAT_EQ(savedClamped.volume, AppConfig::kMinVolume);
+    EXPECT_DOUBLE_EQ(savedClamped.volume, AppConfig::kMinVolume);
     EXPECT_EQ(savedClamped.loopMode, AppConfig::kMinLoopMode);
     EXPECT_EQ(savedClamped.windowSize, AppConfig::kMinimumWindowSize);
 }

@@ -13,6 +13,7 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -421,7 +422,7 @@ protected:
     {
         if (HasFailure())
         {
-            m_observer.printTrace();
+            m_observer->printTrace();
             std::cerr << "Player epoch=" << m_player.stats().epoch << " status=" << m_player.status().message << '\n';
         }
         m_player.stop();
@@ -434,12 +435,12 @@ protected:
 
     void play(const std::string& clip)
     {
-        m_observer.clear();
+        m_observer->clear();
         m_video.reset();
         IAudioOutput* audio{&m_audio};
         if (m_usingSdl)
             audio = &m_sdl;
-        const base::Status opened{m_player.open(clip, clip == m_audioOnly ? nullptr : &m_video, clip == m_videoOnly ? nullptr : audio, &m_observer)};
+        const base::Status opened{m_player.open(clip, clip == m_audioOnly ? nullptr : &m_video, clip == m_videoOnly ? nullptr : audio, m_observer)};
         ASSERT_TRUE(opened.ok()) << opened.message;
         ASSERT_TRUE(m_player.start().ok());
         ASSERT_EQ(m_player.state(), PlayerState::Playing);
@@ -449,7 +450,7 @@ protected:
     void waitForEof()
     {
         const StreamEpoch epoch{m_player.stats().epoch};
-        ASSERT_TRUE(m_observer.waitFor([epoch](const PlayerEvent& event) {
+        ASSERT_TRUE(m_observer->waitFor([epoch](const PlayerEvent& event) {
             return event.type == PlayerEventType::StateChanged && event.state == PlayerState::EndOfFile && event.epoch == epoch;
         },
             Clock::now() + kTimeout))
@@ -461,7 +462,7 @@ protected:
 
     void checkLanding(StreamEpoch previous, PlayerState expected, double target, double tolerance = kSeekTolerance, Clock::time_point deadline = Clock::now() + kTimeout)
     {
-        const std::optional<PlayerEvent> completed{m_observer.waitFor([&](const PlayerEvent& event) {
+        const std::optional<PlayerEvent> completed{m_observer->waitFor([&](const PlayerEvent& event) {
             return event.type == PlayerEventType::SeekCompleted && event.epoch > previous && std::abs(event.positionSec - target) <= tolerance;
         },
             deadline)};
@@ -528,7 +529,7 @@ protected:
         EXPECT_EQ(m_player.stats().epoch, settled);
         EXPECT_EQ(m_player.state(), state);
         EXPECT_TRUE(m_player.status().ok()) << m_player.status().message;
-        const std::vector<StreamEpoch> completed{m_observer.completed()};
+        const std::vector<StreamEpoch> completed{m_observer->completed()};
         ASSERT_FALSE(completed.empty());
         EXPECT_EQ(completed.back(), settled);
         EXPECT_EQ(std::adjacent_find(completed.begin(), completed.end(), std::greater_equal<StreamEpoch>{}), completed.end());
@@ -553,7 +554,7 @@ protected:
         EXPECT_LT(Clock::now() - start, kStopLimit);
         EXPECT_EQ(m_player.state(), PlayerState::Stopped);
         EXPECT_TRUE(m_player.status().ok()) << m_player.status().message;
-        const std::vector<PlayerState> states{m_observer.states()};
+        const std::vector<PlayerState> states{m_observer->states()};
         ASSERT_FALSE(states.empty());
         EXPECT_EQ(states.back(), PlayerState::Stopped);
         EXPECT_EQ(std::count(states.begin(), states.end(), PlayerState::Stopped), 1);
@@ -564,7 +565,7 @@ protected:
     SdlAudioOutput m_sdl{};
     bool m_usingSdl{false};
     Player m_player{};
-    MockObserver m_observer{m_player};
+    std::shared_ptr<MockObserver> m_observer{std::make_shared<MockObserver>(m_player)};
 };
 
 TEST_F(PlayerControlTest, WorkerObserverCanStopOrDestroyPlayerAndReleaseAudio)
@@ -575,35 +576,38 @@ TEST_F(PlayerControlTest, WorkerObserverCanStopOrDestroyPlayerAndReleaseAudio)
         {
             if (event.type != PlayerEventType::StateChanged || event.state != PlayerState::EndOfFile)
                 return;
-            m_callbackThread = std::this_thread::get_id();
-            if (m_destroy)
-                m_player.reset();
-            else
-                m_player->stop();
-            m_output.reset();
-            m_done.set_value();
+            const std::function<void()> callback{std::move(m_onEnd)};
+            callback();
         }
 
-        bool m_destroy{};
-        std::thread::id m_callbackThread{};
-        std::promise<void> m_done{};
-        std::unique_ptr<MockAudioOutput> m_output{std::make_unique<MockAudioOutput>()};
-        std::unique_ptr<Player> m_player{std::make_unique<Player>()};
+        std::function<void()> m_onEnd{};
     };
     for (bool destroy : {false, true})
     {
-        EndObserver observer{};
-        observer.m_destroy = destroy;
-        std::future<void> done{observer.m_done.get_future()};
-        ASSERT_TRUE(observer.m_player->open(m_audioOnly, nullptr, observer.m_output.get(), &observer).ok());
-        ASSERT_TRUE(observer.m_player->start().ok());
+        auto observer{std::make_shared<EndObserver>()};
+        const std::weak_ptr<EndObserver> lifetime{observer};
+        std::promise<std::thread::id> completed{};
+        std::future<std::thread::id> done{completed.get_future()};
+        auto output{std::make_unique<MockAudioOutput>()};
+        auto player{std::make_unique<Player>()};
+        observer->m_onEnd = [&] {
+            if (destroy)
+                player.reset();
+            else
+                player->stop();
+            EXPECT_FALSE(lifetime.expired());
+            output.reset();
+            completed.set_value(std::this_thread::get_id());
+        };
+        ASSERT_TRUE(player->open(m_audioOnly, nullptr, output.get(), std::move(observer)).ok());
+        ASSERT_TRUE(player->start().ok());
         ASSERT_EQ(done.wait_for(kTimeout), std::future_status::ready);
-        EXPECT_NE(observer.m_callbackThread, std::this_thread::get_id());
-        EXPECT_FALSE(observer.m_output);
-        if (observer.m_player)
+        EXPECT_NE(done.get(), std::this_thread::get_id());
+        EXPECT_FALSE(output);
+        if (player)
         {
-            observer.m_player->stop();
-            EXPECT_EQ(observer.m_player->state(), PlayerState::Stopped);
+            player->stop();
+            EXPECT_EQ(player->state(), PlayerState::Stopped);
         }
     }
 }
@@ -632,12 +636,13 @@ TEST_F(PlayerControlTest, PumpCallbackStopsAndReleasesAudio)
     EXPECT_EQ(sink.m_player.state(), PlayerState::Stopped);
 }
 
-TEST_F(PlayerControlTest, FailedOpenReleasesBorrowedObserverAndOutput)
+TEST_F(PlayerControlTest, FailedOpenReleasesSharedObserverAndBorrowedOutput)
 {
-    auto observer{std::make_unique<MockObserver>(m_player)};
+    auto observer{std::make_shared<MockObserver>(m_player)};
+    const std::weak_ptr<MockObserver> lifetime{observer};
     auto output{std::make_unique<MockAudioOutput>()};
-    EXPECT_FALSE(m_player.open(m_seekClip, nullptr, output.get(), observer.get()).ok());
-    observer.reset();
+    EXPECT_FALSE(m_player.open(m_seekClip, nullptr, output.get(), std::move(observer)).ok());
+    EXPECT_TRUE(lifetime.expired());
     output.reset();
     EXPECT_EQ(m_player.state(), PlayerState::Error);
     m_player.stop();
@@ -652,7 +657,7 @@ TEST_F(PlayerControlTest, PauseAndResumeFreezeClockAndPreservePlaybackWithoutJum
     ASSERT_EQ(m_player.state(), PlayerState::Paused);
     EXPECT_TRUE(m_audio.paused());
     const std::vector<PlayerState> expected{PlayerState::Opened, PlayerState::Playing, PlayerState::Paused};
-    EXPECT_EQ(m_observer.states(), expected);
+    EXPECT_EQ(m_observer->states(), expected);
 
     const PlayerStats frozen{m_player.stats()};
     const std::size_t presented{m_video.frames(frozen.epoch).size()};
@@ -665,7 +670,7 @@ TEST_F(PlayerControlTest, PauseAndResumeFreezeClockAndPreservePlaybackWithoutJum
     EXPECT_EQ(m_player.stats().presentedVideoFrames, frozen.presentedVideoFrames);
     EXPECT_EQ(m_audio.updates().size(), updates);
     ASSERT_TRUE(m_player.pause().ok());
-    EXPECT_EQ(m_observer.states(), expected);
+    EXPECT_EQ(m_observer->states(), expected);
 
     ASSERT_TRUE(m_player.resume().ok());
     EXPECT_EQ(m_player.state(), PlayerState::Playing);
@@ -728,7 +733,7 @@ TEST_F(PlayerControlTest, EofKeepAliveSupportsSeekBackAndResumeReplay)
     ASSERT_NO_FATAL_FAILURE(replay());
     const std::vector<PlayerState> expected{
         PlayerState::Opened, PlayerState::Playing, PlayerState::EndOfFile, PlayerState::Paused, PlayerState::Playing, PlayerState::EndOfFile, PlayerState::Playing, PlayerState::EndOfFile};
-    EXPECT_EQ(m_observer.states(), expected);
+    EXPECT_EQ(m_observer->states(), expected);
 }
 
 TEST_F(PlayerControlTest, OutOfRangeSeekClampsAndNearEndNeverBlackScreens)
@@ -774,7 +779,7 @@ TEST_F(PlayerControlTest, VideoOnlyAndAudioOnlyPauseSeekAndEofReplay)
 TEST_F(PlayerControlTest, InvalidStateControlCallsLockFreeObserverAndFastStop)
 {
     ASSERT_NO_FATAL_FAILURE(invalidControls(PlayerState::Idle));
-    ASSERT_TRUE(m_player.open(m_seekClip, &m_video, &m_audio, &m_observer).ok());
+    ASSERT_TRUE(m_player.open(m_seekClip, &m_video, &m_audio, m_observer).ok());
     ASSERT_NO_FATAL_FAILURE(invalidControls(PlayerState::Opened));
     ASSERT_TRUE(m_player.start().ok());
     EXPECT_EQ(m_player.seek(kInvalidPts).code, base::ErrorCode::InvalidArgument);
@@ -782,7 +787,7 @@ TEST_F(PlayerControlTest, InvalidStateControlCallsLockFreeObserverAndFastStop)
     ASSERT_TRUE(m_player.pause().ok());
     ASSERT_NO_FATAL_FAILURE(fastStop());
     ASSERT_NO_FATAL_FAILURE(invalidControls(PlayerState::Stopped));
-    ASSERT_FALSE(m_player.open(m_seekClip + ".missing", &m_video, &m_audio, &m_observer).ok());
+    ASSERT_FALSE(m_player.open(m_seekClip + ".missing", &m_video, &m_audio, m_observer).ok());
     ASSERT_NO_FATAL_FAILURE(invalidControls(PlayerState::Error));
     m_player.stop();
 
@@ -932,7 +937,7 @@ TEST_F(PlayerControlTest, PauseDuringActiveSeekPreservesPreviewAndOrderedStateEv
         ASSERT_TRUE(seek.ok()) << seek.message;
         ASSERT_TRUE(pause.ok()) << pause.message;
         ASSERT_NO_FATAL_FAILURE(checkLanding(previous, PlayerState::Paused, kPlayingTarget));
-        const std::vector<PlayerState> states{m_observer.states()};
+        const std::vector<PlayerState> states{m_observer->states()};
         ASSERT_FALSE(states.empty());
         EXPECT_EQ(states.back(), PlayerState::Paused);
         EXPECT_EQ(states.back(), m_player.state());

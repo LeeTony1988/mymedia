@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -273,6 +274,72 @@ TEST(AudioRouterTest, CallbackCanRetireItsOwnTrackAndReuseSlot)
     EXPECT_EQ(router.stats().activeTrackCount, 0U);
     for (std::size_t index{}; index < kMaxAudioRouterTracks; ++index)
         EXPECT_NE(router.registerTrack(), kInvalidAudioTrackId);
+}
+
+TEST(AudioRouterTest, AsyncRetirementStopsMixingAndDefersSlotReuseUntilCallbackReturns)
+{
+    constexpr std::size_t kSurvivors{kTrackCount - 1U};
+    std::promise<void> entered{};
+    std::promise<void> release{};
+    std::future<void> resume{release.get_future()};
+    std::future_status callbackResult{std::future_status::timeout};
+    unsigned callbacks{};
+    AudioRouter router{};
+    router.setMixMode(AudioMixMode::MixAll);
+    const AudioTrackId retiring{router.registerTrack([&](double, StreamEpoch) {
+        if (++callbacks == 1U)
+        {
+            entered.set_value();
+            callbackResult = resume.wait_for(kRetirementDeadline);
+        }
+    })};
+    ASSERT_NE(retiring, kInvalidAudioTrackId);
+    ASSERT_TRUE(router.tryPushChunk(retiring, tone(kLoud)));
+    ASSERT_TRUE(router.tryPushChunk(retiring, tone(kLoud)));
+    std::array<AudioTrackId, kSurvivors> survivors{};
+    for (AudioTrackId& id : survivors)
+    {
+        id = router.registerTrack();
+        ASSERT_NE(id, kInvalidAudioTrackId);
+        ASSERT_TRUE(router.tryPushChunk(id, tone(kQuiet)));
+    }
+    ASSERT_EQ(router.stats().audibleTrackCount, kTrackCount);
+    ASSERT_EQ(router.registerTrack(), kInvalidAudioTrackId);
+
+    Block output{};
+    std::future<void> rendering{std::async(std::launch::async, [&] {
+        router.renderBlockForTest(output.data(), kFadeFrames, kLatencySec);
+    })};
+    ASSERT_EQ(entered.get_future().wait_for(kRetirementDeadline), std::future_status::ready);
+    // A synchronous retirement would block until the callback's deadline.
+    router.retireTrackAsync(retiring);
+    EXPECT_EQ(router.stats().activeTrackCount, kSurvivors);
+    EXPECT_EQ(router.stats().audibleTrackCount, kSurvivors);
+    EXPECT_FALSE(router.tryPushChunk(retiring, tone(kLoud)));
+    EXPECT_FALSE(router.readTrackClockSnapshot(retiring).valid);
+    EXPECT_EQ(router.registerTrack(), kInvalidAudioTrackId);
+    release.set_value();
+    rendering.get();
+    ASSERT_EQ(callbackResult, std::future_status::ready);
+
+    const auto verifyQuietMix{[&](std::size_t count) {
+        for (const AudioTrackId id : survivors)
+            ASSERT_TRUE(router.tryPushChunk(id, tone(kQuiet)));
+        router.renderBlockForTest(output.data(), kFadeFrames, kLatencySec);
+        const double expected{kQuiet * std::sqrt(static_cast<double>(count))};
+        for (const int16_t sample : output)
+            ASSERT_NEAR(sample, expected, kLsb);
+        EXPECT_EQ(callbacks, 1U);
+    }};
+    ASSERT_NO_FATAL_FAILURE(verifyQuietMix(kSurvivors));
+    const AudioTrackId replacement{router.registerTrack()};
+    ASSERT_NE(replacement, kInvalidAudioTrackId);
+    ASSERT_NE(replacement, retiring);
+    EXPECT_EQ(router.queuedChunks(replacement), 0U);
+    router.retireTrackAsync(retiring);
+    EXPECT_FALSE(router.tryPushChunk(retiring, tone(kLoud)));
+    ASSERT_TRUE(router.tryPushChunk(replacement, tone(kQuiet)));
+    ASSERT_NO_FATAL_FAILURE(verifyQuietMix(kTrackCount));
 }
 
 TEST(AudioRouterTest, MutedTracksDrainAtDeviceRateAndPausedTracksRetainAudio)

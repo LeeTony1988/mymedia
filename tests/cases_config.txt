@@ -23,6 +23,7 @@ VideoGeometryTest.*
 HwDecodeBudgetTest.*
 AudioRouterTest.*
 MultiPaneControllerTest.*
+OptimisticUiTest.*
 D3D11ZeroCopyTest.*
 LocalFileDialogTest.*
 StageBStressTest.*
