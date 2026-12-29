@@ -79,6 +79,7 @@ struct Transport
     virtual void packet(engine::MediaPacket value) = 0;
     virtual const ParsedUrl& url() const = 0;
     virtual std::size_t limit() const = 0;
+    virtual uint32_t readTimeoutMs() const noexcept = 0;
 
     StreamParserCallbacks callbacks()
     {
@@ -100,6 +101,10 @@ struct WireProtocol
     virtual Status finish()
     {
         return {};
+    }
+    virtual bool transportEofIsEndOfStream() const noexcept
+    {
+        return false;
     }
     Transport& m_transport;
 };

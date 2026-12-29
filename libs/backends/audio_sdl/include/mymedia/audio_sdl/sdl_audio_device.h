@@ -4,6 +4,7 @@
 #include <mymedia/audio_sdl/audio_sdl_exports.h>
 #include <mymedia/engine/interfaces.h>
 #include <memory>
+#include <mutex>
 
 namespace mymedia::audio_sdl
 {
@@ -25,7 +26,10 @@ public:
 public:
     struct Impl;
 private:
+    void closeLocked() noexcept;
+
     std::unique_ptr<Impl> m_impl;
+    mutable std::mutex m_deviceMutex{};
 };
 } // namespace mymedia::audio_sdl
 

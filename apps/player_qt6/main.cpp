@@ -62,9 +62,12 @@ int main(int argc, char* argv[])
     if (options.rhi != "opengl" && QGuiApplication::platformName() != QStringLiteral("offscreen"))
         hostDevice.initialize();
     MultiPaneController controller{&store, &i18n, &hostDevice, options.autoExit};
+    // Destroy QML bindings and the scene graph before their borrowed objects and device.
+    const auto engineGuard{qScopeGuard([&engine] { engine.reset(); })};
     controller.setLayoutCount(options.layout);
-    controller.setAudioMixMode(options.mixAll ? 1 : 0);
-    if (!controller.protocolBackendAvailable() && options.streamBackend == "protocol"
+    using mymedia::engine::AudioMixMode;
+    controller.setAudioMixMode(static_cast<int>(options.mixAll ? AudioMixMode::MixAll : AudioMixMode::FocusOnly));
+    if (!controller.protocolBackendAvailable() && options.streamBackend == PlayerKeys::kProtocol
         && app.arguments().contains(QStringLiteral("--stream-backend")))
         QTextStream{stderr} << "Protocol backend unavailable. Using FFmpeg." << Qt::endl;
     controller.setStreamBackend(options.streamBackend);
@@ -76,7 +79,7 @@ int main(int argc, char* argv[])
     }
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, &MultiPaneController::shutdown);
     QObject::connect(&controller, &MultiPaneController::autoExitRequested, &app, &QCoreApplication::quit, Qt::QueuedConnection);
-    // Showing the window creates the scene graph. Bind the decoder device first.
+    // Showing the window creates the scene graph. Bind the Qt graphics device first.
     engine->setInitialProperties({{QStringLiteral("visible"), false},
         {QStringLiteral("controller"), QVariant::fromValue(&controller)},
         {QStringLiteral("i18n"), QVariant::fromValue(&i18n)}});
@@ -88,7 +91,8 @@ int main(int argc, char* argv[])
     }
     if (QQuickWindow * window{qobject_cast<QQuickWindow*>(engine->rootObjects().front())})
     {
-        hostDevice.configureWindow(window);
+        if (hostDevice.isValid() && !hostDevice.configureWindow(window))
+            MYMEDIA_LOG_WARN("Could not bind the host D3D11 device to the window");
         controller.attachWindow(window);
         window->show();
     }
@@ -115,7 +119,5 @@ int main(int argc, char* argv[])
     }
     const int result{app.exec()};
     controller.shutdown();
-    // QML bindings keep using the injected objects until the root is destroyed.
-    engine.reset();
     return result;
 }

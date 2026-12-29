@@ -1,4 +1,6 @@
+#include "worker_thread.h"
 #include "decode_scheduler.h"
+#include "wait_samples.h"
 #include <algorithm>
 #include <cmath>
 
@@ -6,6 +8,7 @@ namespace mymedia::engine
 {
 namespace
 {
+constexpr std::chrono::milliseconds kAudioPollInterval{5};
 constexpr std::size_t kMinimumSoftwareWorkers{2U};
 constexpr std::size_t kMaxDefaultSoftwareWorkers{8U};
 constexpr std::size_t kHighQueueQuota{4U};
@@ -15,10 +18,8 @@ constexpr double kAgingThresholdMs{60.0};
 // Keep High ahead of 2 x Low even while aging promotions are active.
 constexpr uint64_t kHighToLowProtectionRatio{2U};
 constexpr uint64_t kAgingHighLowMargin{4U};
-constexpr std::size_t kP95WindowSize{128U};
-constexpr std::size_t kP95Percentile{95U};
-constexpr std::size_t kPercentScale{100U};
 constexpr std::size_t kWorkerThreadOffset{2U};
+thread_local DecodeDomain t_domain{DecodeDomain::SoftwareCompute};
 thread_local bool t_isDecodeWorker{false};
 
 struct DecodeWorkerScope
@@ -79,6 +80,7 @@ bool DecodeStrand::schedule(DecodeScheduler& scheduler, DecodeDomain domain)
 {
     if (m_closing.load(std::memory_order_acquire))
         return false;
+    m_nextDomain.store(domain, std::memory_order_release);
     DecodeStrandState state{m_state.load(std::memory_order_acquire)};
     for (;;)
     {
@@ -121,9 +123,9 @@ void DecodeStrand::close() noexcept
 {
     std::unique_lock lock{m_inFlightMutex};
     m_closing.store(true, std::memory_order_release);
-    if (m_inFlight && DecodeScheduler::isWorkerThread())
+    if (m_inFlightThread == std::this_thread::get_id())
         return;
-    m_inFlightCondition.wait(lock, [this] { return !m_inFlight; });
+    m_inFlightCondition.wait(lock, [this] { return m_inFlightThread == std::thread::id{}; });
     m_state.store(DecodeStrandState::Idle, std::memory_order_release);
 }
 
@@ -134,7 +136,7 @@ bool DecodeStrand::executeQuantum()
         std::lock_guard lock{m_inFlightMutex};
         if (m_closing || !m_state.compare_exchange_strong(expected, DecodeStrandState::Running, std::memory_order_acq_rel))
             return false;
-        m_inFlight = true;
+        m_inFlightThread = std::this_thread::get_id();
     }
     // A control wake only boosts the quantum it requested; concurrent control
     // wakes set the flag again while the quantum is running.
@@ -147,7 +149,7 @@ bool DecodeStrand::executeQuantum()
     if (quantum)
         quantum();
     std::lock_guard lock{m_inFlightMutex};
-    m_inFlight = false;
+    m_inFlightThread = {};
     m_inFlightCondition.notify_all();
     if (m_closing)
     {
@@ -163,16 +165,67 @@ bool DecodeStrand::executeQuantum()
     return false;
 }
 
-DecodeScheduler::DecodeScheduler(std::size_t hardwareWorkers, std::size_t softwareWorkers)
-    : m_hardwareWorkerCount{std::max(hardwareWorkers, std::size_t{1U})},
-      m_softwareWorkerCount{softwareWorkers == 0U
-              ? std::min(kMaxDefaultSoftwareWorkers, std::max(kMinimumSoftwareWorkers, static_cast<std::size_t>(std::thread::hardware_concurrency() > kWorkerThreadOffset ? std::thread::hardware_concurrency() - kWorkerThreadOffset : kMinimumSoftwareWorkers)))
-              : std::max(softwareWorkers, kMinimumSoftwareWorkers)}
+struct DecodeScheduler::State
 {
-    for (std::size_t index{0}; index < m_hardwareWorkerCount; ++index)
-        m_hardwareWorkers.emplace_back([this] { run(DecodeDomain::HardwareSubmit); });
-    for (std::size_t index{0}; index < m_softwareWorkerCount; ++index)
-        m_softwareWorkers.emplace_back([this] { run(DecodeDomain::SoftwareCompute); });
+    bool enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain, DecodePriority priority);
+    DecodeSchedulerStats stats(std::chrono::steady_clock::time_point since) const;
+    struct WorkItem
+    {
+        std::shared_ptr<DecodeStrand> m_strand{};
+        DecodePriority m_priority{DecodePriority::Normal};
+        std::chrono::steady_clock::time_point m_enqueuedAt{};
+    };
+
+    struct AudioWatch
+    {
+        std::weak_ptr<DecodeStrand> m_strand;
+        std::function<void()> m_check;
+    };
+    void runAudio();
+    std::mutex m_audioMutex{};
+    std::condition_variable m_audioCondition{};
+    std::deque<WorkItem> m_audioQueue{};
+    std::vector<AudioWatch> m_audioWatches{};
+    void run(DecodeDomain domain);
+    std::deque<WorkItem>& queueForPriorityLocked(DecodePriority priority);
+    void normalizeQueueLocked(std::deque<WorkItem>& queue, DecodePriority bucket);
+    void normalizeQueuesLocked();
+    bool allNonEmptyQuotasExhaustedLocked() const;
+    void resetQuotasLocked();
+    bool takeSoftwareItemLocked(std::chrono::steady_clock::time_point now, WorkItem& item);
+    static bool isAged(const WorkItem& item, std::chrono::steady_clock::time_point now);
+    mutable std::mutex m_hardwareMutex{};
+    mutable std::mutex m_softwareMutex{};
+    std::condition_variable m_hardwareCondition{};
+    std::condition_variable m_softwareCondition{};
+    std::deque<WorkItem> m_hardwareQueue{};
+    std::deque<WorkItem> m_highQueue{};
+    std::deque<WorkItem> m_normalQueue{};
+    std::deque<WorkItem> m_lowQueue{};
+    WaitSamples m_waitSamples{};
+    WaitSamples m_hwWaitSamples{};
+    std::atomic<uint64_t> m_executedQuanta{};
+    std::size_t m_highBudget{kHighQueueQuota};
+    std::size_t m_normalBudget{kNormalQueueQuota};
+    std::size_t m_lowBudget{kLowQueueQuota};
+    bool m_agingPromotionUsed{false};
+    uint64_t m_highPickCount{0U};
+    uint64_t m_lowPickCount{0U};
+    std::atomic<bool> m_stopping{false};
+};
+
+DecodeScheduler::DecodeScheduler(std::size_t hardwareWorkers, std::size_t softwareWorkers)
+    : m_state{std::make_shared<State>()}
+{
+    m_audioWorker = std::thread{[state = m_state] { state->runAudio(); }};
+    const std::size_t hardwareWorkerCount{std::max(hardwareWorkers, std::size_t{1U})};
+    const std::size_t softwareWorkerCount{softwareWorkers == 0U
+              ? std::min(kMaxDefaultSoftwareWorkers, std::max(kMinimumSoftwareWorkers, static_cast<std::size_t>(std::thread::hardware_concurrency() > kWorkerThreadOffset ? std::thread::hardware_concurrency() - kWorkerThreadOffset : kMinimumSoftwareWorkers)))
+              : std::max(softwareWorkers, kMinimumSoftwareWorkers)};
+    for (std::size_t index{0}; index < hardwareWorkerCount; ++index)
+        m_hardwareWorkers.emplace_back([state = m_state] { state->run(DecodeDomain::HardwareSubmit); });
+    for (std::size_t index{0}; index < softwareWorkerCount; ++index)
+        m_softwareWorkers.emplace_back([state = m_state] { state->run(DecodeDomain::SoftwareCompute); });
 }
 
 DecodeScheduler::~DecodeScheduler()
@@ -182,10 +235,26 @@ DecodeScheduler::~DecodeScheduler()
 
 bool DecodeScheduler::enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain, DecodePriority priority)
 {
+    return m_state->enqueue(strand, domain, priority);
+}
+
+bool DecodeScheduler::State::enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain, DecodePriority priority)
+{
+    if (domain == DecodeDomain::Audio)
+    {
+        std::lock_guard lock{m_audioMutex};
+        if (!strand || m_stopping)
+            return false;
+        m_audioQueue.push_back({strand, priority, std::chrono::steady_clock::now()});
+        m_audioCondition.notify_one();
+        return true;
+    }
     if (!strand || m_stopping.load(std::memory_order_acquire))
         return false;
     {
         std::lock_guard lock{domain == DecodeDomain::HardwareSubmit ? m_hardwareMutex : m_softwareMutex};
+        if (m_stopping)
+            return false;
         WorkItem item{strand, priority, std::chrono::steady_clock::now()};
         if (domain == DecodeDomain::HardwareSubmit)
             m_hardwareQueue.push_back(std::move(item));
@@ -199,15 +268,71 @@ bool DecodeScheduler::enqueue(const std::shared_ptr<DecodeStrand>& strand, Decod
     return true;
 }
 
+DecodeDomain DecodeScheduler::currentDomain() noexcept { return t_domain; }
+
 bool DecodeScheduler::isWorkerThread() noexcept
 {
     return t_isDecodeWorker;
 }
 
-DecodeSchedulerStats DecodeScheduler::stats() const
+DecodeSchedulerStats DecodeScheduler::stats(std::chrono::steady_clock::time_point since) const
+{
+    return m_state->stats(since);
+}
+
+double DecodeScheduler::hwQueueWaitP95Ms() const
+{
+    return stats().hwQueueWaitP95Ms;
+}
+
+void DecodeScheduler::watchAudio(const std::shared_ptr<DecodeStrand>& strand, std::function<void()> check)
+{
+    std::lock_guard lock{m_state->m_audioMutex};
+    m_state->m_audioWatches.push_back({strand, std::move(check)});
+    m_state->m_audioCondition.notify_one();
+}
+
+void DecodeScheduler::State::runAudio()
+{
+    DecodeWorkerScope workerScope{};
+    t_domain = DecodeDomain::Audio;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point next{Clock::now()};
+    std::vector<AudioWatch> watches{};
+    while (!m_stopping)
+    {
+        std::unique_lock lock{m_audioMutex};
+        if (m_audioWatches.empty())
+            m_audioCondition.wait(lock, [this] { return m_stopping || !m_audioQueue.empty() || !m_audioWatches.empty(); });
+        else
+            m_audioCondition.wait_until(lock, next, [this] { return m_stopping || !m_audioQueue.empty(); });
+        if (m_stopping)
+            return;
+        if (Clock::now() >= next)
+        {
+            next = Clock::now() + kAudioPollInterval;
+            m_audioWatches.erase(std::remove_if(m_audioWatches.begin(), m_audioWatches.end(),
+                [](const AudioWatch& watch) { return watch.m_strand.expired(); }), m_audioWatches.end());
+            watches = m_audioWatches;
+            lock.unlock();
+            for (const AudioWatch& watch : watches)
+                watch.m_check();
+            continue;
+        }
+        if (m_audioQueue.empty())
+            continue;
+        WorkItem item{std::move(m_audioQueue.front())};
+        m_audioQueue.pop_front();
+        lock.unlock();
+        if (item.m_strand->executeQuantum())
+            enqueue(item.m_strand, DecodeDomain::Audio, DecodePriority::High);
+        ++m_executedQuanta;
+    }
+}
+
+DecodeSchedulerStats DecodeScheduler::State::stats(std::chrono::steady_clock::time_point since) const
 {
     DecodeSchedulerStats result{};
-    std::vector<double> values{};
     {
         std::lock_guard lock{m_hardwareMutex};
         result.queuedHardware = m_hardwareQueue.size();
@@ -216,39 +341,35 @@ DecodeSchedulerStats DecodeScheduler::stats() const
         std::lock_guard lock{m_softwareMutex};
         result.executedQuanta = m_executedQuanta;
         result.queuedSoftware = m_highQueue.size() + m_normalQueue.size() + m_lowQueue.size();
-        values = m_waitSamples;
     }
-    if (!values.empty())
-    {
-        const std::size_t index{std::min(values.size() - 1U, (values.size() * kP95Percentile) / kPercentScale)};
-        std::nth_element(values.begin(), values.begin() + index, values.end());
-        result.swQueueWaitP95Ms = values[index];
-    }
+    result.hwQueueWaitP95Ms = m_hwWaitSamples.p95Ms(since);
+    result.swQueueWaitP95Ms = m_waitSamples.p95Ms(since);
     return result;
 }
 
 void DecodeScheduler::shutdown() noexcept
 {
     {
-        std::scoped_lock lock{m_hardwareMutex, m_softwareMutex};
-        if (m_stopping.exchange(true, std::memory_order_acq_rel))
+        std::scoped_lock lock{m_state->m_hardwareMutex, m_state->m_softwareMutex, m_state->m_audioMutex};
+        if (m_state->m_stopping.exchange(true, std::memory_order_acq_rel))
             return;
     }
-    m_hardwareCondition.notify_all();
-    m_softwareCondition.notify_all();
+    m_state->m_audioCondition.notify_all();
+    m_state->m_hardwareCondition.notify_all();
+    m_state->m_softwareCondition.notify_all();
+    retireWorker(m_audioWorker);
     for (std::thread& worker : m_hardwareWorkers)
-        if (worker.joinable())
-            worker.join();
+        retireWorker(worker);
     for (std::thread& worker : m_softwareWorkers)
-        if (worker.joinable())
-            worker.join();
+        retireWorker(worker);
     m_hardwareWorkers.clear();
     m_softwareWorkers.clear();
 }
 
-void DecodeScheduler::run(DecodeDomain domain)
+void DecodeScheduler::State::run(DecodeDomain domain)
 {
     DecodeWorkerScope workerScope{};
+    t_domain = domain;
     while (!m_stopping.load(std::memory_order_acquire))
     {
         WorkItem item{};
@@ -273,26 +394,22 @@ void DecodeScheduler::run(DecodeDomain domain)
                 }
                 item = std::move(*next);
                 m_hardwareQueue.erase(next);
+                m_hwWaitSamples.record(item.m_enqueuedAt, std::chrono::steady_clock::now());
             }
             else
             {
                 const std::chrono::steady_clock::time_point now{std::chrono::steady_clock::now()};
                 takeSoftwareItemLocked(now, item);
-                m_waitSamples.push_back(std::chrono::duration<double, std::milli>(now - item.m_enqueuedAt).count());
-                if (m_waitSamples.size() > kP95WindowSize)
-                    m_waitSamples.erase(m_waitSamples.begin());
+                m_waitSamples.record(item.m_enqueuedAt, now);
             }
         }
         if (item.m_strand && item.m_strand->executeQuantum())
-            enqueue(item.m_strand, domain, item.m_strand->effectivePriority());
-        {
-            std::lock_guard lock{m_softwareMutex};
-            ++m_executedQuanta;
-        }
+            enqueue(item.m_strand, item.m_strand->m_nextDomain.load(), item.m_strand->effectivePriority());
+        ++m_executedQuanta;
     }
 }
 
-std::deque<DecodeScheduler::WorkItem>& DecodeScheduler::queueForPriorityLocked(DecodePriority priority)
+std::deque<DecodeScheduler::State::WorkItem>& DecodeScheduler::State::queueForPriorityLocked(DecodePriority priority)
 {
     if (priority == DecodePriority::High)
         return m_highQueue;
@@ -301,7 +418,7 @@ std::deque<DecodeScheduler::WorkItem>& DecodeScheduler::queueForPriorityLocked(D
     return m_normalQueue;
 }
 
-void DecodeScheduler::normalizeQueueLocked(std::deque<WorkItem>& queue, DecodePriority bucket)
+void DecodeScheduler::State::normalizeQueueLocked(std::deque<WorkItem>& queue, DecodePriority bucket)
 {
     for (std::deque<WorkItem>::iterator iterator{queue.begin()}; iterator != queue.end();)
     {
@@ -322,14 +439,14 @@ void DecodeScheduler::normalizeQueueLocked(std::deque<WorkItem>& queue, DecodePr
     }
 }
 
-void DecodeScheduler::normalizeQueuesLocked()
+void DecodeScheduler::State::normalizeQueuesLocked()
 {
     normalizeQueueLocked(m_highQueue, DecodePriority::High);
     normalizeQueueLocked(m_normalQueue, DecodePriority::Normal);
     normalizeQueueLocked(m_lowQueue, DecodePriority::Low);
 }
 
-bool DecodeScheduler::allNonEmptyQuotasExhaustedLocked() const
+bool DecodeScheduler::State::allNonEmptyQuotasExhaustedLocked() const
 {
     bool hasQueued{false};
     if (!m_highQueue.empty())
@@ -353,7 +470,7 @@ bool DecodeScheduler::allNonEmptyQuotasExhaustedLocked() const
     return hasQueued;
 }
 
-void DecodeScheduler::resetQuotasLocked()
+void DecodeScheduler::State::resetQuotasLocked()
 {
     m_highBudget = kHighQueueQuota;
     m_normalBudget = kNormalQueueQuota;
@@ -361,12 +478,12 @@ void DecodeScheduler::resetQuotasLocked()
     m_agingPromotionUsed = false;
 }
 
-bool DecodeScheduler::isAged(const WorkItem& item, std::chrono::steady_clock::time_point now)
+bool DecodeScheduler::State::isAged(const WorkItem& item, std::chrono::steady_clock::time_point now)
 {
     return std::chrono::duration<double, std::milli>(now - item.m_enqueuedAt).count() >= kAgingThresholdMs;
 }
 
-bool DecodeScheduler::takeSoftwareItemLocked(std::chrono::steady_clock::time_point now, WorkItem& item)
+bool DecodeScheduler::State::takeSoftwareItemLocked(std::chrono::steady_clock::time_point now, WorkItem& item)
 {
     normalizeQueuesLocked();
     if (allNonEmptyQuotasExhaustedLocked())

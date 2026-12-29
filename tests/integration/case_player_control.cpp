@@ -10,6 +10,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -565,6 +566,83 @@ protected:
     Player m_player{};
     MockObserver m_observer{m_player};
 };
+
+TEST_F(PlayerControlTest, WorkerObserverCanStopOrDestroyPlayerAndReleaseAudio)
+{
+    struct EndObserver final : IPlayerObserver
+    {
+        void onEvent(const PlayerEvent& event) noexcept override
+        {
+            if (event.type != PlayerEventType::StateChanged || event.state != PlayerState::EndOfFile)
+                return;
+            m_callbackThread = std::this_thread::get_id();
+            if (m_destroy)
+                m_player.reset();
+            else
+                m_player->stop();
+            m_output.reset();
+            m_done.set_value();
+        }
+
+        bool m_destroy{};
+        std::thread::id m_callbackThread{};
+        std::promise<void> m_done{};
+        std::unique_ptr<MockAudioOutput> m_output{std::make_unique<MockAudioOutput>()};
+        std::unique_ptr<Player> m_player{std::make_unique<Player>()};
+    };
+    for (bool destroy : {false, true})
+    {
+        EndObserver observer{};
+        observer.m_destroy = destroy;
+        std::future<void> done{observer.m_done.get_future()};
+        ASSERT_TRUE(observer.m_player->open(m_audioOnly, nullptr, observer.m_output.get(), &observer).ok());
+        ASSERT_TRUE(observer.m_player->start().ok());
+        ASSERT_EQ(done.wait_for(kTimeout), std::future_status::ready);
+        EXPECT_NE(observer.m_callbackThread, std::this_thread::get_id());
+        EXPECT_FALSE(observer.m_output);
+        if (observer.m_player)
+        {
+            observer.m_player->stop();
+            EXPECT_EQ(observer.m_player->state(), PlayerState::Stopped);
+        }
+    }
+}
+
+TEST_F(PlayerControlTest, PumpCallbackStopsAndReleasesAudio)
+{
+    struct StoppingSink final : IVideoSink
+    {
+        void onVideoFrame(VideoFrame) override
+        {
+            ++m_calls;
+            m_player.stop();
+            m_output.reset();
+            m_returned.set_value();
+        }
+        std::promise<void> m_returned{};
+        std::atomic<unsigned> m_calls{};
+        std::unique_ptr<MockAudioOutput> m_output{std::make_unique<MockAudioOutput>()};
+        Player m_player{};
+    } sink{};
+    ASSERT_TRUE(sink.m_player.open(m_seekClip, &sink, sink.m_output.get()).ok());
+    ASSERT_TRUE(sink.m_player.start().ok());
+    ASSERT_EQ(sink.m_returned.get_future().wait_for(kTimeout), std::future_status::ready);
+    sink.m_player.stop();
+    EXPECT_EQ(sink.m_calls.load(), 1U);
+    EXPECT_EQ(sink.m_player.state(), PlayerState::Stopped);
+}
+
+TEST_F(PlayerControlTest, FailedOpenReleasesBorrowedObserverAndOutput)
+{
+    auto observer{std::make_unique<MockObserver>(m_player)};
+    auto output{std::make_unique<MockAudioOutput>()};
+    EXPECT_FALSE(m_player.open(m_seekClip, nullptr, output.get(), observer.get()).ok());
+    observer.reset();
+    output.reset();
+    EXPECT_EQ(m_player.state(), PlayerState::Error);
+    m_player.stop();
+    EXPECT_EQ(m_player.state(), PlayerState::Stopped);
+}
 
 TEST_F(PlayerControlTest, PauseAndResumeFreezeClockAndPreservePlaybackWithoutJump)
 {

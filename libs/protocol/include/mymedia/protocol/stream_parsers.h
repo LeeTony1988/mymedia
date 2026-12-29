@@ -94,7 +94,7 @@ public:
     explicit RtmpChunkAssembler(Callback callback = {}, std::size_t maxMessageBytes = kMaxRtmpMessageBytes);
     ~RtmpChunkAssembler();
     base::Status feed(const uint8_t* data, std::size_t size);
-    void setInChunkSize(uint32_t size);
+    base::Status setInChunkSize(uint32_t size);
     void reset();
     static base::Status encodeChunkedMessage(const RtmpMessage& message, uint32_t chunkSize, std::vector<uint8_t>& out);
 

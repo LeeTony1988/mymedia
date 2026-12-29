@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <mymedia/engine/video_converter.h>
 #include <QSize>
 #include <utility>
 #include "video_geometry.h"
@@ -40,6 +41,72 @@ TEST(VideoGeometryTest, ComputesLimitedRangeBt709AndBt601Rows)
         EXPECT_GT(apply(uniforms.colorRow0, grayY, chroma, 235.0F / 255.0F), apply(uniforms.colorRow1, grayY, chroma, 235.0F / 255.0F));
         EXPECT_GT(apply(uniforms.colorRow0, grayY, chroma, 235.0F / 255.0F), apply(uniforms.colorRow2, grayY, chroma, 235.0F / 255.0F));
     }
+}
+
+TEST(VideoGeometryTest, ExplicitMatrixOverridesDimensionsAndFullRangePreservesEndpoints)
+{
+    using mymedia::engine::ColorRange;
+    using mymedia::engine::ColorSpace;
+    constexpr float kTolerance{0.00001F};
+    constexpr float kNeutral{128.0F / 255.0F};
+    constexpr float kRed601{1.402F};
+    constexpr float kRed709{1.5748F};
+    constexpr float kRed2020{1.4746F};
+    constexpr float kLimitedChromaScale{255.0F / 224.0F};
+    constexpr int kHdWidth{1920};
+    constexpr int kSdWidth{640};
+    constexpr int kHeight{480};
+    for (const auto& [space, red] : {std::pair{ColorSpace::Bt601, kRed601},
+             std::pair{ColorSpace::Bt709, kRed709}, std::pair{ColorSpace::Bt2020, kRed2020}})
+    {
+        const int width{space == ColorSpace::Bt601 ? kHdWidth : kSdWidth};
+        VideoGeometry::VideoUniforms rows{};
+        VideoGeometry::buildColorRows(width, kHeight, rows, space, ColorRange::Full);
+        for (const VideoGeometry::Vector4& row : {rows.colorRow0, rows.colorRow1, rows.colorRow2})
+        {
+            EXPECT_NEAR(apply(row, 0.0F, kNeutral, kNeutral), 0.0F, kTolerance);
+            EXPECT_NEAR(apply(row, 1.0F, kNeutral, kNeutral), 1.0F, kTolerance);
+        }
+        EXPECT_NEAR(rows.colorRow0[2], red, kTolerance);
+        VideoGeometry::buildColorRows(width, kHeight, rows, space, ColorRange::Limited);
+        EXPECT_NEAR(rows.colorRow0[2], red * kLimitedChromaScale, kTolerance);
+    }
+}
+
+TEST(VideoGeometryTest, ConverterReconfiguresMatrixAndRangeWithoutResizing)
+{
+    using namespace mymedia::engine;
+    constexpr int kWidth{32};
+    constexpr int kHeight{16};
+    constexpr int kRgbBytes{3};
+    constexpr int kStride{kWidth * kRgbBytes};
+    constexpr uint8_t kRed{255};
+    constexpr int kBt601LimitedRedY{81};
+    constexpr int kBt709FullRedY{54};
+    constexpr int kTolerance{1};
+    std::array<uint8_t, kStride * kHeight> pixels{};
+    for (std::size_t index{}; index < pixels.size(); index += kRgbBytes)
+        pixels[index] = kRed;
+    VideoFrame input{};
+    input.width = kWidth;
+    input.height = kHeight;
+    input.format = PixelFormat::Rgb24;
+    input.linesize.front() = kStride;
+    input.data.front() = pixels.data();
+    VideoConverter converter{};
+    VideoFrame output{};
+    input.colorSpace = ColorSpace::Bt601;
+    input.colorRange = ColorRange::Limited;
+    ASSERT_TRUE(converter.convert(input, PixelFormat::Yuv420p, output).ok());
+    EXPECT_EQ(output.colorSpace, input.colorSpace);
+    EXPECT_EQ(output.colorRange, input.colorRange);
+    EXPECT_NEAR(output.data.front()[0], kBt601LimitedRedY, kTolerance);
+    input.colorSpace = ColorSpace::Bt709;
+    input.colorRange = ColorRange::Full;
+    ASSERT_TRUE(converter.convert(input, PixelFormat::Yuv420p, output).ok());
+    EXPECT_EQ(output.colorSpace, input.colorSpace);
+    EXPECT_EQ(output.colorRange, input.colorRange);
+    EXPECT_NEAR(output.data.front()[0], kBt709FullRedY, kTolerance);
 }
 
 TEST(VideoGeometryTest, ComputesLetterboxNdcAndPixelRect)

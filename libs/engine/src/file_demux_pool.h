@@ -29,28 +29,13 @@ public:
     void removeSource(const std::shared_ptr<FFmpegFileSource>& source) noexcept;
     void wake(const std::shared_ptr<FFmpegFileSource>& source) noexcept;
     bool enqueueSeek(const std::shared_ptr<FFmpegFileSource>& source, double targetSec, SeekMode mode, StreamEpoch newEpoch) noexcept;
+    static bool isWorkerThread() noexcept;
     void shutdown() noexcept;
 
 private:
-    struct WorkItem
-    {
-        std::shared_ptr<FFmpegFileSource> m_source{};
-        StreamEpoch m_epoch{kInitialEpoch};
-        bool m_isSeek{false};
-        double m_targetSec{0.0};
-        SeekMode m_mode{SeekMode::Accurate};
-    };
-
-    void run();
-    std::size_t m_workerCount{2U};
-    std::mutex m_mutex{};
-    std::condition_variable m_condition{};
-    std::vector<WorkItem> m_ready{};
-    std::unordered_set<FFmpegFileSource*> m_scheduled{};
-    std::unordered_map<FFmpegFileSource*, WorkItem> m_pendingSeeks{};
-    std::unordered_map<FFmpegFileSource*, StreamEpoch> m_latestSeekEpochs{};
+    struct State;
+    std::shared_ptr<State> m_state;
     std::vector<std::thread> m_workers{};
-    std::atomic<bool> m_stopping{false};
 };
 } // namespace mymedia::engine
 

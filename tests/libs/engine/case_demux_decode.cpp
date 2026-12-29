@@ -1,5 +1,8 @@
+#include "integration/scoped_test_file.h"
 #include <gtest/gtest.h>
 #include <mymedia/engine/video_converter.h>
+#include <mymedia/engine/engine_runtime.h>
+#include <mymedia/engine/playback_session.h>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -8,7 +11,15 @@
 #include <type_traits>
 #include "audio_decoder.h"
 #include "demuxer.h"
+#include "file_demux_pool.h"
+#include <future>
 #include "video_decoder.h"
+#include "stage_c_test_helpers.h"
+#if defined(_WIN32)
+#include <d3d11_1.h>
+#include <wrl/client.h>
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 
 namespace
 {
@@ -239,6 +250,291 @@ protected:
             fs::remove(m_seekClip);
     }
 };
+
+TEST_F(DemuxDecodeTest, DeviceLockBalancesLeakedTransferCallbackBeforeCrossThreadClose)
+{
+    constexpr std::chrono::seconds kCompletionDeadline{3};
+    constexpr int kTransferFailure{AVERROR(ENOMEM)};
+    auto device{std::make_shared<engine::HwDeviceContext>(1U)};
+    engine::Demuxer demux{};
+    ASSERT_TRUE(demux.open(m_seekClip).ok());
+    engine::VideoDecoder decoder{};
+    ASSERT_TRUE(decoder.open(demux.videoStream(), demux.mediaInfo().video.fps, 0, device,
+                             engine::HwDecodePreference::Auto).ok());
+    const auto failTransfer{[&] {
+        engine::HwDeviceContext::DeviceLock scope{device.get()};
+        device->lockDevice(); // FFmpeg staging creation failed before its unlock callback.
+        return kTransferFailure;
+    }};
+    {
+        engine::HwDeviceContext::DeviceLock outer{device.get()};
+        const std::size_t before{device->lockDepth()};
+        EXPECT_EQ(failTransfer(), kTransferFailure);
+        EXPECT_EQ(device->lockDepth(), before);
+    }
+    // Repair on test failure before starting the cross-thread probe, so a
+    // regression fails immediately rather than hanging the test process.
+    const std::size_t leaked{device->lockDepth()};
+    for (std::size_t index{}; index < leaked; ++index)
+        device->unlockDevice();
+    ASSERT_EQ(leaked, 0U);
+    std::future<void> closing{std::async(std::launch::async, [&] {
+        engine::HwDeviceContext::DeviceLock next{device.get()};
+        decoder.close();
+    })};
+    EXPECT_EQ(closing.wait_for(kCompletionDeadline), std::future_status::ready);
+    closing.get();
+    EXPECT_EQ(device->lockDepth(), 0U);
+}
+
+TEST_F(DemuxDecodeTest, LocalLongGopResumesBetweenFutureKeyFramesOnPromotion)
+{
+    using namespace engine;
+    constexpr std::chrono::seconds kDecodeDeadline{3};
+    constexpr std::chrono::milliseconds kPollInterval{5};
+    constexpr std::chrono::milliseconds kResumeWindow{750};
+    constexpr uint64_t kMinimumProgress{5U};
+    constexpr uint64_t kQueuedKeys{2U};
+    constexpr char kInput[]{" -nostdin -v error -f lavfi -i testsrc2=size=128x96:rate=30:duration=25"
+                            " -c:v libx264 -preset veryfast -g 250 -sc_threshold 0 "};
+    const mymedia::tests::ScopedTestFile fileGuard{"demux-seek.sparse.mp4"};
+    const std::string& path{fileGuard.path()};
+    std::string command{"\"" MYMEDIA_FFMPEG_EXECUTABLE "\"" + std::string{kInput} + "\"" + path + "\""};
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    ASSERT_EQ(std::system(command.c_str()), 0);
+    for (const HwDecodePreference preference : {HwDecodePreference::Disabled, HwDecodePreference::Auto})
+    {
+        SCOPED_TRACE(static_cast<int>(preference));
+        EngineRuntime runtime{};
+        const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+        session->setHwDecodePreference(preference);
+        ASSERT_TRUE(session->open(path).ok());
+        session->setDecodeTierPolicy(DecodeTierPolicy::LockKeyFrameOnly);
+        ASSERT_TRUE(session->start().ok());
+        const Clock::time_point deadline{Clock::now() + kDecodeDeadline};
+        while (session->stats().decodedVideoFrames < kQueuedKeys && Clock::now() < deadline)
+            std::this_thread::sleep_for(kPollInterval);
+        ASSERT_GE(session->stats().decodedVideoFrames, kQueuedKeys);
+        const auto poll{[&] {
+            return session->pollDueFrame(std::chrono::duration<double>{Clock::now().time_since_epoch()}.count());
+        }};
+        // KeyFrameOnly has already queued future key pictures. Promotion to
+        // DropNonRef must reposition from the running clock instead of waiting
+        // for the next future key frame (more than a GOP away).
+        session->setDecodeTierPolicy(DecodeTierPolicy::LockNonRef);
+        const Clock::time_point resumeDeadline{Clock::now() + kResumeWindow};
+        uint64_t frames{};
+        while (Clock::now() < resumeDeadline && frames < kMinimumProgress)
+        {
+            if (poll().result == FramePollResult::FrameReady)
+                ++frames;
+            std::this_thread::sleep_for(kPollInterval);
+        }
+        const PlaybackSessionStats stats{session->stats()};
+        EXPECT_EQ(stats.decodeTier, DecodeTier::DropNonRef);
+        EXPECT_GE(frames, kMinimumProgress) << "decoded=" << stats.decodedVideoFrames
+            << " clock=" << stats.masterClockSec << " packets=" << stats.queuedPacketItems;
+    }
+}
+
+TEST_F(DemuxDecodeTest, SparseTwoSecondGopRecoversFromKeyFrameOnlyWhilePacketsArriveInRealTime)
+{
+    using namespace engine;
+    constexpr std::chrono::milliseconds kPollInterval{5};
+    constexpr std::chrono::seconds kRecoveryLimit{8};
+    constexpr std::chrono::milliseconds kStableWindow{300};
+    constexpr double kGopSeconds{2.0};
+    constexpr char kVideoInput[]{" -nostdin -v error -f lavfi -i testsrc2=size=320x192:rate=30:duration=11"
+                                 " -c:v libx264 -preset ultrafast -g 60 -bf 0 -sc_threshold 0 "};
+    const mymedia::tests::ScopedTestFile fileGuard{"demux-seek.long-gop.mp4"};
+    const std::string& path{fileGuard.path()};
+    std::string command{"\"" MYMEDIA_FFMPEG_EXECUTABLE "\"" + std::string{kVideoInput} + "\"" + path + "\""};
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    ASSERT_EQ(std::system(command.c_str()), 0);
+    tests::CaptureSink packets{};
+    MediaInfo info{};
+    {
+        FFmpegFileSource file{};
+        ASSERT_TRUE(file.open(path).ok());
+        info = file.mediaInfo();
+        ASSERT_TRUE(file.attachSink(&packets, kInitialEpoch).ok());
+        bool eof{};
+        while (!eof)
+            ASSERT_TRUE(file.pullBatch(kFileDemuxBatchSize, kInitialEpoch, eof).ok());
+        file.detachSink();
+    }
+    ASSERT_FALSE(packets.m_packets.empty());
+    const auto secondKey{std::find_if(packets.m_packets.begin() + 1, packets.m_packets.end(),
+        [](const MediaPacket& packet) { return packet.isKeyFrame; })};
+    ASSERT_NE(secondKey, packets.m_packets.end());
+    ASSERT_GE(secondKey->ptsSec - packets.m_packets.front().ptsSec, kGopSeconds);
+    auto source{std::make_shared<tests::MockPushSource>(info, false)};
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    ASSERT_TRUE(session->openWithSource(source).ok());
+    session->setDecodeTierPolicy(DecodeTierPolicy::LockKeyFrameOnly);
+    ASSERT_TRUE(session->start().ok());
+    ASSERT_EQ(session->stats().decodeTier, DecodeTier::KeyFrameOnly);
+    const Clock::time_point start{Clock::now()};
+    const auto releaseAt{start + std::chrono::duration<double>{kGopSeconds}};
+    bool released{};
+    bool promoted{};
+    double peakDropLagMs{};
+    double peakDropEmptyMs{};
+    Clock::time_point recovered{};
+    std::size_t index{};
+    while (Clock::now() < releaseAt + kRecoveryLimit)
+    {
+        const Clock::time_point now{Clock::now()};
+        const double elapsed{std::chrono::duration<double>{now - start}.count()};
+        while (index < packets.m_packets.size() && packets.m_packets[index].ptsSec <= elapsed)
+            source->emit(packets.m_packets[index++]);
+        session->pollDueFrame(std::chrono::duration<double>{now.time_since_epoch()}.count());
+        if (!released && now >= releaseAt)
+        {
+            ASSERT_EQ(session->stats().decodeTier, DecodeTier::KeyFrameOnly);
+            session->setDecodeTierPolicy(DecodeTierPolicy::Auto);
+            released = true;
+        }
+        const DecodeTier tier{session->stats().decodeTier};
+        if (tier == DecodeTier::DropNonRef)
+        {
+            promoted = true;
+            peakDropLagMs = std::max(peakDropLagMs, session->stats().clockLagMs);
+            peakDropEmptyMs = std::max(peakDropEmptyMs, session->stats().ringEmptyMs);
+        }
+        if (tier == DecodeTier::Full)
+        {
+            if (recovered == Clock::time_point{})
+                recovered = now;
+            if (now - recovered >= kStableWindow)
+                break;
+        }
+        else
+            recovered = {};
+        std::this_thread::sleep_for(kPollInterval);
+    }
+    std::cout << "[SparseGop] peakDropLagMs=" << peakDropLagMs << " peakDropEmptyMs=" << peakDropEmptyMs
+              << " presented=" << session->stats().presentedVideoFrames
+              << " elapsedSec=" << std::chrono::duration<double>{Clock::now() - releaseAt}.count() << std::endl;
+    EXPECT_TRUE(promoted);
+    EXPECT_EQ(session->stats().decodeTier, DecodeTier::Full);
+    ASSERT_NE(recovered, Clock::time_point{});
+    EXPECT_GE(Clock::now() - recovered, kStableWindow);
+    EXPECT_GT(session->stats().presentedVideoFrames, 1U);
+}
+
+TEST_F(DemuxDecodeTest, VisibleMutedAudioFileParksUntilAudible)
+{
+    constexpr std::chrono::milliseconds kParkWindow{100};
+    constexpr std::chrono::milliseconds kProbe{5};
+    constexpr std::chrono::seconds kTimeout{3};
+    engine::EngineRuntime runtime{};
+    const std::shared_ptr<engine::PlaybackSession> session{runtime.createSession()};
+    ASSERT_TRUE(session->open(m_audioOnly).ok());
+    ASSERT_TRUE(session->start().ok());
+    std::this_thread::sleep_for(kParkWindow);
+    EXPECT_EQ(session->state(), engine::PlayerState::Playing);
+    EXPECT_EQ(session->stats().queuedPacketItems, 0U);
+    EXPECT_EQ(session->stats().decodedAudioFrames, 0U);
+    ASSERT_TRUE(session->seek(kWarmupSec).ok());
+    const engine::StreamEpoch parked{session->stats().streamEpoch};
+    session->setAudioAudible(true);
+    const Clock::time_point deadline{Clock::now() + kTimeout};
+    while (!session->stats().decodedAudioFrames && Clock::now() < deadline)
+        std::this_thread::sleep_for(kProbe);
+    EXPECT_GT(session->stats().streamEpoch, parked);
+    EXPECT_GT(session->stats().decodedAudioFrames, 0U);
+    EXPECT_EQ(session->stats().audioState, engine::AudioActivationState::Active);
+}
+
+TEST_F(DemuxDecodeTest, MissingAudioTimestampsAdvanceFromSeekAnchor)
+{
+    engine::Demuxer source{};
+    engine::AudioDecoder decoder{};
+    ASSERT_TRUE(source.open(m_audioOnly).ok());
+    ASSERT_TRUE(decoder.open(source.audioStream()).ok());
+    decoder.setFallbackPts(kSeekTargetSec);
+    double expected{kSeekTargetSec};
+    constexpr int kRequiredFrames{4};
+    int received{};
+    while (received < kRequiredFrames)
+    {
+        engine::DemuxPacket packet{};
+        ASSERT_TRUE(source.readPacket(packet).ok());
+        packet.raw->pts = AV_NOPTS_VALUE;
+        packet.raw->dts = AV_NOPTS_VALUE;
+        ASSERT_TRUE(decoder.sendPacket(packet.raw.get()).ok());
+        engine::AudioFrame frame{};
+        ASSERT_TRUE(decoder.receiveFrame(frame).ok());
+        if (!frame.valid())
+            continue;
+        EXPECT_DOUBLE_EQ(frame.ptsSec, expected);
+        expected += static_cast<double>(frame.sampleCount) / frame.spec.sampleRate;
+        ++received;
+    }
+}
+
+TEST_F(DemuxDecodeTest, FileCallbackMayQuerySeekDetachAndStopItsOwnPool)
+{
+    constexpr std::chrono::seconds kDeadline{3};
+    constexpr engine::StreamEpoch kSeekEpoch{engine::kInitialEpoch + 1U};
+    struct Sink final : engine::IMediaPacketSink
+    {
+        bool onPacket(engine::MediaPacket) noexcept override
+        {
+            EXPECT_NE(m_source->videoStream(), nullptr);
+            EXPECT_NE(m_source->audioStream(), nullptr);
+            EXPECT_TRUE(m_source->requestSeek(kWarmupSec, engine::SeekMode::Accurate, kSeekEpoch).ok());
+            m_source->detachSink();
+            m_pool.shutdown();
+            m_done.set_value();
+            return true;
+        }
+        void onConfigTransition(const engine::MediaInfo&, uint64_t) noexcept override {}
+        void onEndOfStream(engine::StreamEpoch) noexcept override {}
+        void onSourceError(const base::Status&, engine::StreamEpoch) noexcept override {}
+        std::shared_ptr<engine::FFmpegFileSource> m_source{std::make_shared<engine::FFmpegFileSource>()};
+        std::promise<void> m_done{};
+        engine::FileDemuxPool m_pool{};
+    } sink{};
+    ASSERT_TRUE(sink.m_source->open(m_clip).ok());
+    ASSERT_TRUE(sink.m_source->attachSink(&sink, engine::kInitialEpoch).ok());
+    ASSERT_TRUE(sink.m_pool.addSource(sink.m_source));
+    ASSERT_EQ(sink.m_done.get_future().wait_for(kDeadline), std::future_status::ready);
+    const Clock::time_point deadline{Clock::now() + kDeadline};
+    while (sink.m_source->currentEpoch() != kSeekEpoch && Clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_EQ(sink.m_source->currentEpoch(), kSeekEpoch);
+}
+
+TEST_F(DemuxDecodeTest, VideoConverterConvertsNativeDecoder422Output)
+{
+    engine::Demuxer source{};
+    ASSERT_TRUE(source.open(m_clip).ok());
+    engine::VideoDecoder decoder{};
+    engine::VideoConverter converter{};
+    ASSERT_TRUE(decoder.open(source.videoStream(), source.mediaInfo().video.fps).ok());
+    engine::VideoFrame frame{};
+    while (!frame.valid())
+    {
+        engine::DemuxPacket packet{};
+        ASSERT_TRUE(source.readPacket(packet).ok());
+        if (packet.type != engine::MediaType::Video)
+            continue;
+        ASSERT_TRUE(decoder.sendPacket(packet.raw.get()).ok());
+        ASSERT_TRUE(decoder.receiveFrame(frame).ok());
+    }
+    engine::VideoFrame converted{};
+    ASSERT_TRUE(converter.convert(frame, engine::PixelFormat::Yuv420p, converted).ok());
+    EXPECT_EQ(converted.format, engine::PixelFormat::Yuv420p);
+    EXPECT_EQ(frame.nativeFormat, AV_PIX_FMT_YUV422P);
+    EXPECT_EQ(converted.nativeFormat, AV_PIX_FMT_YUV420P);
+}
 
 TEST_F(DemuxDecodeTest, RawFramesRetainNativeFormatAndAudioDrains)
 {
@@ -723,3 +1019,294 @@ TEST_F(DemuxDecodeTest, AudioOnlySeekAndFlushReplaysCleanly)
     EXPECT_DOUBLE_EQ(replay.m_audio.m_firstPts, first.m_audio.m_firstPts);
 }
 } // namespace
+
+#if defined(_WIN32)
+namespace
+{
+using namespace mymedia::engine;
+using Microsoft::WRL::ComPtr;
+constexpr UINT kTextureWidth{128};
+constexpr UINT kTextureHeight{96};
+constexpr UINT kVisibleHeight{80};
+constexpr UINT kArraySlices{2U};
+constexpr UINT kSourceSlice{kArraySlices - 1U};
+constexpr uint32_t kSessionBudget{1U};
+constexpr DWORD kNoWait{0U};
+
+ID3D11Device* nativeDevice(const AVBufferRefPtr& ref)
+{
+    const AVHWDeviceContext* context{reinterpret_cast<const AVHWDeviceContext*>(ref->data)};
+    return static_cast<AVD3D11VADeviceContext*>(context->hwctx)->device;
+}
+
+TEST(D3D11SharedFrameRingTest, Main10UsesPlanarThenProcessorThenSoftwareConversion)
+{
+    {
+        auto probe{std::make_shared<HwDeviceContext>(kSessionBudget)};
+        Status deviceStatus{};
+        if (!probe->createDevice({}, deviceStatus))
+            GTEST_SKIP() << deviceStatus.message;
+    }
+    constexpr std::chrono::seconds kTimeout{5};
+    constexpr std::chrono::milliseconds kPollInterval{2};
+    constexpr char kMain10Input[]{" -nostdin -v error -init_hw_device d3d12va=hw -filter_hw_device hw"
+        " -f lavfi -i testsrc2=size=320x192:rate=60000/1001:duration=0.3"
+        " -vf format=p010le,hwupload -c:v hevc_d3d12va -profile:v main10 "};
+    const fs::path path{fs::path{MYMEDIA_TEST_TEMP_DIR} /
+        ("main10-" + std::to_string(Clock::now().time_since_epoch().count()) + ".mp4")};
+    struct Cleanup
+    {
+        const fs::path& m_path;
+        ~Cleanup()
+        {
+            std::error_code error{};
+            fs::remove(m_path, error);
+        }
+    } cleanup{path};
+    const std::string command{"\"\"" MYMEDIA_FFMPEG_EXECUTABLE "\"" + std::string{kMain10Input} + "\"" + path.string() + "\"\""};
+    if (std::system(command.c_str()) != 0)
+        GTEST_SKIP() << "Main10 encoder unavailable";
+    for (const HwOutputPath mode : {HwOutputPath::SharedP010, HwOutputPath::VideoProcessorBgra8, HwOutputPath::CpuReadback})
+    {
+        SCOPED_TRACE(static_cast<int>(mode));
+        EngineRuntimeConfig config{};
+        config.enableSharedP010 = mode == HwOutputPath::SharedP010;
+        config.enableSharedTextures = mode != HwOutputPath::CpuReadback;
+        EngineRuntime runtime{config};
+        const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+        ASSERT_TRUE(session->open(path.string()).ok());
+        ASSERT_TRUE(session->start().ok());
+        const Clock::time_point deadline{Clock::now() + kTimeout};
+        while (Clock::now() < deadline && !session->isFinished())
+        {
+            const double now{std::chrono::duration<double>{Clock::now().time_since_epoch()}.count()};
+            const PolledVideoFrame frame{session->pollDueFrame(now)};
+            if (frame.result == FramePollResult::FrameReady)
+            {
+                ASSERT_TRUE(frame.frame.valid());
+                if (mode == HwOutputPath::CpuReadback)
+                    EXPECT_EQ(frame.frame.format, PixelFormat::Yuv420p);
+                else
+                    EXPECT_TRUE(frame.hasGpuFrame());
+            }
+            std::this_thread::sleep_for(kPollInterval);
+        }
+        const HwDecodeTelemetry hw{session->hwDecodeTelemetry()};
+        ASSERT_EQ(session->state(), PlayerState::EndOfFile) << session->status().message;
+        EXPECT_NE(hw.adapterLuid, 0U);
+        EXPECT_EQ(hw.activeOutputPath, mode) << hw.fallbackReason;
+        EXPECT_GT(hw.hwFramesDecoded, 0U);
+        EXPECT_EQ(hw.cpuReadbackFrames, mode == HwOutputPath::CpuReadback ? hw.hwFramesDecoded : 0U);
+        EXPECT_EQ(hw.vpBlitFrames, mode == HwOutputPath::VideoProcessorBgra8 ? hw.hwFramesDecoded : 0U);
+        EXPECT_EQ(hw.outstandingLeases, 0U);
+    }
+
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    ASSERT_TRUE(session->open(path.string()).ok());
+    ASSERT_TRUE(session->start().ok());
+    bool failedPlanar{};
+    bool failedProcessor{};
+    bool receivedCpu{};
+    const Clock::time_point deadline{Clock::now() + kTimeout};
+    while (Clock::now() < deadline && !session->isFinished())
+    {
+        const double now{std::chrono::duration<double>{Clock::now().time_since_epoch()}.count()};
+        const PolledVideoFrame frame{session->pollDueFrame(now)};
+        if (frame.result == FramePollResult::FrameReady)
+        {
+            if (frame.hasGpuFrame())
+            {
+                EXPECT_FALSE(failedProcessor);
+                EXPECT_EQ(frame.gpuFrame.sharedFormat, failedPlanar ? SharedPixelFormat::Bgra8 : SharedPixelFormat::P010);
+                failedProcessor = failedPlanar;
+                failedPlanar = true;
+                frame.gpuFrame.slotLease->finishConsumption(E_FAIL);
+            }
+            else
+            {
+                EXPECT_TRUE(failedProcessor);
+                EXPECT_EQ(frame.frame.format, PixelFormat::Yuv420p);
+                receivedCpu = true;
+            }
+        }
+        std::this_thread::sleep_for(kPollInterval);
+    }
+    EXPECT_TRUE(failedPlanar && failedProcessor && receivedCpu);
+    const HwDecodeTelemetry hw{session->hwDecodeTelemetry()};
+    EXPECT_EQ(hw.activeOutputPath, HwOutputPath::CpuReadback);
+    EXPECT_GT(hw.vpBlitFrames, 0U);
+    EXPECT_GT(hw.cpuReadbackFrames, 0U);
+    EXPECT_EQ(hw.sharedDeviceErrors, 2U);
+}
+
+TEST_F(DemuxDecodeTest, SharedLeasePinsHandlesAcrossReplayCloseAndShutdown)
+{
+    {
+        auto probe{std::make_shared<HwDeviceContext>(kSessionBudget)};
+        Status deviceStatus{};
+        if (!probe->createDevice({}, deviceStatus))
+            GTEST_SKIP() << deviceStatus.message;
+    }
+    constexpr std::chrono::seconds kTimeout{5};
+    constexpr std::chrono::milliseconds kPollInterval{5};
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    ASSERT_TRUE(session->open(m_seekClip).ok());
+    ASSERT_TRUE(session->start().ok());
+    GpuVideoFrame retained{};
+    const Clock::time_point deadline{Clock::now() + kTimeout};
+    while (Clock::now() < deadline && !session->isFinished())
+    {
+        const double now{std::chrono::duration<double>{Clock::now().time_since_epoch()}.count()};
+        const PolledVideoFrame polled{session->pollDueFrame(now)};
+        if (!retained.slotLease && polled.hasGpuFrame())
+            retained = polled.gpuFrame;
+        std::this_thread::sleep_for(kPollInterval);
+    }
+    ASSERT_EQ(session->state(), PlayerState::EndOfFile);
+    ASSERT_TRUE(retained.valid());
+    HANDLE handle{retained.sharedRing->sharedHandle(retained.slotIndex)};
+    std::weak_ptr<const SharedFrameRingHandle> weak{retained.sharedRing};
+    ASSERT_TRUE(session->replay().ok());
+    EXPECT_FALSE(retained.valid());
+    retained.sharedRing.reset();
+    session->close();
+    runtime.shutdown();
+    EXPECT_FALSE(weak.expired());
+    DWORD flags{};
+    EXPECT_TRUE(GetHandleInformation(handle, &flags));
+    EXPECT_EQ(session->hwDecodeTelemetry().outstandingLeases, 1U);
+    retained.slotLease.reset();
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(session->hwDecodeTelemetry().outstandingLeases, 0U);
+    EXPECT_FALSE(GetHandleInformation(handle, &flags));
+}
+
+TEST(D3D11SharedFrameRingTest, IndependentDevicesRoundTripPlanarAndProcessorOutput)
+{
+    auto decode{std::make_shared<HwDeviceContext>(kSessionBudget)};
+    auto render{std::make_shared<HwDeviceContext>(kSessionBudget)};
+    Status status{};
+    AVBufferRefPtr first{decode->createDevice({}, status)};
+    if (!first)
+        GTEST_SKIP() << status.message;
+    ID3D11Device* producer{nativeDevice(first)};
+    const std::optional<uint64_t> luid{HwDeviceContext::adapterLuid(producer)};
+    ASSERT_TRUE(luid);
+    AVBufferRefPtr second{render->createDevice(luid, status)};
+    ASSERT_TRUE(second) << status.message;
+    ID3D11Device* consumer{nativeDevice(second)};
+    ASSERT_NE(producer, consumer);
+    EXPECT_EQ(HwDeviceContext::adapterLuid(consumer), luid);
+    EXPECT_EQ(decode->deviceLuid(), *luid);
+    EXPECT_EQ(render->deviceLuid(), *luid);
+    constexpr uint64_t kMissingLuid{std::numeric_limits<uint64_t>::max()};
+    EXPECT_FALSE(render->createDevice(kMissingLuid, status));
+    EXPECT_FALSE(status.ok());
+    ComPtr<ID3D11Device1> device{};
+    ASSERT_EQ(consumer->QueryInterface(IID_PPV_ARGS(device.GetAddressOf())), S_OK);
+    ComPtr<ID3D11DeviceContext> context{};
+    consumer->GetImmediateContext(context.GetAddressOf());
+    for (const SharedPixelFormat format : {SharedPixelFormat::Nv12, SharedPixelFormat::P010, SharedPixelFormat::Bgra8})
+    {
+        SCOPED_TRACE(static_cast<int>(format));
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kTextureWidth;
+        desc.Height = kTextureHeight;
+        desc.MipLevels = desc.SampleDesc.Count = 1U;
+        desc.ArraySize = kArraySlices;
+        desc.BindFlags = D3D11_BIND_DECODER;
+        desc.Format = format == SharedPixelFormat::Nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_P010;
+        ComPtr<ID3D11Texture2D> texture{};
+        ASSERT_EQ(producer->CreateTexture2D(&desc, nullptr, texture.GetAddressOf()), S_OK);
+        AVFrame source{};
+        source.width = kTextureWidth;
+        source.height = kVisibleHeight;
+        source.format = AV_PIX_FMT_D3D11;
+        source.data[0] = reinterpret_cast<uint8_t*>(texture.Get());
+        source.data[1] = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(kSourceSlice));
+        D3D11SharedFrameRing ring{};
+        HwDecodeTelemetry telemetry{};
+        GpuVideoFrame frame{};
+        const auto publish{[&] {
+            return ring.publish(decode, source, format != SharedPixelFormat::Bgra8, frame, telemetry);
+        }};
+        ASSERT_TRUE(publish());
+        ASSERT_EQ(frame.kind, GpuFrameKind::SharedRingSlot);
+        EXPECT_EQ(frame.sharedFormat, format);
+        EXPECT_EQ(frame.sharedRing->adapterLuid(), *luid);
+        EXPECT_EQ(frame.sharedRing->slotCount(), kSharedSlotCount);
+        EXPECT_EQ(frame.sharedRing->sharedHandle(kSharedSlotCount), nullptr);
+        EXPECT_TRUE(frame.valid());
+        ++frame.ringGeneration;
+        EXPECT_FALSE(frame.valid());
+        --frame.ringGeneration;
+        const uint64_t initial{frame.ringGeneration};
+        HANDLE handle{frame.sharedRing->sharedHandle(frame.slotIndex)};
+        ComPtr<ID3D11Texture2D> opened{};
+        ASSERT_EQ(device->OpenSharedResource1(handle, IID_PPV_ARGS(opened.GetAddressOf())), S_OK);
+        ComPtr<IDXGIKeyedMutex> mutex{};
+        ASSERT_EQ(opened.As(&mutex), S_OK);
+        opened->GetDesc(&desc);
+        EXPECT_EQ(desc.Width, kTextureWidth);
+        EXPECT_EQ(desc.Height, kVisibleHeight);
+        EXPECT_EQ(desc.ArraySize, 1U);
+        desc.MiscFlags = 0U;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> local{};
+        ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, local.GetAddressOf()), S_OK);
+        EXPECT_EQ(mutex->AcquireSync(kProducerKey, kNoWait), WAIT_TIMEOUT);
+        ASSERT_EQ(mutex->AcquireSync(kConsumerKey, kAcquireTimeoutMs), S_OK);
+        context->CopyResource(local.Get(), opened.Get());
+        ASSERT_EQ(mutex->ReleaseSync(kProducerKey), S_OK);
+        context->Flush();
+        frame.slotLease->finishConsumption(S_OK);
+        frame = {};
+        // Hold only slot zero on the other device. On wraparound the
+        // producer must skip it and publish into a different free slot.
+        ASSERT_EQ(mutex->AcquireSync(kProducerKey, kAcquireTimeoutMs), S_OK);
+        for (uint32_t i{}; i < kSharedSlotCount; ++i)
+        {
+            ASSERT_TRUE(publish());
+            EXPECT_NE(frame.sharedRing->sharedHandle(frame.slotIndex), handle);
+            EXPECT_EQ(frame.ringGeneration, initial);
+        }
+        ASSERT_EQ(mutex->ReleaseSync(kProducerKey), S_OK);
+        context->Flush();
+        ring.sample(telemetry);
+        EXPECT_EQ(telemetry.keyedMutexTimeouts, 1U);
+        const uint64_t skippedTimeouts{telemetry.keyedMutexTimeouts};
+        // Fill and recycle the entire ring, including two unconsumed frames.
+        for (uint32_t i{}; i <= kSharedSlotCount; ++i)
+        {
+            ASSERT_TRUE(publish());
+            EXPECT_EQ(frame.ringGeneration, initial);
+        }
+        EXPECT_EQ(decode->outstandingLeases(), 1U);
+        frame.slotLease->finishConsumption(WAIT_TIMEOUT);
+        EXPECT_FALSE(frame.valid());
+        ASSERT_TRUE(publish());
+        EXPECT_GT(frame.ringGeneration, initial);
+        const uint64_t replacement{frame.ringGeneration};
+        // Driver abandonment is injected through the consumer HRESULT contract.
+        frame.slotLease->finishConsumption(WAIT_ABANDONED);
+        ASSERT_TRUE(publish());
+        EXPECT_GT(frame.ringGeneration, replacement);
+        ring.sample(telemetry);
+        EXPECT_EQ(telemetry.keyedMutexTimeouts, skippedTimeouts + 1U);
+        EXPECT_EQ(telemetry.keyedMutexAbandoned, 1U);
+        if (format == SharedPixelFormat::Bgra8)
+            EXPECT_EQ(telemetry.vpBlitFrames, telemetry.sharedRingFrames);
+        HANDLE last{frame.sharedRing->sharedHandle(frame.slotIndex)};
+        ring.reset();
+        EXPECT_FALSE(frame.valid());
+        DWORD flags{};
+        EXPECT_TRUE(GetHandleInformation(last, &flags));
+        frame = {};
+        EXPECT_FALSE(GetHandleInformation(last, &flags));
+        EXPECT_EQ(decode->outstandingLeases(), 0U);
+    }
+}
+} // namespace
+#endif

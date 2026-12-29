@@ -1,4 +1,6 @@
+#include "integration/stage_c_loopback_servers.h"
 #include "integration/stage_c_media.h"
+#include "libs/engine/stage_c_test_helpers.h"
 #include <mymedia/protocol/protocol_types.h>
 #include <mymedia/protocol/stream_parsers.h>
 #include <mymedia/protocol/http_flv_client_source.h>
@@ -12,7 +14,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <cctype>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -48,9 +52,9 @@ void appendTag(Bytes& bytes, uint8_t type, uint32_t timestamp, const Bytes& payl
     append32(bytes, static_cast<uint32_t>(payload.size() + 11));
 }
 
-Bytes makeFlv()
+Bytes makeFlv(bool audio = true)
 {
-    Bytes result{'F', 'L', 'V', 1, 5};
+    Bytes result{'F', 'L', 'V', 1, static_cast<uint8_t>(audio ? 5 : 1)};
     append32(result, 9);
     append32(result, 0);
     const Bytes avcc{1, 0x42, 0, 0x1e, 0xff, 0xe1, 0, 2, 0x67, 0x42, 1,
@@ -58,10 +62,12 @@ Bytes makeFlv()
     Bytes videoConfig{0x17, 0, 0, 0, 0};
     videoConfig.insert(videoConfig.end(), avcc.begin(), avcc.end());
     appendTag(result, 9, 0, videoConfig);
-    appendTag(result, 8, 0, {0xaf, 0, 0x11, 0x90});
+    if (audio)
+        appendTag(result, 8, 0, {0xaf, 0, 0x11, 0x90});
     appendTag(result, 9, 1000, {0x17, 1, 0, 0, 66, 0, 0, 0, 2, 0x65, 0x88});
     appendTag(result, 9, 1000, {0x27, 1, 0xff, 0xff, 0xdf, 0, 0, 0, 2, 0x41, 0x9a});
-    appendTag(result, 8, 1020, {0xaf, 1, 0x11, 0x22, 0x33});
+    if (audio)
+        appendTag(result, 8, 1020, {0xaf, 1, 0x11, 0x22, 0x33});
     return result;
 }
 
@@ -104,24 +110,41 @@ TEST(ProtocolParsersTest, PublicHeadersContainZeroThirdPartyLeakage)
 {
 #ifdef MYMEDIA_TEST_SOURCE_ROOT
     const std::filesystem::path root{MYMEDIA_TEST_SOURCE_ROOT};
-    const std::vector<std::string> forbidden{
-        "#include <boost/", "#include <winsock", "#include <windows.h", "#include <libav"};
-    for (const std::filesystem::path& directory : {
-             root / "libs/protocol/include/mymedia/protocol",
-             root / "libs/engine/include/mymedia/engine"})
+    constexpr const char* kForbidden[]{"boost/", "winsock", "windows.h", "libav", "d3d11", "dxgi", "sdl"};
+    for (const std::string module : {"base", "engine", "protocol"})
     {
-        ASSERT_TRUE(std::filesystem::exists(directory));
+        const std::filesystem::path directory{root / "libs" / module / "include"};
+        ASSERT_TRUE(std::filesystem::is_directory(directory));
+        std::size_t scanned{};
         for (const auto& entry : std::filesystem::recursive_directory_iterator(directory))
         {
             if (!entry.is_regular_file())
                 continue;
             std::ifstream input{entry.path()};
-            const std::string text{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-            for (const std::string& pattern : forbidden)
-                EXPECT_EQ(text.find(pattern), std::string::npos) << entry.path().string();
-            if (directory == root / "libs/engine/include/mymedia/engine")
-                EXPECT_EQ(text.find("#include <mymedia/protocol/"), std::string::npos);
+            ASSERT_TRUE(input.is_open()) << entry.path();
+            ++scanned;
+            std::string line{};
+            while (std::getline(input, line))
+            {
+                if (line.find('#') == std::string::npos)
+                    continue;
+                std::string directive{};
+                for (const unsigned char ch : line)
+                    if (!std::isspace(ch))
+                        directive.push_back(static_cast<char>(std::tolower(ch)));
+                constexpr std::string_view kInclude{"#include"};
+                if (directive.compare(0, kInclude.size(), kInclude) != 0 || directive.size() <= kInclude.size()
+                    || (directive[kInclude.size()] != '<' && directive[kInclude.size()] != '"'))
+                    continue;
+                const std::string_view header{std::string_view{directive}.substr(kInclude.size() + 1)};
+                for (const char* prefix : kForbidden)
+                    EXPECT_NE(header.find(prefix), 0U) << entry.path() << ": " << line;
+                if (module == "engine")
+                    EXPECT_NE(header.find("mymedia/protocol/"), 0U) << entry.path() << ": " << line;
+            }
+            EXPECT_TRUE(input.eof()) << entry.path();
         }
+        EXPECT_GT(scanned, 0U) << directory;
     }
 #else
     GTEST_SKIP() << "Source root was not supplied by the build";
@@ -148,6 +171,385 @@ TEST(ProtocolParsersTest, UrlParserParsesAllProtocolsAndRejectsMalformed)
     EXPECT_EQ(parsed.port, 554);
     for (const std::string& malformed : {"", "rtmp://", "rtmp:/bad", "ftp://host/x", "rtsp://[bad/x"})
         EXPECT_FALSE(protocol::parseProtocolUrl(malformed, parsed).ok());
+}
+
+TEST(ProtocolParsersTest, UrlConstructorsPreserveOpenErrorsUntilSuccessfulRetry)
+{
+    CaptureSink sink{};
+    protocol::HttpFlvClientSource http{"ftp://localhost/stream.flv"};
+    protocol::RtmpClientSource rtmp{"rtmp://localhost/app"};
+    protocol::RtspClientSource rtsp{"http://localhost/live"};
+    const auto expectError{[&](protocol::AsyncClientSource& source, base::ErrorCode code, const std::string& message) {
+        const base::Status status{source.attachSink(&sink, engine::kInitialEpoch)};
+        EXPECT_EQ(status.code, code);
+        EXPECT_EQ(status.message, message);
+    }};
+    expectError(http, base::ErrorCode::NotSupported, "Unsupported stream scheme");
+    EXPECT_EQ(http.attachSink(nullptr, engine::kInitialEpoch).code, base::ErrorCode::NotSupported);
+    expectError(rtmp, base::ErrorCode::InvalidArgument, "Missing RTMP app or stream");
+    expectError(rtsp, base::ErrorCode::InvalidArgument, "Mismatched stream type");
+    const base::Status retry{rtsp.open("rtsp://")};
+    ASSERT_FALSE(retry.ok());
+    expectError(rtsp, retry.code, retry.message);
+    ASSERT_TRUE(rtsp.open("rtsp://127.0.0.1/live").ok());
+    EXPECT_TRUE(rtsp.attachSink(&sink, engine::kInitialEpoch).ok());
+    rtsp.detachSink();
+}
+
+#ifdef _WIN32
+namespace
+{
+constexpr DWORD kPeerTimeoutMs{4000};
+constexpr std::size_t kReadSize{2048};
+constexpr uint32_t kIdleTimeoutMs{1000};
+constexpr char kVideoSdp[]{"v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:"};
+constexpr char kTcpSetup[]{"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n"};
+
+class TestPeer
+{
+public:
+    bool listenLocal()
+    {
+        WSADATA data{};
+        m_started = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+        if (!m_started)
+            return false;
+        m_listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int length{sizeof(address)};
+        if (bind(m_listener, reinterpret_cast<sockaddr*>(&address), length) || listen(m_listener, 1)
+            || getsockname(m_listener, reinterpret_cast<sockaddr*>(&address), &length))
+            return false;
+        m_address = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+        return true;
+    }
+    ~TestPeer()
+    {
+        if (m_peer != INVALID_SOCKET)
+            closesocket(m_peer);
+        if (m_listener != INVALID_SOCKET)
+            closesocket(m_listener);
+        if (m_started)
+            WSACleanup();
+    }
+    bool receive(const std::string& method)
+    {
+        if (m_peer == INVALID_SOCKET)
+        {
+            fd_set ready{};
+            FD_SET(m_listener, &ready);
+            timeval timeout{static_cast<long>(stage_c::kWaitLimit.count()), 0};
+            if (select(0, &ready, nullptr, nullptr, &timeout) <= 0)
+                return false;
+            m_peer = accept(m_listener, nullptr, nullptr);
+            if (setsockopt(m_peer, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&kPeerTimeoutMs), sizeof(kPeerTimeoutMs)))
+                return false;
+        }
+        std::string request{};
+        std::array<char, kReadSize> buffer{};
+        while (request.find("\r\n\r\n") == std::string::npos)
+        {
+            const int received{recv(m_peer, buffer.data(), static_cast<int>(buffer.size()), 0)};
+            if (received <= 0)
+                return false;
+            request.append(buffer.data(), received);
+        }
+        return request.find(method + " ") == 0;
+    }
+    bool sendText(const std::string& response)
+    {
+        const int size{static_cast<int>(response.size())};
+        return send(m_peer, response.data(), size, 0) == size;
+    }
+    bool reply(unsigned sequence, const std::string& headers = {}, const std::string& body = {})
+    {
+        return sendText("RTSP/1.0 200 OK\r\nCSeq: " + std::to_string(sequence) + "\r\n" + headers
+            + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    }
+    void finish()
+    {
+        shutdown(m_peer, SD_SEND);
+        closesocket(m_peer);
+        m_peer = INVALID_SOCKET;
+    }
+    std::string m_address{};
+
+private:
+    bool m_started{};
+    SOCKET m_listener{INVALID_SOCKET};
+    SOCKET m_peer{INVALID_SOCKET};
+};
+
+void awaitDisconnect(protocol::AsyncClientSource& client)
+{
+    const stage_c::Clock::time_point deadline{stage_c::Clock::now() + stage_c::kWaitLimit};
+    while (client.stats().connected && stage_c::Clock::now() < deadline)
+        std::this_thread::sleep_for(stage_c::kPollDelay);
+    client.detachSink();
+}
+} // namespace
+
+TEST(ProtocolParsersTest, CloseDelimitedFlvEndsAfterNonemptyBody)
+{
+    TestPeer peer{};
+    ASSERT_TRUE(peer.listenLocal());
+    CaptureSink sink{};
+    protocol::HttpFlvClientSource client{"http://" + peer.m_address + "/live"};
+    ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+    ASSERT_TRUE(peer.receive("GET"));
+    const Bytes bytes{makeFlv()};
+    ASSERT_TRUE(peer.sendText("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + std::string(bytes.begin(), bytes.end())));
+    peer.finish();
+    awaitDisconnect(client);
+    EXPECT_TRUE(sink.m_ended);
+    EXPECT_FALSE(sink.m_packets.empty());
+    EXPECT_EQ(client.stats().reconnectCount, 0U);
+    EXPECT_EQ(sink.m_errors, 0U);
+}
+
+TEST(ProtocolParsersTest, HttpRejectsNonOkAndMalformedChunkResponses)
+{
+    for (const bool malformedChunk : {false, true})
+    {
+        SCOPED_TRACE(malformedChunk);
+        TestPeer peer{};
+        ASSERT_TRUE(peer.listenLocal());
+        CaptureSink sink{};
+        protocol::ReconnectPolicy policy{};
+        policy.enabled = false;
+        protocol::HttpFlvClientSource client{"http://" + peer.m_address + "/live", {}, policy};
+        ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+        ASSERT_TRUE(peer.receive("GET"));
+        ASSERT_TRUE(peer.sendText(malformedChunk
+            ? "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n"
+            : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+        awaitDisconnect(client);
+        EXPECT_EQ(sink.m_errors, 1U);
+        EXPECT_EQ(sink.m_error.code, malformedChunk ? base::ErrorCode::InvalidArgument : base::ErrorCode::OpenFailed);
+        EXPECT_TRUE(sink.m_packets.empty());
+        EXPECT_FALSE(sink.m_ended);
+    }
+}
+
+TEST(ProtocolParsersTest, RtspRejectsNonOkAndMalformedSdpResponses)
+{
+    for (const bool malformedSdp : {false, true})
+    {
+        SCOPED_TRACE(malformedSdp);
+        TestPeer peer{};
+        ASSERT_TRUE(peer.listenLocal());
+        CaptureSink sink{};
+        protocol::ReconnectPolicy policy{};
+        policy.enabled = false;
+        protocol::RtspClientSource client{"rtsp://" + peer.m_address + "/camera", {}, policy};
+        ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+        ASSERT_TRUE(peer.receive("OPTIONS"));
+        ASSERT_TRUE(peer.reply(1));
+        ASSERT_TRUE(peer.receive("DESCRIBE"));
+        if (malformedSdp)
+            ASSERT_TRUE(peer.reply(2, "Content-Type: application/sdp\r\n", "v=0\r\nm=video 0 RTP/AVP BAD\r\n"));
+        else
+            ASSERT_TRUE(peer.sendText("RTSP/1.0 404 Not Found\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n"));
+        awaitDisconnect(client);
+        EXPECT_EQ(sink.m_errors, 1U);
+        EXPECT_EQ(sink.m_error.code, malformedSdp ? base::ErrorCode::InvalidArgument : base::ErrorCode::OpenFailed);
+        EXPECT_TRUE(sink.m_packets.empty());
+        EXPECT_FALSE(sink.m_ended);
+    }
+}
+
+TEST(ProtocolParsersTest, ReconnectPublishesOnlyTracksPresentOnNewConnection)
+{
+    TestPeer peer{};
+    ASSERT_TRUE(peer.listenLocal());
+    CaptureSink sink{};
+    protocol::HttpFlvClientSource client{"http://" + peer.m_address + "/live"};
+    ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+    ASSERT_TRUE(peer.receive("GET"));
+    const Bytes first{makeFlv()};
+    // A truncated fixed-length body must reconnect.
+    ASSERT_TRUE(peer.sendText("HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(first.size() + 1U)
+                              + "\r\n\r\n" + std::string(first.begin(), first.end())));
+    peer.finish();
+    ASSERT_TRUE(peer.receive("GET"));
+    const Bytes second{makeFlv(false)};
+    ASSERT_TRUE(peer.sendText("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + std::string(second.begin(), second.end())));
+    peer.finish();
+    awaitDisconnect(client);
+    ASSERT_TRUE(sink.m_ended);
+    ASSERT_GE(sink.m_infos.size(), 2U);
+    EXPECT_TRUE(sink.m_infos[sink.m_infos.size() - 2U].hasAudio());
+    EXPECT_FALSE(sink.m_infos.back().hasAudio());
+    EXPECT_TRUE(sink.m_infos.back().hasVideo());
+    EXPECT_GT(sink.m_epochs.back(), sink.m_epochs[sink.m_epochs.size() - 2U]);
+    EXPECT_EQ(client.stats().reconnectCount, 1U);
+}
+
+TEST(ProtocolParsersTest, RtspRejectsForeignOriginsUnsafeFieldsAndInvalidNegotiation)
+{
+    enum class Fault { Base, Host, Port, Scheme, Whitespace, Control, Sequence, Udp, Missing, Collision };
+    for (Fault fault : {Fault::Base, Fault::Host, Fault::Port, Fault::Scheme, Fault::Whitespace, Fault::Control,
+                        Fault::Sequence, Fault::Udp, Fault::Missing, Fault::Collision})
+    {
+        SCOPED_TRACE(static_cast<int>(fault));
+        TestPeer peer{};
+        ASSERT_TRUE(peer.listenLocal());
+        CaptureSink sink{};
+        protocol::ReconnectPolicy policy{};
+        policy.enabled = false;
+        protocol::RtspClientSource client{"rtsp://user:pass@" + peer.m_address + "/camera", {}, policy};
+        ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+        ASSERT_TRUE(peer.receive("OPTIONS"));
+        ASSERT_TRUE(peer.reply(fault == Fault::Sequence ? 2U : 1U));
+        if (fault != Fault::Sequence)
+        {
+            ASSERT_TRUE(peer.receive("DESCRIBE"));
+            std::string control{"track"};
+            std::string headers{};
+            if (fault == Fault::Base)
+                headers = "Content-Base: rtsp://other.invalid/camera\r\n";
+            if (fault == Fault::Host)
+                control = "//other.invalid/track";
+            if (fault == Fault::Port)
+                control = "rtsp://127.0.0.1:554/track";
+            if (fault == Fault::Scheme)
+                control = "http://" + peer.m_address + "/track";
+            if (fault == Fault::Whitespace)
+                control = "track id";
+            if (fault == Fault::Control)
+                control = "track\rInjected";
+            std::string body{std::string{kVideoSdp} + control + "\r\n"};
+            if (fault == Fault::Collision)
+                body += "m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/48000/2\r\na=control:sound\r\n";
+            ASSERT_TRUE(peer.reply(2, headers, body));
+            if (fault == Fault::Udp || fault == Fault::Missing || fault == Fault::Collision)
+            {
+                ASSERT_TRUE(peer.receive("SETUP"));
+                if (fault == Fault::Collision)
+                {
+                    ASSERT_TRUE(peer.reply(3, kTcpSetup));
+                    ASSERT_TRUE(peer.receive("SETUP"));
+                    ASSERT_TRUE(peer.reply(4, "Transport: RTP/AVP/TCP;interleaved=1-2\r\n"));
+                }
+                else
+                    ASSERT_TRUE(peer.reply(3, fault == Fault::Udp ? "Transport: RTP/AVP;interleaved=0-1\r\n"
+                                                                  : "Transport: RTP/AVP/TCP;unicast\r\n"));
+            }
+        }
+        awaitDisconnect(client);
+        EXPECT_EQ(sink.m_error.code, base::ErrorCode::InvalidArgument);
+    }
+}
+
+TEST(ProtocolParsersTest, RtspKeepAlivePrecedesReadTimeout)
+{
+    TestPeer peer{};
+    ASSERT_TRUE(peer.listenLocal());
+    CaptureSink sink{};
+    protocol::ReconnectPolicy policy{};
+    policy.enabled = false;
+    policy.readTimeoutMs = kIdleTimeoutMs;
+    protocol::RtspClientSource client{"rtsp://" + peer.m_address + "/camera", {}, policy};
+    ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+    ASSERT_TRUE(peer.receive("OPTIONS"));
+    ASSERT_TRUE(peer.reply(1));
+    ASSERT_TRUE(peer.receive("DESCRIBE"));
+    ASSERT_TRUE(peer.reply(2, "Content-Base: RTSP://" + peer.m_address + "/camera/\r\n", std::string{kVideoSdp} + "track\r\n"));
+    ASSERT_TRUE(peer.receive("SETUP"));
+    ASSERT_TRUE(peer.reply(3, std::string{kTcpSetup} + "Session: demo;timeout=60\r\n"));
+    ASSERT_TRUE(peer.receive("PLAY"));
+    ASSERT_TRUE(peer.reply(4));
+    EXPECT_TRUE(peer.receive("OPTIONS"));
+    client.detachSink();
+}
+
+TEST(ProtocolParsersTest, RtspSetupUsesSessionControlAndOriginalQueryWithoutContentBase)
+{
+    RtspLoopbackServer server{stage_c::flv(), RtspLoopbackServer::Parameters::SessionControl};
+    ASSERT_TRUE(server.start());
+    const std::string base{"rtsp://127.0.0.1:" + std::to_string(server.port()) + "/live/ch1"};
+    const std::string query{"?token=a%2Fb&mode=full"};
+    CaptureSink sink{};
+    protocol::RtspClientSource client{base + query};
+    ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+    const stage_c::Clock::time_point deadline{stage_c::Clock::now() + stage_c::kWaitLimit};
+    while (server.setupUri().empty() && stage_c::Clock::now() < deadline)
+        std::this_thread::sleep_for(stage_c::kPollDelay);
+    EXPECT_EQ(server.setupUri(), base + "/group/main/trackID=0" + query);
+    client.detachSink();
+}
+#endif
+
+TEST(ProtocolParsersTest, RejectsInvalidAudioChannelsAndRtpBufferOverrun)
+{
+    protocol::RtspSdpInfo info{};
+    const std::string audio{"m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/48000/"};
+    for (const char* count : {"0", "9", "1000000"})
+        EXPECT_FALSE(protocol::parseRtspSdp(audio + count + "\r\n", info).ok());
+    protocol::FlvStreamParser flv{{}};
+    const Bytes invalidAac{0xaf, 0, 0x11, 0x80};
+    EXPECT_FALSE(flv.feedTagPayload(8, 0, invalidAac.data(), invalidAac.size()).ok());
+    protocol::RtspTrackInfo track{};
+    track.codec = "h264";
+    track.clockRate = 90000;
+    track.payloadType = 96;
+    constexpr std::size_t kTinyNalLimit{5U};
+    protocol::RtpDepacketizer parser{track, {}, kTinyNalLimit};
+    const Bytes single{makeRtp(1, 0, track.payloadType, {0x65, 0x88})};
+    const Bytes aggregate{makeRtp(2, 0, track.payloadType, {0x78, 0, 1, 0x65, 0, 1, 0x41})};
+    EXPECT_EQ(parser.feed(single.data(), single.size()).code, base::ErrorCode::ResourceExhausted);
+    EXPECT_EQ(parser.feed(aggregate.data(), aggregate.size()).code, base::ErrorCode::ResourceExhausted);
+    track.codec = "unknown";
+    protocol::RtpDepacketizer unsupported{track, {}};
+    EXPECT_EQ(unsupported.feed(single.data(), single.size()).code, base::ErrorCode::NotSupported);
+}
+
+TEST(ProtocolParsersTest, RejectsInvalidRtmpChunkSizeBeforeDispatch)
+{
+    constexpr uint32_t kControlChannel{2};
+    constexpr uint8_t kSetChunkSize{1};
+    constexpr uint32_t kMinChunkSize{1};
+    constexpr uint32_t kReservedBit{0x80000000U};
+    constexpr uint32_t kInvalidSizes[]{0, protocol::kMaxRtmpChunkSize + 1, kReservedBit, kReservedBit | kMinChunkSize};
+    std::size_t delivered{};
+    protocol::RtmpChunkAssembler assembler{[&](protocol::RtmpMessage) { ++delivered; }};
+    for (const uint32_t size : kInvalidSizes)
+    {
+        EXPECT_EQ(assembler.setInChunkSize(size).code, base::ErrorCode::InvalidArgument);
+        protocol::RtmpMessage control{kControlChannel, 0, kSetChunkSize, 0, {}};
+        append32(control.payload, size);
+        Bytes wire{};
+        ASSERT_TRUE(protocol::encodeChunkedMessage(control, protocol::kDefaultRtmpChunkSize, wire).ok());
+        EXPECT_EQ(assembler.feed(wire.data(), wire.size()).code, base::ErrorCode::InvalidArgument);
+    }
+    EXPECT_EQ(delivered, 0U);
+    EXPECT_TRUE(assembler.setInChunkSize(kMinChunkSize).ok());
+    EXPECT_TRUE(assembler.setInChunkSize(protocol::kMaxRtmpChunkSize).ok());
+}
+
+TEST(ProtocolParsersTest, ValidRtmpChunkSizeTakesEffectWithinTheSameFeed)
+{
+    constexpr uint32_t kControlChannel{2};
+    constexpr uint32_t kVideoChannel{6};
+    constexpr uint8_t kSetChunkSize{1};
+    constexpr uint8_t kVideoMessage{9};
+    constexpr uint32_t kNewSize{2};
+    protocol::RtmpMessage control{kControlChannel, 0, kSetChunkSize, 0, {}};
+    append32(control.payload, kNewSize);
+    const protocol::RtmpMessage video{kVideoChannel, 0, kVideoMessage, 0, {'a', 'b', 'c'}};
+    Bytes wire{}, chunks{};
+    ASSERT_TRUE(protocol::encodeChunkedMessage(control, protocol::kDefaultRtmpChunkSize, wire).ok());
+    ASSERT_TRUE(protocol::encodeChunkedMessage(video, kNewSize, chunks).ok());
+    wire.insert(wire.end(), chunks.begin(), chunks.end());
+    Bytes received{};
+    protocol::RtmpChunkAssembler assembler{[&](protocol::RtmpMessage message) {
+        if (message.messageTypeId == kVideoMessage)
+            received = std::move(message.payload);
+    }};
+    ASSERT_TRUE(assembler.feed(wire.data(), wire.size()).ok());
+    EXPECT_EQ(received, video.payload);
 }
 
 TEST(ProtocolParsersTest, FlvParserFragmentedByteByByteWithNegativeCtsSignExtensionAndAac)

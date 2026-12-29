@@ -248,7 +248,8 @@ struct MpegTsDemuxer::Impl
                 config();
             }
             engine::MediaPacket packet{makePacket(Bytes(p + header, p + length), engine::MediaType::Audio, pts, dts, m_epoch, true)};
-            packet.durationSec = double(kAacSamples) / m_info.audio.sampleRate;
+            const unsigned rawBlocks{static_cast<unsigned>(p[6] & 0x03U) + 1U};
+            packet.durationSec = double(kAacSamples * rawBlocks) / m_info.audio.sampleRate;
             pts += packet.durationSec;
             dts += packet.durationSec;
             emit(std::move(packet));

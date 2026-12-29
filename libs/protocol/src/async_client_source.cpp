@@ -9,6 +9,7 @@
 #include <boost/asio/write.hpp>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include "client_internal.h"
 #include "io_context_pool_internal.h"
 
@@ -68,6 +69,10 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
     {
         return m_policy.maxRecvBufferBytes;
     }
+    uint32_t readTimeoutMs() const noexcept override
+    {
+        return m_policy.readTimeoutMs;
+    }
     void healthy()
     {
         if (m_healthy)
@@ -84,16 +89,23 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         if (!m_sink)
             return;
         healthy();
-        engine::MediaInfo next{info};
-        // FLV sends a separate sequence header per track. On reconnect the
-        // first header alone does not mean the other track was removed.
+        // The FLV parser accumulates sequence headers per connection. A
+        // reconnect may announce video before audio. Wait for the first
+        // packet before committing a removal, avoiding a transient track loss.
         if (m_url.protocol == ProtocolType::HttpFlv || m_url.protocol == ProtocolType::Rtmp)
         {
-            if (!next.hasAudio())
-                next.audio = m_info.audio;
-            if (!next.hasVideo())
-                next.video = m_info.video;
+            if ((m_info.hasAudio() && !info.hasAudio()) || (m_info.hasVideo() && !info.hasVideo()))
+            {
+                m_pendingConfig = info;
+                return;
+            }
+            m_pendingConfig.reset();
         }
+        publishConfig(info);
+    }
+
+    void publishConfig(engine::MediaInfo next)
+    {
         if (m_config)
         {
             // SDP and PMT may identify a track before its in-band parameters arrive.
@@ -126,6 +138,13 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         if (!m_sink)
             return;
         healthy();
+        if (m_pendingConfig)
+        {
+            publishConfig(std::move(*m_pendingConfig));
+            m_pendingConfig.reset();
+            if (!m_sink)
+                return;
+        }
         packet.streamEpoch = m_epoch;
         packet.configEpoch = m_config;
         ++m_stats.packetsEmitted;
@@ -173,6 +192,7 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
             std::lock_guard lock{m_gate};
             if (!m_sink)
                 return;
+            m_pendingConfig.reset();
             m_stats.connected = false;
             if (status.code == ErrorCode::InvalidArgument)
                 ++m_stats.parseErrors;
@@ -302,7 +322,11 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
                     return self->fail(status);
             }
             if (ec)
+            {
+                if (ec == asio::error::eof && self->m_wire->transportEofIsEndOfStream())
+                    return self->fail(Status::Error(ErrorCode::EndOfFile, "HTTP stream ended"));
                 return self->fail(Status::Error(ErrorCode::OpenFailed, ec == asio::error::eof ? "Unexpected stream disconnect" : "Stream read failed"));
+            }
             self->read(link);
         });
     }
@@ -341,6 +365,7 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
     engine::StreamEpoch m_epoch{};
     double m_delay{};
     engine::MediaInfo m_info{};
+    std::optional<engine::MediaInfo> m_pendingConfig{};
     ProtocolClientStats m_stats{};
     uint64_t m_config{};
     uint64_t m_timerGeneration{};
@@ -365,6 +390,7 @@ struct AsyncClientSource::Impl
     ReconnectPolicy m_policy;
     std::mutex m_mutex{};
     ParsedUrl m_url{};
+    Status m_openStatus{};
     std::shared_ptr<Session> m_session{};
 };
 AsyncClientSource::AsyncClientSource(ProtocolType type, std::shared_ptr<IoContextPool> pool, ReconnectPolicy policy) : m_impl{std::make_unique<Impl>(type, std::move(pool), policy)} {}
@@ -376,25 +402,29 @@ AsyncClientSource::~AsyncClientSource()
 Status AsyncClientSource::open(const std::string& url)
 {
     ParsedUrl parsed{};
-    const Status status{parseProtocolUrl(url, parsed)};
-    if (!status.ok())
-        return status;
+    Status status{parseProtocolUrl(url, parsed)};
     std::lock_guard lock{m_impl->m_mutex};
-    if (parsed.protocol != m_impl->m_type)
-        return invalid("Mismatched stream type");
     if (m_impl->m_session && !m_impl->m_session->m_cancelled)
         return invalid("Stream already active");
+    if (status.ok() && parsed.protocol != m_impl->m_type)
+        status = invalid("Mismatched stream type");
+    // URL constructors cannot return a Status. Preserve it until the next open.
+    m_impl->m_openStatus = status;
+    if (!status.ok())
+        return status;
     m_impl->m_session.reset();
     m_impl->m_url = std::move(parsed);
     return {};
 }
 Status AsyncClientSource::attachSink(engine::IMediaPacketSink* sink, engine::StreamEpoch epoch)
 {
+    std::lock_guard lock{m_impl->m_mutex};
+    if (!m_impl->m_openStatus.ok())
+        return m_impl->m_openStatus;
     const ReconnectPolicy& policy{m_impl->m_policy};
     if (!sink || !policy.maxRecvBufferBytes || !policy.maxSendBufferBytes
         || !std::isfinite(policy.backoffMultiplier) || policy.backoffMultiplier < 1.0)
         return invalid("Invalid stream sink or policy");
-    std::lock_guard lock{m_impl->m_mutex};
     if (m_impl->m_url.protocol == ProtocolType::Unknown)
         return invalid("No stream URL");
     if (m_impl->m_session && !m_impl->m_session->m_cancelled)

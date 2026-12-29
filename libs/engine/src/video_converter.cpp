@@ -10,6 +10,21 @@ namespace mymedia::engine
 namespace
 {
 constexpr int kFrameBufferAlignment{32};
+constexpr int kNeutralBrightness{0};
+constexpr int kFixedPointUnity{1 << 16};
+
+int swsMatrix(ColorSpace space)
+{
+    switch (space)
+    {
+    case ColorSpace::Bt709:
+        return SWS_CS_ITU709;
+    case ColorSpace::Bt2020:
+        return SWS_CS_BT2020;
+    default:
+        return SWS_CS_ITU601;
+    }
+}
 
 AVPixelFormat native(PixelFormat format, int other)
 {
@@ -82,12 +97,26 @@ Status VideoConverter::convert(const VideoFrame& src, PixelFormat dstFormat, Vid
     if (!m_impl->m_context)
         return Status::Error(ErrorCode::InternalError, "Could not initialize video conversion");
 
+    // A cached context can see different metadata even at the same dimensions.
+    const ColorSpace matrix{resolveColorSpace(src.colorSpace, src.width, src.height)};
+    const int* coefficients{sws_getCoefficients(swsMatrix(matrix))};
+    const bool full{src.colorRange == ColorRange::Full};
+    const bool inputFull{full || (av_pix_fmt_desc_get(from)->flags & AV_PIX_FMT_FLAG_RGB)};
+    const bool outputFull{full || (av_pix_fmt_desc_get(to)->flags & AV_PIX_FMT_FLAG_RGB)};
+    const int configured{sws_setColorspaceDetails(m_impl->m_context.get(), coefficients, inputFull,
+        coefficients, outputFull, kNeutralBrightness, kFixedPointUnity, kFixedPointUnity)};
+    if (configured < 0)
+        return ffError(ErrorCode::InternalError, configured);
+
     AVFramePtr frame{makeFrame()};
     if (!frame)
         return Status::Error(ErrorCode::InternalError, "Frame allocation failed");
     frame->width = src.width;
     frame->height = src.height;
     frame->format = to;
+    frame->colorspace = matrix == ColorSpace::Bt709 ? AVCOL_SPC_BT709
+        : matrix == ColorSpace::Bt2020 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_SMPTE170M;
+    frame->color_range = outputFull ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
 
     int ret{av_frame_get_buffer(frame.get(), kFrameBufferAlignment)};
     if (ret < 0)

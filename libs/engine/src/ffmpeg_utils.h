@@ -126,6 +126,26 @@ inline VideoFrame wrapVideo(const AVFramePtr& frame, double pts, double duration
     VideoFrame out{};
     out.width = frame->width;
     out.height = frame->height;
+    switch (frame->colorspace)
+    {
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+        out.colorSpace = ColorSpace::Bt601;
+        break;
+    case AVCOL_SPC_BT709:
+        out.colorSpace = ColorSpace::Bt709;
+        break;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+        out.colorSpace = ColorSpace::Bt2020;
+        break;
+    default:
+        break;
+    }
+    if (frame->color_range == AVCOL_RANGE_JPEG)
+        out.colorRange = ColorRange::Full;
+    else if (frame->color_range == AVCOL_RANGE_MPEG)
+        out.colorRange = ColorRange::Limited;
     out.nativeFormat = frame->format;
     out.format = pixelFormat(static_cast<AVPixelFormat>(frame->format));
     for (std::size_t i{0}; i < out.data.size(); ++i)

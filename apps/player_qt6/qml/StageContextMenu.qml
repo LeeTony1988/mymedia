@@ -6,6 +6,7 @@ import MyMedia.Player
 
 Popup {
     id: contextMenu
+    objectName: "stageContextMenu"
     required property MultiPaneController controller
     required property bool fullscreen
     required property bool drawerOpen
@@ -65,14 +66,16 @@ Popup {
             spacing: 0
             Entry {
                 id: openFile
+                objectName: "menuOpenFile"
                 Layout.fillWidth: true
                 nextEntry: openStream
                 text: qsTr("Open local file")
                 icon.source: Theme.iconUrl("folder")
                 shortcutHint: "Ctrl+O"
                 onTriggered: {
-                    contextMenu.close()
+                    // Closing can synchronously deactivate the menu's Loader.
                     contextMenu.openRequested()
+                    contextMenu.close()
                 }
             }
             Entry {
@@ -163,6 +166,7 @@ Popup {
             CinemaMenuSeparator { Layout.fillWidth: true }
             Entry {
                 id: fullscreenEntry
+                objectName: "menuFullscreen"
                 Layout.fillWidth: true
                 nextEntry: playlist
                 text: contextMenu.fullscreen ? qsTr("Exit full screen") : qsTr("Full screen")
@@ -170,20 +174,21 @@ Popup {
                 activeState: contextMenu.fullscreen
                 shortcutHint: "F"
                 onTriggered: {
-                    contextMenu.close()
                     contextMenu.fullscreenRequested()
+                    contextMenu.close()
                 }
             }
             Entry {
                 id: playlist
+                objectName: "menuPlaylist"
                 Layout.fillWidth: true
                 nextEntry: statistics
                 text: qsTr("Playlist")
                 icon.source: Theme.iconUrl("playlist")
                 activeState: contextMenu.drawerOpen
                 onTriggered: {
-                    contextMenu.close()
                     contextMenu.playlistRequested()
+                    contextMenu.close()
                 }
             }
             Entry {
@@ -201,13 +206,14 @@ Popup {
             }
             Entry {
                 id: shortcuts
+                objectName: "menuShortcuts"
                 Layout.fillWidth: true
                 nextEntry: openFile
                 text: qsTr("Keyboard shortcuts")
                 icon.source: Theme.iconUrl("keyboard")
                 onTriggered: {
-                    contextMenu.close()
                     contextMenu.shortcutsRequested()
+                    contextMenu.close()
                 }
             }
         }

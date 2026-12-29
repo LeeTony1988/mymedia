@@ -2,7 +2,6 @@ find_package(Threads REQUIRED)
 find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample)
 
 add_library(mymedia_engine_internal STATIC
-    src/player_control.cpp
     src/media_clock.cpp
     src/demuxer.cpp
     src/video_decoder.cpp
@@ -12,6 +11,7 @@ add_library(mymedia_engine_internal STATIC
     src/decode_scheduler.cpp
     src/file_demux_pool.cpp
     src/hw_device_context.cpp
+    src/d3d11_shared_frame_ring.cpp
     src/live_stream_hub.cpp
     src/ffmpeg_file_source.cpp)
 set_target_properties(mymedia_engine_internal PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -33,7 +33,7 @@ target_link_libraries(mymedia_engine_internal PUBLIC
     FFMPEG::swresample)
 if(WIN32)
     target_link_libraries(mymedia_engine_internal PUBLIC psapi)
-    target_link_libraries(mymedia_engine_internal PRIVATE d3d11)
+    target_link_libraries(mymedia_engine_internal PRIVATE d3d11 dxgi)
 endif()
 
 mymedia_library(engine

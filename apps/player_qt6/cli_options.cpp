@@ -52,7 +52,7 @@ bool CliOptions::parse(const QStringList& arguments, QString* error)
                 parsed.logFile = value;
             else if (option == "--stream-backend")
             {
-                if (value != "protocol" && value != "ffmpeg")
+                if (value != PlayerKeys::kProtocol && value != PlayerKeys::kFfmpeg)
                     return fail(QStringLiteral("--stream-backend must be protocol or ffmpeg"));
                 parsed.streamBackend = value;
             }

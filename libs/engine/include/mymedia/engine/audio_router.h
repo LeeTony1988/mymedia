@@ -78,6 +78,8 @@ public:
     void markTrackEof(AudioTrackId id, StreamEpoch epoch) noexcept;
     bool isTrackEofDrained(AudioTrackId id, StreamEpoch epoch) const noexcept;
     AudioClockSnapshot readTrackClockSnapshot(AudioTrackId id) const noexcept;
+    uint64_t consumptionSequence(AudioTrackId id) const noexcept;
+    std::size_t queuedChunks(AudioTrackId id) const noexcept;
     AudioRouterStats stats() const;
     void renderBlockForTest(int16_t* outputInterleavedS16, std::size_t frameCount,
                             double outputLatencySec) noexcept;

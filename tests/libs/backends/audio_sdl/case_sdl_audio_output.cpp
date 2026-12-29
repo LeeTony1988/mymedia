@@ -7,6 +7,7 @@
 #include <future>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
@@ -103,19 +104,25 @@ protected:
         SDL_SetMainReady();
         SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
         ASSERT_EQ(SDL_Init(SDL_INIT_AUDIO), 0) << SDL_GetError();
+        m_ownsAudio = true;
     }
+
+    bool m_ownsAudio{};
 
     void TearDown() override
     {
+        if (m_ownsAudio)
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        EXPECT_EQ(SDL_WasInit(SDL_INIT_AUDIO), 0U);
         SDL_Quit();
     }
 };
 
 TEST_F(SdlAudioOutputTest, DrainsPartialBuffersAndReportsPlaybackPosition)
 {
-    SdlAudioOutput audio{};
     std::vector<double> timestamps{};
     timestamps.reserve(3);
+    SdlAudioOutput audio{};
     ASSERT_TRUE(audio.open({}, [&](double pts, engine::StreamEpoch epoch) {
                          (void)epoch;
                          timestamps.push_back(pts);
@@ -164,8 +171,8 @@ TEST_F(SdlAudioOutputTest, RejectsUnsupportedAudioSpecs)
 
 TEST_F(SdlAudioOutputTest, PausePreservesBufferedPcmAndResumesWithoutLoss)
 {
-    SdlAudioOutput audio{};
     ClockUpdateRecorder recorder{};
+    SdlAudioOutput audio{};
     ASSERT_TRUE(audio.open({}, [&recorder](double ptsSec, engine::StreamEpoch epoch) { recorder.record(ptsSec, epoch); }).ok())
         << SDL_GetError();
     audio.setPaused(true);
@@ -190,8 +197,8 @@ TEST_F(SdlAudioOutputTest, PausePreservesBufferedPcmAndResumesWithoutLoss)
 
 TEST_F(SdlAudioOutputTest, OpenedDeviceStaysPausedUntilStartAndReopenResetsCleanly)
 {
-    SdlAudioOutput audio{};
     ClockUpdateRecorder recorder{};
+    SdlAudioOutput audio{};
     ASSERT_TRUE(audio.open({}, [&recorder](double ptsSec, engine::StreamEpoch epoch) { recorder.record(ptsSec, epoch); }).ok())
         << SDL_GetError();
     ASSERT_TRUE(audio.pushFrame(makeAudioFrame(engine::kInitialEpoch, kSmallFrameSampleCount, kInitialFramePtsSec)));
@@ -229,8 +236,8 @@ TEST_F(SdlAudioOutputTest, OpenedDeviceStaysPausedUntilStartAndReopenResetsClean
 
 TEST_F(SdlAudioOutputTest, FlushClearsPcmUnblocksBlockedPushAndAcceptsNewEpoch)
 {
-    SdlAudioOutput audio{};
     ClockUpdateRecorder recorder{};
+    SdlAudioOutput audio{};
     ASSERT_TRUE(audio.open({}, [&recorder](double ptsSec, engine::StreamEpoch epoch) { recorder.record(ptsSec, epoch); }).ok())
         << SDL_GetError();
     audio.setPaused(true);
@@ -288,6 +295,11 @@ TEST_F(SdlAudioOutputTest, SetEofIgnoresStaleEpochAndIsInterruptedByFlush)
     staleEof.get();
     ASSERT_TRUE(audio.pushFrame(makeAudioFrame(kSecondEpoch, kSmallFrameSampleCount, kPausedFramePtsSec)));
 
+    // Exercise flush interruption during active playback. Paused EOF is
+    // nonblocking and retains PCM for a later resume.
+    for (std::size_t index{1}; index < kExpectedAudioSlotCount; ++index)
+        ASSERT_TRUE(audio.tryPushFrame(makeAudioFrame(kSecondEpoch, kLargeFrameSampleCount, kPausedFramePtsSec)));
+    audio.start();
     std::future<void> activeEof{std::async(std::launch::async, [&audio] { audio.setEof(kSecondEpoch); })};
     const std::future_status activeStatus{activeEof.wait_for(kBlockedObservation)};
     EXPECT_EQ(activeStatus, std::future_status::timeout);
@@ -299,6 +311,200 @@ TEST_F(SdlAudioOutputTest, SetEofIgnoresStaleEpochAndIsInterruptedByFlush)
     EXPECT_EQ(interruptedStatus, std::future_status::ready);
     EXPECT_TRUE(audio.pushFrame(makeAudioFrame(kThirdEpoch, kSmallFrameSampleCount, kFreshFramePtsSec)));
     audio.close();
+}
+
+TEST_F(SdlAudioOutputTest, MarkEofWakesBlockedPushOnFullPausedQueue)
+{
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    const engine::AudioFrame frame{makeAudioFrame(engine::kInitialEpoch, kSmallFrameSampleCount, kInitialFramePtsSec)};
+    for (std::size_t i{}; i < kExpectedAudioSlotCount; ++i)
+        ASSERT_TRUE(audio.tryPushFrame(frame));
+    std::future<bool> blocked{std::async(std::launch::async, [&] { return audio.pushFrame(frame); })};
+    EXPECT_EQ(blocked.wait_for(kBlockedObservation), std::future_status::timeout);
+    audio.markEof(engine::kInitialEpoch);
+    const std::future_status status{blocked.wait_for(kOperationTimeout)};
+    if (status != std::future_status::ready)
+        audio.abort();
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_FALSE(blocked.get());
+    EXPECT_EQ(audio.playedBytes(), 0U);
+}
+
+TEST_F(SdlAudioOutputTest, StaleFlushNeverRewindsEpochAndReopenResetsIt)
+{
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    audio.flush(kThirdEpoch);
+    audio.flush(kSecondEpoch);
+    EXPECT_FALSE(audio.tryPushFrame(makeAudioFrame(kSecondEpoch, kSmallFrameSampleCount, kPausedFramePtsSec)));
+    EXPECT_TRUE(audio.tryPushFrame(makeAudioFrame(kThirdEpoch, kSmallFrameSampleCount, kFreshFramePtsSec)));
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    EXPECT_TRUE(audio.tryPushFrame(makeAudioFrame(engine::kInitialEpoch, kSmallFrameSampleCount, kInitialFramePtsSec)));
+}
+
+TEST_F(SdlAudioOutputTest, ReentrantEofAndConcurrentCloseWaitForNotifier)
+{
+    std::promise<void> entered{}, release{};
+    std::atomic<bool> first{true};
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, [&](double, engine::StreamEpoch epoch) {
+        if (!first.exchange(false))
+            return;
+        audio.setEof(epoch);
+        entered.set_value();
+        release.get_future().wait_for(kDrainTimeout);
+        audio.close();
+    }).ok());
+    ASSERT_TRUE(audio.pushFrame(makeAudioFrame(engine::kInitialEpoch, kLargeFrameSampleCount, kInitialFramePtsSec)));
+    audio.start();
+    const std::future_status reached{entered.get_future().wait_for(kOperationTimeout)};
+    if (reached != std::future_status::ready)
+        audio.abort();
+    ASSERT_EQ(reached, std::future_status::ready);
+    std::future<void> closer{std::async(std::launch::async, [&] { audio.close(); })};
+    std::future<void> waiter{std::async(std::launch::async, [&] { audio.close(); })};
+    EXPECT_EQ(closer.wait_for(kBlockedObservation), std::future_status::timeout);
+    EXPECT_EQ(waiter.wait_for(kBlockedObservation), std::future_status::timeout);
+    EXPECT_FALSE(audio.open({}, {}).ok());
+    release.set_value();
+    EXPECT_EQ(closer.wait_for(kDrainTimeout), std::future_status::ready);
+    EXPECT_EQ(waiter.wait_for(kDrainTimeout), std::future_status::ready);
+}
+
+TEST_F(SdlAudioOutputTest, ReopenRejectsBlockedPushWithReusedInitialEpoch)
+{
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    const engine::AudioFrame frame{makeAudioFrame(engine::kInitialEpoch, kSmallFrameSampleCount, kInitialFramePtsSec)};
+    for (std::size_t i{}; i < kExpectedAudioSlotCount; ++i)
+        ASSERT_TRUE(audio.tryPushFrame(frame));
+    std::future<bool> blocked{std::async(std::launch::async, [&] { return audio.pushFrame(frame); })};
+    EXPECT_EQ(blocked.wait_for(kBlockedObservation), std::future_status::timeout);
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    const std::future_status status{blocked.wait_for(kOperationTimeout)};
+    if (status != std::future_status::ready)
+        audio.abort();
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_FALSE(blocked.get());
+    for (std::size_t i{}; i < kExpectedAudioSlotCount; ++i)
+        EXPECT_TRUE(audio.tryPushFrame(frame));
+}
+
+TEST_F(SdlAudioOutputTest, StopInterruptsEofAndPausedEofPreservesFramesForResume)
+{
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    for (std::size_t i{}; i < kExpectedAudioSlotCount; ++i)
+        ASSERT_TRUE(audio.tryPushFrame(makeAudioFrame(engine::kInitialEpoch, kSmallFrameSampleCount, kInitialFramePtsSec)));
+    audio.start();
+    const auto eof{[&] { audio.setEof(engine::kInitialEpoch); }};
+    std::future<void> active{std::async(std::launch::async, eof)};
+    EXPECT_EQ(active.wait_for(kBlockedObservation), std::future_status::timeout);
+    audio.stop();
+    const auto expectReady{[&](std::future<void> result) {
+        const std::future_status status{result.wait_for(kDrainTimeout)};
+        if (status != std::future_status::ready)
+            audio.abort();
+        EXPECT_EQ(status, std::future_status::ready);
+        result.get();
+    }};
+    expectReady(std::move(active));
+    expectReady(std::async(std::launch::async, eof));
+    EXPECT_FALSE(audio.isEofDrained(engine::kInitialEpoch));
+    audio.start();
+    expectReady(std::async(std::launch::async, eof));
+    EXPECT_EQ(audio.playedBytes(), kExpectedAudioSlotCount * kSmallFrameByteCount);
+}
+
+TEST_F(SdlAudioOutputTest, OpenOwnsExactlyOneAudioSubsystemReference)
+{
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    m_ownsAudio = false;
+    EXPECT_NE(SDL_WasInit(SDL_INIT_AUDIO), 0U);
+    audio.close();
+    EXPECT_EQ(SDL_WasInit(SDL_INIT_AUDIO), 0U);
+    ASSERT_TRUE(audio.open({}, {}).ok()) << SDL_GetError();
+    ASSERT_TRUE(audio.open({}, {}).ok()) << SDL_GetError();
+    audio.close();
+    EXPECT_EQ(SDL_WasInit(SDL_INIT_AUDIO), 0U);
+
+    ASSERT_EQ(SDL_InitSubSystem(SDL_INIT_AUDIO), 0);
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    SdlAudioOutput other{};
+    // The dummy driver exposes only one default device.
+    EXPECT_EQ(other.open({}, {}).code, base::ErrorCode::OpenFailed);
+    other.close();
+    audio.close();
+    EXPECT_NE(SDL_WasInit(SDL_INIT_AUDIO), 0U);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    EXPECT_EQ(SDL_WasInit(SDL_INIT_AUDIO), 0U);
+}
+
+TEST_F(SdlAudioOutputTest, ConcurrentDrainReplacementAndSlowCallbacksRunOffAudioThread)
+{
+    std::promise<std::thread::id> firstClock{};
+    std::future<std::thread::id> clockId{firstClock.get_future()};
+    std::promise<void> release{};
+    std::future<void> resume{release.get_future()};
+    std::promise<std::thread::id> drained{};
+    std::future<std::thread::id> drainId{drained.get_future()};
+    bool first{true};
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, [&](double, engine::StreamEpoch) {
+        if (std::exchange(first, false))
+        {
+            firstClock.set_value(std::this_thread::get_id());
+            resume.wait_for(kDrainTimeout);
+        }
+    }).ok());
+    const auto callback{[&](engine::StreamEpoch) { drained.set_value(std::this_thread::get_id()); }};
+    audio.setDrainCallback(callback);
+    for (std::size_t i{}; i < kExpectedAudioSlotCount; ++i)
+        ASSERT_TRUE(audio.tryPushFrame(makeAudioFrame(engine::kInitialEpoch, kSmallFrameSampleCount, kInitialFramePtsSec)));
+    audio.markEof(engine::kInitialEpoch);
+    audio.start();
+    ASSERT_EQ(clockId.wait_for(kOperationTimeout), std::future_status::ready);
+    const uint64_t before{audio.playedBytes()};
+    const auto deadline{std::chrono::steady_clock::now() + kOperationTimeout};
+    while (audio.playedBytes() == before && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(kConcurrentControlPause);
+    // SDL continues consuming while the clock callback is deliberately blocked.
+    EXPECT_GT(audio.playedBytes(), before);
+    release.set_value();
+    std::atomic<bool> stop{};
+    std::thread setter{[&] {
+        while (!stop.load())
+        {
+            audio.setDrainCallback(callback);
+            std::this_thread::yield();
+        }
+    }};
+    const std::future_status status{drainId.wait_for(kDrainTimeout)};
+    stop = true;
+    setter.join();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(clockId.get(), drainId.get());
+    audio.close();
+}
+
+TEST_F(SdlAudioOutputTest, DrainCallbackCanCloseItsOwnDevice)
+{
+    std::promise<void> closed{};
+    std::future<void> done{closed.get_future()};
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    audio.setDrainCallback([&](engine::StreamEpoch) {
+        audio.close();
+        closed.set_value();
+    });
+    ASSERT_TRUE(audio.tryPushFrame(makeAudioFrame(engine::kInitialEpoch, kSmallFrameSampleCount, kInitialFramePtsSec)));
+    audio.markEof(engine::kInitialEpoch);
+    audio.start();
+    ASSERT_EQ(done.wait_for(kDrainTimeout), std::future_status::ready);
+    ASSERT_TRUE(audio.open({}, {}).ok());
 }
 
 TEST_F(SdlAudioOutputTest, RapidFlushDuringActivePlaybackReportsValidEpochsWithoutDeadlock)
@@ -399,8 +605,8 @@ TEST_F(SdlAudioOutputTest, PublicM2ContractDefaultsAndZeroFfmpegCompilation)
 }
 TEST_F(SdlAudioOutputTest, MutedPlaybackConsumesFramesAndAdvancesClock)
 {
-    SdlAudioOutput audio{};
     ClockUpdateRecorder recorder{};
+    SdlAudioOutput audio{};
     ASSERT_TRUE(audio.open({}, [&recorder](double ptsSec, engine::StreamEpoch epoch) { recorder.record(ptsSec, epoch); }).ok()) << SDL_GetError();
     audio.setMuted(true);
     ASSERT_TRUE(audio.pushFrame(makeAudioFrame(engine::kInitialEpoch, kLargeFrameSampleCount, kInitialFramePtsSec)));

@@ -13,6 +13,31 @@ namespace mymedia::engine
 inline constexpr std::size_t kMaxVideoPlanes{4};
 inline constexpr int kInvalidNativeFormat{-1};
 
+enum class ColorSpace
+{
+    Unspecified,
+    Bt601,
+    Bt709,
+    Bt2020
+};
+
+enum class ColorRange
+{
+    Unspecified,
+    Limited,
+    Full
+};
+
+inline constexpr int kHdVideoWidth{1280};
+inline constexpr int kHdVideoHeight{720};
+
+inline constexpr ColorSpace resolveColorSpace(ColorSpace space, int width, int height)
+{
+    if (space != ColorSpace::Unspecified)
+        return space;
+    return width >= kHdVideoWidth || height >= kHdVideoHeight ? ColorSpace::Bt709 : ColorSpace::Bt601;
+}
+
 struct VideoFrame
 {
     int width{0};
@@ -26,6 +51,8 @@ struct VideoFrame
     StreamEpoch epoch{kInitialEpoch};
     std::shared_ptr<void> owner{};
     GpuVideoFrame gpuFrame{};
+    ColorSpace colorSpace{ColorSpace::Unspecified};
+    ColorRange colorRange{ColorRange::Unspecified};
 
     bool valid() const
     {

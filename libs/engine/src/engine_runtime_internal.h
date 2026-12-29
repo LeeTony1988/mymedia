@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "decode_scheduler.h"
 #include "file_demux_pool.h"
@@ -25,24 +26,30 @@ namespace mymedia::engine
 class RuntimeDispatcher
 {
 public:
+    RuntimeDispatcher();
     ~RuntimeDispatcher();
-    bool post(const void* owner, std::function<void()> work);
+    template<class Work>
+    bool post(const void* owner, Work&& work) noexcept
+    {
+        // Include allocating the type-erased callback in the failure boundary.
+        try
+        {
+            return enqueue(owner, std::forward<Work>(work));
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
     bool cancelQueued(const void* owner);
     static bool isWorkerThread() noexcept;
     void shutdown() noexcept;
 
 private:
-    struct Job
-    {
-        const void* m_owner{};
-        std::function<void()> m_work{};
-    };
-    void run();
-    std::mutex m_mutex{};
-    std::condition_variable m_ready{};
-    std::deque<Job> m_jobs{};
+    bool enqueue(const void* owner, std::function<void()> work);
+    struct State;
+    std::shared_ptr<State> m_state;
     std::thread m_thread{};
-    bool m_stopping{false};
 };
 
 struct EngineRuntimeInternal
@@ -56,8 +63,8 @@ struct EngineRuntimeInternal
           m_audioRouter{std::make_unique<AudioRouter>()}
     {
     }
+    static bool inCallback() noexcept;
     EngineRuntimeConfig m_config{};
-    void* m_hostD3D11Context{nullptr};
     mutable std::mutex m_mutex{};
     bool m_shutdown{false};
     std::vector<std::weak_ptr<PlaybackSession>> m_sessions{};
@@ -76,6 +83,8 @@ struct EngineRuntimeInternal
     std::mutex m_resourceSampleMutex{};
     std::chrono::steady_clock::time_point m_nextResourceSample{};
     ResourceMetrics m_resourceSample{};
+    uint64_t m_lastUnderruns{};
+    uint64_t m_lastCallbacks{};
 };
 } // namespace mymedia::engine
 

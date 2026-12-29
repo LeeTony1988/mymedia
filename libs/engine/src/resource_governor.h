@@ -18,6 +18,10 @@ struct ResourceMetrics
     uint64_t processWorkingSetBytes{0};
     bool visible{true};
     bool highPriority{false};
+    double hwQueueWaitP95Ms{};
+    double hwLockWaitP95Ms{};
+    double audioUnderrunRate{};
+    double ringEmptyMs{};
 };
 
 struct HysteresisState

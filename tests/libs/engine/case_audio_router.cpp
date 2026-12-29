@@ -4,7 +4,11 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <vector>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -16,6 +20,7 @@ constexpr std::size_t kChannels{kDefaultAudioChannels};
 constexpr std::size_t kTimingBlocks{256};
 constexpr std::size_t kRetirementRounds{100};
 constexpr std::size_t kRenderSlice{64};
+constexpr std::size_t kOversizedRenderFrames{kMaxPcmChunkFrames * 2U};
 constexpr auto kRetirementDeadline{5s};
 constexpr auto kDeviceWindow{200ms};
 constexpr auto kBeforeSwitch{400ms};
@@ -43,6 +48,76 @@ AudioPcmChunk tone(int16_t level, bool fade = false)
     chunk.endMediaPtsSec = kStartPts + static_cast<double>(chunk.frameCount) / kDefaultAudioSampleRate;
     chunk.fadeIn = fade;
     return chunk;
+}
+
+TEST(AudioRouterTest, StartIsIdempotentAndRollsBackThrowingDevice)
+{
+    struct Device final : IAudioDevice
+    {
+        mymedia::base::Status open(const AudioSpec&, std::size_t, AudioRenderCallback, void*) override
+        {
+            ++m_opens;
+            return {};
+        }
+        void start() override
+        {
+            if (m_fail)
+                throw std::runtime_error{"Device unavailable"};
+        }
+        void stop() override {}
+        void close() override { ++m_closes; }
+        double outputLatencySec() const noexcept override { return 0.0; }
+        bool m_fail{true};
+        unsigned m_opens{}, m_closes{};
+    } device{};
+    AudioRouter router{};
+    ASSERT_TRUE(router.attachDevice(&device).ok());
+    EXPECT_FALSE(router.start().ok());
+    EXPECT_EQ(device.m_closes, 1U);
+    device.m_fail = false;
+    ASSERT_TRUE(router.start().ok());
+    EXPECT_TRUE(router.start().ok());
+    EXPECT_EQ(device.m_opens, 2U);
+    router.stop();
+    EXPECT_EQ(device.m_closes, device.m_opens);
+}
+
+TEST(AudioRouterTest, FirstClockSampleAndReusedSlotHaveIndependentCounters)
+{
+    AudioRouter router{};
+    EXPECT_DOUBLE_EQ(router.stats().callbackDurationMaxUs, 0.0);
+    const AudioTrackId first{router.registerTrack([](double, StreamEpoch) {
+        std::this_thread::sleep_for(1ms);
+    })};
+    ASSERT_TRUE(router.tryPushChunk(first, tone(kLoud)));
+    Block block{};
+    router.renderBlockForTest(block.data(), kFadeFrames, kLatencySec);
+    const AudioRouterStats stats{router.stats()};
+    EXPECT_GT(stats.callbackDurationMaxUs, 0.0);
+    EXPECT_EQ(stats.callbackDurationP50Us, stats.callbackDurationMaxUs);
+    EXPECT_EQ(stats.callbackDurationP95Us, stats.callbackDurationMaxUs);
+    EXPECT_EQ(stats.callbackDurationP99Us, stats.callbackDurationMaxUs);
+    EXPECT_GT(router.consumptionSequence(first), 0U);
+    router.unregisterTrack(first);
+    const AudioTrackId next{router.registerTrack()};
+    EXPECT_EQ(router.consumptionSequence(next), 0U);
+    router.unregisterTrack(next);
+}
+
+TEST(AudioRouterTest, OversizedRenderBlockIsChunkedWithoutBufferOverflow)
+{
+    AudioRouter router{};
+    const AudioTrackId id{router.registerTrack()};
+    ASSERT_NE(id, kInvalidAudioTrackId);
+    ASSERT_TRUE(router.tryPushChunk(id, tone(kLoud)));
+    std::vector<int16_t> output(kOversizedRenderFrames * kChannels, 0);
+    router.renderBlockForTest(output.data(), kOversizedRenderFrames, kLatencySec);
+    for (std::size_t frame{}; frame < kFadeFrames; ++frame)
+    {
+        EXPECT_EQ(output[frame * kChannels], kLoud);
+        EXPECT_EQ(output[frame * kChannels + 1U], kLoud);
+    }
+    EXPECT_EQ(router.stats().callbackCount, 2U);
 }
 
 TEST(AudioRouterTest, LockFreeSpsc16TracksAnd17thRejectedWithHeadroomLimiter)
@@ -178,6 +253,70 @@ TEST(AudioRouterTest, EpochAdvancementDropsStaleChunksAndUnderrunPreservesClock)
     EXPECT_DOUBLE_EQ(clock, last);
 }
 
+TEST(AudioRouterTest, CallbackCanRetireItsOwnTrackAndReuseSlot)
+{
+    AudioRouter router{};
+    AudioTrackId track{};
+    unsigned calls{};
+    track = router.registerTrack([&](double, StreamEpoch) {
+        ++calls;
+        router.unregisterTrack(track);
+    });
+    ASSERT_NE(track, kInvalidAudioTrackId);
+    ASSERT_TRUE(router.tryPushChunk(track, tone(kLoud)));
+    ASSERT_TRUE(router.tryPushChunk(track, tone(kLoud)));
+    constexpr std::size_t kTwoPeriods{kFadeFrames * 2U};
+    std::array<int16_t, kTwoPeriods * kChannels> output{};
+    router.renderBlockForTest(output.data(), kTwoPeriods, kLatencySec);
+    EXPECT_EQ(calls, 1U);
+    EXPECT_FALSE(router.tryPushChunk(track, tone(kQuiet)));
+    EXPECT_EQ(router.stats().activeTrackCount, 0U);
+    for (std::size_t index{}; index < kMaxAudioRouterTracks; ++index)
+        EXPECT_NE(router.registerTrack(), kInvalidAudioTrackId);
+}
+
+TEST(AudioRouterTest, MutedTracksDrainAtDeviceRateAndPausedTracksRetainAudio)
+{
+    AudioRouter router{};
+    const AudioTrackId id{router.registerTrack()};
+    AudioPcmChunk chunk{tone(kQuiet)};
+    ASSERT_TRUE(router.tryPushChunk(id, chunk));
+    router.markTrackEof(id, chunk.streamEpoch);
+    router.setTrackPaused(id, true);
+    Block output{};
+    const uint64_t start{router.consumptionSequence(id)};
+    router.renderBlockForTest(output.data(), chunk.frameCount, kLatencySec);
+    EXPECT_EQ(router.consumptionSequence(id), start);
+    router.setTrackMuted(id, true);
+    router.setTrackPaused(id, false);
+    router.renderBlockForTest(output.data(), chunk.frameCount, kLatencySec);
+    EXPECT_EQ(router.consumptionSequence(id), start + 1U);
+    EXPECT_TRUE(router.isTrackEofDrained(id, chunk.streamEpoch));
+    EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](int16_t sample) { return sample == 0; }));
+    EXPECT_EQ(router.stats().underrunCount, 0U);
+}
+
+TEST(AudioRouterTest, FullPausedRingAcceptsNewEpochWithoutRender)
+{
+    AudioRouter router{};
+    const AudioTrackId id{router.registerTrack({}, true)};
+    AudioPcmChunk chunk{tone(kQuiet)};
+    std::size_t pushed{};
+    while (router.tryPushChunk(id, chunk))
+        ++pushed;
+    ASSERT_GT(pushed, 0U);
+    router.advanceMinStreamEpoch(id, kNextEpoch);
+    router.advanceMinStreamEpoch(id, kInitialEpoch);
+    EXPECT_FALSE(router.tryPushChunk(id, chunk));
+    chunk.streamEpoch = kNextEpoch;
+    EXPECT_TRUE(router.tryPushChunk(id, chunk));
+    router.setTrackPaused(id, false);
+    Block output{};
+    router.renderBlockForTest(output.data(), kFadeFrames, kLatencySec);
+    EXPECT_EQ(output.front(), kQuiet);
+    EXPECT_EQ(router.readTrackClockSnapshot(id).streamEpoch, kNextEpoch);
+}
+
 TEST(AudioRouterTest, ConcurrentUnregisterRetiringSafeAndSdlAudioDeviceDummy)
 {
     AudioRouter router{};
@@ -243,8 +382,40 @@ TEST(AudioRouterTest, ConcurrentUnregisterRetiringSafeAndSdlAudioDeviceDummy)
     EXPECT_GT(stats.outputLatencySec, 0.0);
 }
 
+#if defined(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
+// SDL's dummy driver uses Sleep for each device period. Windows can ignore
+// SDL's timer resolution request after the Qt tests hide the last window.
+// Honor that request only while comparing the dummy clock with wall time.
+class ScopedAudioTimerResolution
+{
+public:
+    ScopedAudioTimerResolution()
+    {
+        if (!GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &m_previous, sizeof(m_previous)))
+            return;
+        PROCESS_POWER_THROTTLING_STATE state{m_previous};
+        state.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        state.StateMask &= ~static_cast<ULONG>(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+        m_changed = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)) != FALSE;
+    }
+
+    ~ScopedAudioTimerResolution()
+    {
+        if (m_changed)
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &m_previous, sizeof(m_previous));
+    }
+
+private:
+    PROCESS_POWER_THROTTLING_STATE m_previous{PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0U, 0U};
+    bool m_changed{};
+};
+#endif
+
 TEST(AudioRouterTest, OnDemandFocusSwitchDormantToActiveSmoothClockConvergence)
 {
+#if defined(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
+    const ScopedAudioTimerResolution timerResolution{};
+#endif
     stage_b::DummyAudio audio{};
     ASSERT_NO_FATAL_FAILURE(audio.initialize());
     mymedia::audio_sdl::SdlAudioDevice device{};
@@ -261,9 +432,20 @@ TEST(AudioRouterTest, OnDemandFocusSwitchDormantToActiveSmoothClockConvergence)
     second->setAudioAudible(false);
     ASSERT_TRUE(router.start().ok());
     ASSERT_NO_FATAL_FAILURE(stage_b::startRoutes(routes));
+    constexpr double kMaximumPresentationGapSec{0.750};
+    std::array<double, kRoutes> lastPresented{};
+    std::array<double, kRoutes> maxGaps{};
+    lastPresented.fill(stage_b::nowSec());
+    const auto sample{[&](std::size_t index, double now) {
+        const PolledVideoFrame polled{routes[index]->pollDueFrame(now)};
+        maxGaps[index] = std::max(maxGaps[index], now - lastPresented[index]);
+        if (polled.result == FramePollResult::FrameReady)
+            lastPresented[index] = now;
+        return polled.masterClockSec;
+    }};
     stage_b::playFor(kBeforeSwitch, [&](double now) {
-        for (const stage_b::Session& route : routes)
-            route->pollDueFrame(now);
+        for (std::size_t index{}; index < routes.size(); ++index)
+            sample(index, now);
     });
     const PlaybackSessionStats before{second->stats()};
     EXPECT_EQ(first->stats().audioState, AudioActivationState::Active);
@@ -279,8 +461,8 @@ TEST(AudioRouterTest, OnDemandFocusSwitchDormantToActiveSmoothClockConvergence)
     first->setAudioAudible(false);
     second->setAudioAudible(true);
     stage_b::playFor(kAfterSwitch, [&](double now) {
-        first->pollDueFrame(now);
-        const double clock{second->pollDueFrame(now).masterClockSec};
+        sample(0U, now);
+        const double clock{sample(1U, now)};
         EXPECT_TRUE(std::isfinite(clock));
         maxJump = std::max(maxJump, std::abs(clock - lastClock - (now - lastTime)));
         lastTime = now;
@@ -289,6 +471,12 @@ TEST(AudioRouterTest, OnDemandFocusSwitchDormantToActiveSmoothClockConvergence)
             warmedFrames = second->stats().decodedAudioFrames;
     });
     const PlaybackSessionStats after{second->stats()};
+    EXPECT_EQ(after.streamEpoch, before.streamEpoch);
+    for (std::size_t index{}; index < routes.size(); ++index)
+    {
+        std::cout << "[Focus] pane=" << index << " maxGapSec=" << maxGaps[index] << std::endl;
+        EXPECT_LT(maxGaps[index], kMaximumPresentationGapSec) << "pane=" << index;
+    }
     const AudioRouterStats stats{router.stats()};
     std::cout << "[B2] focus clock=" << before.masterClockSec << " -> " << after.masterClockSec
               << " maxJump_s=" << maxJump << " audioFrames=" << warmedFrames << " -> " << after.decodedAudioFrames

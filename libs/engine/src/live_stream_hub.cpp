@@ -132,21 +132,11 @@ struct Run final : IMediaPacketSink, std::enable_shared_from_this<Run>
         const std::shared_ptr<Run> keepAlive{shared_from_this()};
         std::vector<std::shared_ptr<Slot>> slots{};
         uint64_t sequence{};
-        MediaInfo updated{};
-        bool transition{};
         {
             std::lock_guard lock{m_gate};
             if (!m_stats.running || packet.streamEpoch != kInitialEpoch
-                || (packet.configEpoch && packet.configEpoch < m_stats.configEpoch))
+                || (packet.configEpoch && packet.configEpoch != m_stats.configEpoch))
                 return true;
-            if (packet.configEpoch > m_stats.configEpoch)
-            {
-                m_stats.configEpoch = packet.configEpoch;
-                m_configured = true;
-                clearGop();
-                updated = m_info;
-                transition = true;
-            }
             packet.configEpoch = m_stats.configEpoch;
             packet.byteCharge = std::max(packet.byteCharge, packet.size);
             sequence = ++m_stats.packetsIn;
@@ -155,8 +145,6 @@ struct Run final : IMediaPacketSink, std::enable_shared_from_this<Run>
         }
         for (const std::shared_ptr<Slot>& slot : slots)
         {
-            if (transition)
-                notify(*slot, updated, packet.configEpoch);
             deliver(*slot, packet, sequence);
         }
         return true;

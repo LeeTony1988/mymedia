@@ -11,11 +11,20 @@
 
 namespace
 {
+constexpr QLatin1StringView kLanguageKey{"language"};
+constexpr QLatin1StringView kFontFamilyKey{"fontFamily"};
+constexpr QLatin1StringView kVolumeKey{"volume"};
+constexpr QLatin1StringView kMutedKey{"muted"};
+constexpr QLatin1StringView kLoopModeKey{"loopMode"};
+constexpr QLatin1StringView kWidthKey{"width"};
+constexpr QLatin1StringView kHeightKey{"height"};
+constexpr QLatin1StringView kPlaylistKey{"playlist"};
+
 AppConfig sanitized(AppConfig config)
 {
     if (config.language != "zh_CN" && config.language != "zh" && config.language != "en" && config.language != "en_US")
         config.language.clear();
-    config.volume = std::isfinite(config.volume) ? std::clamp(config.volume, AppConfig::kMinVolume, AppConfig::kMaxVolume) : AppConfig::kMaxVolume;
+    config.volume = std::isfinite(config.volume) ? std::clamp(config.volume, AppConfig::kMinVolume, AppConfig::kMaxVolume) : AppConfig::kDefaultVolume;
     config.loopMode = std::clamp(config.loopMode, AppConfig::kMinLoopMode, AppConfig::kMaxLoopMode);
     config.windowSize = config.windowSize.expandedTo(AppConfig::kMinimumWindowSize);
     config.playlist.removeIf([](const QString& path) { return path.trimmed().isEmpty(); });
@@ -43,14 +52,14 @@ AppConfig AppConfigStore::load() const
         return {};
     const QJsonObject object{document.object()};
     AppConfig config{};
-    config.language = object.value("language").toString();
-    config.fontFamily = object.value("fontFamily").toString();
-    config.volume = static_cast<float>(object.value("volume").toDouble(config.volume));
-    config.muted = object.value("muted").toBool(config.muted);
-    config.loopMode = object.value("loopMode").toInt(config.loopMode);
-    config.windowSize = {object.value("width").toInt(config.windowSize.width()), object.value("height").toInt(config.windowSize.height())};
+    config.language = object.value(kLanguageKey).toString();
+    config.fontFamily = object.value(kFontFamilyKey).toString();
+    config.volume = static_cast<float>(object.value(kVolumeKey).toDouble(config.volume));
+    config.muted = object.value(kMutedKey).toBool(config.muted);
+    config.loopMode = object.value(kLoopModeKey).toInt(config.loopMode);
+    config.windowSize = {object.value(kWidthKey).toInt(config.windowSize.width()), object.value(kHeightKey).toInt(config.windowSize.height())};
     // Braces would select QJsonArray's initializer-list constructor and nest the array.
-    const QJsonArray entries = object.value("playlist").toArray();
+    const QJsonArray entries = object.value(kPlaylistKey).toArray();
     for (const QJsonValue& entry : entries)
         if (entry.isString())
             config.playlist.append(entry.toString());
@@ -63,10 +72,10 @@ bool AppConfigStore::save(const AppConfig& config) const
         return false;
     const AppConfig safe{sanitized(config)};
     const QJsonObject object{
-        {"language", safe.language}, {"fontFamily", safe.fontFamily},
-        {"volume", safe.volume}, {"muted", safe.muted}, {"loopMode", safe.loopMode},
-        {"width", safe.windowSize.width()}, {"height", safe.windowSize.height()},
-        {"playlist", QJsonArray::fromStringList(safe.playlist)}};
+        {kLanguageKey, safe.language}, {kFontFamilyKey, safe.fontFamily},
+        {kVolumeKey, safe.volume}, {kMutedKey, safe.muted}, {kLoopModeKey, safe.loopMode},
+        {kWidthKey, safe.windowSize.width()}, {kHeightKey, safe.windowSize.height()},
+        {kPlaylistKey, QJsonArray::fromStringList(safe.playlist)}};
     QSaveFile file{filePath()};
     if (!file.open(QIODevice::WriteOnly))
         return false;

@@ -61,6 +61,8 @@ public:
     }
     Status feed(const uint8_t* data, std::size_t size) override
     {
+        if (!data || !size)
+            return {};
         if (!m_ready)
         {
             const std::size_t n{std::min(kHandshakeBytes - m_handshake.size(), size)};
@@ -181,14 +183,12 @@ private:
             return {};
         if (kind == kAmf0 || kind == kAmf3)
             return result(body, kind == kAmf3);
-        if (kind == kChunkSize || kind == kWindow || kind == kBandwidth)
+        if (kind == kWindow || kind == kBandwidth)
         {
             if (body.size() < sizeof(uint32_t))
                 return invalid("Short RTMP control");
             const uint32_t value{read32(body.data())};
-            if (kind == kChunkSize)
-                m_chunks.setInChunkSize(value);
-            else if (kind == kWindow)
+            if (kind == kWindow)
                 m_window = value;
             else
                 return control(kWindow, value);

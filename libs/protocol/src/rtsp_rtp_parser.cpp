@@ -122,7 +122,9 @@ Status parseRtspSdp(const std::string& sdp, RtspSdpInfo& out)
     bool session{true};
     while (!input.empty())
     {
-        View line{trim(take(input, '\n'))};
+        View line{take(input, '\n')};
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
         if (line.substr(0, 2) == "m=")
         {
             session = false;
@@ -152,10 +154,12 @@ Status parseRtspSdp(const std::string& sdp, RtspSdpInfo& out)
         const std::string attribute{lower(take(line, ':'))};
         if (attribute == "control")
         {
+            if (!validControlField(line))
+                return invalid("Invalid SDP control field");
             if (current)
-                current->control = trim(line);
+                current->control = line;
             else if (session)
-                info.control = trim(line);
+                info.control = line;
             continue;
         }
         if (!current || (attribute != "rtpmap" && attribute != "fmtp"))
@@ -182,7 +186,8 @@ Status parseRtspSdp(const std::string& sdp, RtspSdpInfo& out)
         if (current->mediaType == engine::MediaType::Audio)
         {
             current->channels = 1;
-            if (current->clockRate > kMaxAudioRate || (!line.empty() && (!parseInteger(line, current->channels) || current->channels <= 0)))
+            if (current->clockRate > kMaxAudioRate || (!line.empty() && (!parseInteger(line, current->channels)
+                || current->channels <= 0 || static_cast<unsigned>(current->channels) > kMaxAudioChannels)))
                 return invalid("Invalid audio format");
         }
     }
@@ -222,12 +227,14 @@ struct RtpDepacketizer::Impl
     {
         if (m_track.isMp2t || m_track.payloadType == kMp2tPayload || m_track.codec == "mp2t")
             m_ts = std::make_unique<MpegTsDemuxer>(m_callbacks, m_limit);
-        else if (m_track.codec != "aac")
+        else if (m_track.codec == "h264" || m_track.codec == "hevc" || m_track.codec == "h265")
         {
             m_hevc = m_track.codec == "hevc" || m_track.codec == "h265";
             m_info.video = {kVideoIndex, 0, 0, 0.0, m_hevc ? "hevc" : "h264", m_track.extradata};
             updateParameters(m_track.extradata, false);
         }
+        else if (m_track.codec != "aac")
+            m_supported = false;
     }
 
     // RTP parameter sets may arrive as individual packets, aggregates or
@@ -394,6 +401,8 @@ struct RtpDepacketizer::Impl
                 if (length < header || length > size)
                     return invalid("Invalid aggregate NAL length");
             }
+            if (kStartCode.size() > m_limit - bytes.size() || length > m_limit - bytes.size() - kStartCode.size())
+                return tooLarge();
             key |= isIdr(nalType(*p, hevc), hevc);
             discardable = discardable && !(*p & kH264ReferenceMask);
             bytes.insert(bytes.end(), kStartCode.begin(), kStartCode.end());
@@ -414,6 +423,7 @@ struct RtpDepacketizer::Impl
     uint16_t m_next{};
     Bytes m_fragment{};
     bool m_hevc{};
+    bool m_supported{true};
     std::array<Bytes, kParameterSlots> m_parameters{};
     engine::MediaInfo m_info{};
     uint64_t m_videoEpoch{engine::kInitialEpoch};
@@ -435,6 +445,8 @@ Status RtpDepacketizer::flush()
 
 Status RtpDepacketizer::feed(const uint8_t* p, std::size_t size)
 {
+    if (!m_impl->m_supported)
+        return Status::Error(ErrorCode::NotSupported, "Unsupported RTP codec");
     if (!p || !m_impl->m_track.clockRate || size < kRtpHeader || size > std::numeric_limits<uint16_t>::max() || (p[0] >> 6) != kVersion)
         return invalid("Invalid RTP header");
     if (m_impl->m_track.payloadType >= 0 && (p[1] & kMaxPayloadType) != m_impl->m_track.payloadType)

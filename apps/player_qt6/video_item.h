@@ -3,9 +3,12 @@
 #include <QtQml/qqmlregistration.h>
 #include <mymedia/engine/interfaces.h>
 #include <QQuickRhiItem>
+#include <QElapsedTimer>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 class VideoItem : public QQuickRhiItem, public mymedia::engine::IVideoSink
 {
@@ -19,12 +22,37 @@ class VideoItem : public QQuickRhiItem, public mymedia::engine::IVideoSink
     Q_PROPERTY(bool gpuZeroCopyActive READ gpuZeroCopyActive NOTIFY gpuStateChanged)
     Q_PROPERTY(bool hasGpuLease READ hasGpuLease NOTIFY gpuStateChanged)
 public:
+    struct RenderTelemetry
+    {
+        std::vector<std::int64_t> synchronizeUs{};
+        std::vector<std::int64_t> snapshotCaptureUs{};
+        std::vector<std::int64_t> renderUs{};
+    };
+    struct SnapshotSlot;
+    struct PausedFrame
+    {
+        mymedia::engine::VideoFrame frame{};
+        std::shared_ptr<SnapshotSlot> slot{};
+    };
+
+    // A mailbox handoff is separate from a completed, lease-free snapshot.
+    struct PendingCapture
+    {
+        mymedia::engine::VideoFrame publication{};
+        std::shared_ptr<SnapshotSlot> slot{};
+    };
+
     explicit VideoItem(QQuickItem* parent = nullptr);
     ~VideoItem() override;
     void onVideoFrame(mymedia::engine::VideoFrame frame) override;
     void submitGpuFrame(const mymedia::engine::GpuVideoFrame& frame);
     Q_INVOKABLE void setPaneActive(bool active);
     Q_INVOKABLE void setPausedSnapshot(bool paused);
+    PausedFrame pausedFrame() const;
+    void restorePausedFrame(const PausedFrame& saved);
+    PendingCapture takePendingCapture();
+    void resumeCapture(PendingCapture& capture);
+    static PausedFrame completedSnapshot(const std::shared_ptr<SnapshotSlot>& slot);
     Q_INVOKABLE void clear();
     QString rhiBackendName() const;
     bool hasFrame() const;
@@ -33,6 +61,8 @@ public:
     quint64 renderedFrames() const;
     bool gpuZeroCopyActive() const;
     bool hasGpuLease() const;
+    static void resetRenderTelemetry(bool enable = true);
+    static RenderTelemetry renderTelemetry();
 signals:
     void rhiBackendNameChanged();
     void hasFrameChanged();
@@ -46,12 +76,17 @@ protected:
 
 private:
     friend class VideoItemRenderer;
-    struct Snapshot;
-    void captureSnapshotLocked(bool reuse);
     void publishFrame();
+    enum class TimingKind
+    {
+        Synchronize,
+        SnapshotCapture,
+        Render
+    };
+    static void recordTiming(TimingKind kind, const QElapsedTimer& timer);
     mutable std::mutex m_mutex{};
     mymedia::engine::VideoFrame m_pendingFrame{};
-    std::shared_ptr<Snapshot> m_snapshot{};
+    std::shared_ptr<SnapshotSlot> m_slot{};
     bool m_paneActive{true};
     bool m_paused{false};
     bool m_gpuZeroCopyActive{false};
@@ -59,6 +94,7 @@ private:
     std::atomic<bool> m_updateScheduled{false};
     QSize m_frameSize{0, 0};
     QString m_backend{};
-    quint64 m_renderedFrames{};
+    // A scene graph renderer may outlive its GUI item.
+    const std::shared_ptr<std::atomic<quint64>> m_renderedFrames{std::make_shared<std::atomic<quint64>>(0U)};
 };
 #endif

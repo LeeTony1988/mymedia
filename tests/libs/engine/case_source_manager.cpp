@@ -1,3 +1,4 @@
+#include "integration/scoped_test_file.h"
 #include "stage_c_test_helpers.h"
 #include "integration/stage_b_media.h"
 #if defined(MYMEDIA_TEST_PROTOCOL) && defined(_WIN32)
@@ -77,7 +78,7 @@ TEST(SourceManagerTest, TC_ENG_04_LocalFileIsSeekable)
 }
 
 #if defined(MYMEDIA_TEST_PROTOCOL) && defined(_WIN32)
-TEST(SourceManagerTest, TC_ENG_02_FfmpegReadsLivePacket)
+TEST(SourceManagerTest, TC_ENG_06_FfmpegReadsLivePacket)
 {
     HttpFlvLoopbackServer server{stage_c::liveFlv(), stage_c::kWaitLimit};
     ASSERT_TRUE(server.start());
@@ -114,7 +115,7 @@ TEST(SourceManagerTest, TC_ENG_03_InterruptsBlockedOpen)
     EXPECT_EQ(status.code, base::ErrorCode::Aborted) << status.message;
 }
 
-TEST(SourceManagerTest, TC_ENG_04_DurationlessStreamIsLive)
+TEST(SourceManagerTest, TC_ENG_07_DurationlessStreamIsLive)
 {
     HttpFlvLoopbackServer server{stage_c::liveFlv(), stage_c::kWaitLimit};
     ASSERT_TRUE(server.start());
@@ -240,9 +241,8 @@ TEST(SourceManagerTest, StartLiveRecordingSharesLiveHubAndRejectsVodOrExistingPa
     engine::SourceManager manager{liveFactory};
     std::shared_ptr<engine::IMediaSource> view{};
     ASSERT_TRUE(manager.acquireSource("rtmp://127.0.0.1:1935/live/cam1", view).ok());
-    const std::filesystem::path output{std::filesystem::temp_directory_path() / "mymedia-stage-c-manager.mp4"};
-    std::error_code error{};
-    std::filesystem::remove(output, error);
+    const ScopedTestFile file{"manager.mp4"};
+    const std::filesystem::path output{file.path()};
     std::shared_ptr<engine::StreamRecorder> recorder{};
     ASSERT_TRUE(manager.startLiveRecording("rtmp://127.0.0.1:1935/live/cam1", output.string(), recorder).ok());
     EXPECT_EQ(liveFactory->m_count.load(), 1U);
@@ -254,7 +254,7 @@ TEST(SourceManagerTest, StartLiveRecordingSharesLiveHubAndRejectsVodOrExistingPa
     std::ofstream{output.string()} << "occupied";
     std::shared_ptr<engine::StreamRecorder> rejected{};
     EXPECT_FALSE(manager.startLiveRecording("rtmp://127.0.0.1:1935/live/cam1", output.string(), rejected).ok());
-    std::filesystem::remove(output, error);
+    ASSERT_TRUE(std::filesystem::remove(output));
     view.reset();
 
     auto vodFactory{std::make_shared<CountingFactory>(false)};

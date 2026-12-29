@@ -36,4 +36,6 @@ CMakeUserPresets.json
 CMakeLists.txt.user
 .vscode/
 .scratch/
+.cache/
+compile_commands.json
 docs/.$*.bkp

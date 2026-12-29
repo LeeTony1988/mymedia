@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 #include <mymedia/base/bounded_packet_queue.h>
+#include <atomic>
+#include <thread>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -41,6 +44,20 @@ TestPacket makePacket(uint64_t epoch, std::size_t bytes, double durationSec, boo
     packet.isKeyFrame = keyFrame;
     packet.sequence = sequence;
     return packet;
+}
+
+TEST(BoundedPacketQueueTest, UnlimitedDurationSaturatesAndRecoversOnPop)
+{
+    BoundedPacketQueue<TestPacket> queue{{kDefaultLimitItems, kLargeLimitBytes, 0}};
+    ASSERT_TRUE(queue.tryPush(makePacket(1U, kPacketBytes, std::numeric_limits<double>::infinity())));
+    ASSERT_TRUE(queue.tryPush(makePacket(1U, kPacketBytes, std::numeric_limits<double>::max())));
+    ASSERT_TRUE(queue.tryPush(makePacket(1U, kPacketBytes, kPacketDurationSec)));
+    EXPECT_EQ(queue.stats().durationUs, std::numeric_limits<int64_t>::max());
+    TestPacket packet{};
+    ASSERT_TRUE(queue.tryPop(packet));
+    EXPECT_EQ(queue.stats().durationUs, std::numeric_limits<int64_t>::max());
+    ASSERT_TRUE(queue.tryPop(packet));
+    EXPECT_EQ(queue.stats().durationUs, kPacketDurationUs);
 }
 
 TEST(BoundedPacketQueueTest, Enforces3DLimitsItemsBytesAndDuration)
@@ -281,6 +298,60 @@ TEST(BoundedPacketQueueTest, EpochTruncationDropsStaleWithoutCountingAsOverflow)
     EXPECT_EQ(popped.streamEpoch, 3U);
     EXPECT_EQ(popped.sequence, 5);
     EXPECT_TRUE(queue.empty());
+}
+
+TEST(BoundedPacketQueueTest, ConcurrentLimitChangesKeepWatermarkSnapshotsConsistent)
+{
+    constexpr std::size_t kIterations{20000};
+    constexpr uint64_t kEpoch{1};
+    constexpr PacketQueueLimits kSingleItem{1, kLargeLimitBytes, kLargeLimitDurationUs};
+    constexpr PacketQueueLimits kSinglePayload{kDefaultLimitItems, kPacketBytes, kLargeLimitDurationUs};
+    BoundedPacketQueue<TestPacket> queue{kSingleItem};
+    ASSERT_TRUE(queue.tryPush(makePacket(kEpoch, kPacketBytes, kPacketDurationSec)));
+    std::atomic<bool> start{false};
+    std::thread writer{[&] {
+        while (!start.load())
+            std::this_thread::yield();
+        for (std::size_t i{}; i < kIterations; ++i)
+        {
+            queue.setLimits(kSingleItem);
+            queue.setLimitsPreservingQueued(kSinglePayload);
+        }
+    }};
+    start = true;
+    for (std::size_t i{}; i < kIterations; ++i)
+    {
+        EXPECT_TRUE(queue.isAtHighWatermark());
+        EXPECT_FALSE(queue.isBelowLowWatermark());
+    }
+    writer.join();
+}
+
+TEST(BoundedPacketQueueTest, RealtimeDiscontinuitiesRequireKeyButConsumptionPreservesGop)
+{
+    constexpr uint64_t kEpoch{1};
+    constexpr uint64_t kNextEpoch{kEpoch + 1};
+    constexpr PacketQueueOverflowPolicy kPolicy{PacketQueueOverflowPolicy::DropToNextKeyFrame};
+    BoundedPacketQueue<TestPacket> queue{{}, kPolicy};
+    const TestPacket delta{makePacket(kEpoch, kPacketBytes, kPacketDurationSec)};
+    const TestPacket key{makePacket(kEpoch, kPacketBytes, kPacketDurationSec, true)};
+    EXPECT_FALSE(queue.tryPush(delta));
+    ASSERT_TRUE(queue.tryPush(key));
+    TestPacket popped{};
+    ASSERT_TRUE(queue.tryPop(popped));
+    EXPECT_TRUE(queue.tryPush(delta));
+    queue.clear();
+    EXPECT_FALSE(queue.tryPush(delta));
+    ASSERT_TRUE(queue.tryPush(key));
+    queue.reset({}, kPolicy);
+    EXPECT_FALSE(queue.tryPush(delta));
+    ASSERT_TRUE(queue.tryPush(key));
+    ASSERT_TRUE(queue.tryPush(delta, kNextEpoch));
+    queue.clearBeforeEpoch(kNextEpoch);
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.tryPush(delta, kNextEpoch));
+    EXPECT_TRUE(queue.tryPush(key, kNextEpoch));
+    EXPECT_TRUE(queue.tryPush(delta, kNextEpoch));
 }
 
 TEST(BoundedPacketQueueTest, RealtimeDropToNextKeyFramePreservesKeyframeBoundary)

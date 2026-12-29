@@ -4,16 +4,58 @@
 #include <mymedia/engine/gpu_interop.h>
 #include <mymedia/engine/media_types.h>
 #include <atomic>
+#include <array>
+#include <chrono>
+#include <optional>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <vector>
 #include "ffmpeg_utils.h"
+#include "wait_samples.h"
 
 namespace mymedia::engine
 {
-class HwDeviceContext : public std::enable_shared_from_this<HwDeviceContext>
+class HwDeviceContext
 {
 public:
+    class DeviceLock
+    {
+    public:
+        explicit DeviceLock(HwDeviceContext* owner) noexcept : m_owner{owner}
+        {
+            if (m_owner)
+            {
+                m_owner->lockDevice();
+                m_acquiredDepth = m_owner->m_depth;
+            }
+        }
+        ~DeviceLock()
+        {
+            if (!m_owner)
+                return;
+            // Some FFmpeg versions leave their recursive callback locked if
+            // staging allocation fails. Unwind only acquisitions nested inside
+            // this scope. Never read depth after releasing our own lock.
+            while (m_owner->m_depth > m_acquiredDepth)
+                m_owner->unlockDevice();
+            m_owner->unlockDevice();
+        }
+
+    private:
+        HwDeviceContext* const m_owner;
+        std::size_t m_acquiredDepth{};
+        DeviceLock(const DeviceLock&) = delete;
+        DeviceLock& operator=(const DeviceLock&) = delete;
+    };
+
+    struct LockTelemetry
+    {
+        std::vector<std::int64_t> waitUs{};
+        std::vector<std::int64_t> holdUs{};
+        std::vector<std::int64_t> readbackUs{};
+    };
+
     explicit HwDeviceContext(uint32_t maxSessions) noexcept;
     ~HwDeviceContext();
     HwDeviceContext(const HwDeviceContext&) = delete;
@@ -26,11 +68,28 @@ public:
     uint32_t peakActiveHwSessions() const noexcept;
     uint64_t rejectedOverCapacity() const noexcept;
     uint32_t outstandingLeases() const noexcept;
+    std::size_t lockDepth() const noexcept
+    {
+        std::lock_guard lock{m_deviceMutex};
+        return m_depth;
+    }
+    uint64_t deviceLuid() const noexcept
+    {
+        std::lock_guard lock{m_deviceMutex};
+        return m_deviceLuid;
+    }
     void lockDevice() noexcept;
     void unlockDevice() noexcept;
+    static MYMEDIA_ENGINE_API void resetLockTelemetry(bool enable = true);
+    static MYMEDIA_ENGINE_API LockTelemetry lockTelemetry();
+    static void recordReadback(std::chrono::steady_clock::duration elapsed);
 
-    AVBufferRefPtr createDevice(void* hostDevice, void* hostContext, Status& status);
-    std::shared_ptr<const void> createLease(const AVFrame* frame) noexcept;
+    static std::optional<uint64_t> adapterLuid(void* device) noexcept;
+    double lockWaitP95Ms(std::chrono::steady_clock::time_point since = {}) const noexcept;
+    double lockHoldP95Ms() const noexcept;
+    void retainSlotLease() noexcept { ++m_outstandingLeases; }
+    void releaseSlotLease() noexcept { --m_outstandingLeases; }
+    AVBufferRefPtr createDevice(std::optional<uint64_t> target, Status& status);
 
 private:
     const uint32_t m_maxSessions{};
@@ -39,6 +98,16 @@ private:
     std::atomic<uint64_t> m_rejectedOverCapacity{};
     std::atomic<uint32_t> m_outstandingLeases{};
     mutable std::recursive_mutex m_deviceMutex{};
+    static constexpr std::size_t kTimingWindow{128U};
+    static constexpr std::size_t kTimingStride{16U};
+    WaitSamples m_waitSamples{};
+    std::array<double, kTimingWindow> m_holdSamples{};
+    std::atomic<double> m_holdP95{};
+    std::chrono::steady_clock::time_point m_acquired{};
+    std::size_t m_sampleCount{};
+    std::size_t m_depth{};
+    uint64_t m_deviceLuid{};
+    std::optional<uint64_t> m_cachedTarget{};
     AVBufferRefPtr m_standaloneDevice{};
 };
 

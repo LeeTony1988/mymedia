@@ -13,6 +13,9 @@ function(mymedia_library module)
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON)
     string(TOUPPER "${target}" api)
+    if(NOT MYMEDIA_BUILD_SHARED)
+        target_compile_definitions(${target} PUBLIC ${api}_STATIC_DEFINE)
+    endif()
     generate_export_header(${target}
         EXPORT_MACRO_NAME ${api}_API
         EXPORT_FILE_NAME "${CMAKE_CURRENT_BINARY_DIR}/include/mymedia/${module}/${module}_exports.h")

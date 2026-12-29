@@ -1,5 +1,7 @@
 #include "hw_device_context.h"
 #include <algorithm>
+#include <chrono>
+#include <mutex>
 #include <utility>
 
 extern "C" {
@@ -9,6 +11,8 @@ extern "C" {
 #if defined(_WIN32)
 #include <d3d11.h>
 #include <d3d10.h>
+#include <wrl/client.h>
+#include <cstring>
 #include <libavutil/hwcontext_d3d11va.h>
 #endif
 
@@ -17,8 +21,50 @@ namespace mymedia::engine
 namespace
 {
 inline constexpr uint32_t kMinimumHardwareSessions{1U};
+inline constexpr std::size_t kMaxLockSamples{100000U};
+
+struct LockTimingStore
+{
+    // A disabled callback never touches the function-local store, even at exit.
+    inline static std::atomic<bool> m_enabled{false};
+    std::mutex m_mutex{};
+    HwDeviceContext::LockTelemetry m_telemetry{};
+};
+
+LockTimingStore& lockTimingStore()
+{
+    static LockTimingStore store{};
+    return store;
+}
+
+constexpr std::size_t kP95Percentile{95U};
+constexpr std::size_t kPercentScale{100U};
+
+template<std::size_t Size>
+double percentile(std::array<double, Size> values, std::size_t count)
+{
+    const std::size_t index{count * kP95Percentile / kPercentScale};
+    std::nth_element(values.begin(), values.begin() + index, values.begin() + count);
+    return values[index];
+}
+
+void appendLockSample(std::vector<std::int64_t>& samples, std::int64_t value)
+{
+    if (samples.size() < kMaxLockSamples)
+        samples.push_back(value);
+}
 
 #if defined(_WIN32)
+using Microsoft::WRL::ComPtr;
+
+uint64_t encodeLuid(const LUID& luid) noexcept
+{
+    uint64_t result{};
+    static_assert(sizeof(result) == sizeof(luid));
+    std::memcpy(&result, &luid, sizeof(result));
+    return result;
+}
+
 void lockDeviceCallback(void* context)
 {
     static_cast<HwDeviceContext*>(context)->lockDevice();
@@ -100,103 +146,174 @@ uint32_t HwDeviceContext::outstandingLeases() const noexcept
 
 void HwDeviceContext::lockDevice() noexcept
 {
+    const auto begin{std::chrono::steady_clock::now()};
     m_deviceMutex.lock();
+    if (m_depth++)
+        return;
+    m_acquired = std::chrono::steady_clock::now();
+    m_waitSamples.record(begin, m_acquired);
+    if (LockTimingStore::m_enabled.load(std::memory_order_acquire))
+    {
+        LockTimingStore& store{lockTimingStore()};
+        std::lock_guard lock{store.m_mutex};
+        if (LockTimingStore::m_enabled.load(std::memory_order_relaxed))
+            appendLockSample(store.m_telemetry.waitUs,
+                std::chrono::duration_cast<std::chrono::microseconds>(m_acquired - begin).count());
+    }
 }
 
 void HwDeviceContext::unlockDevice() noexcept
 {
+    if (--m_depth == 0U)
+    {
+        const auto held{std::chrono::steady_clock::now() - m_acquired};
+        m_holdSamples[m_sampleCount % kTimingWindow] = std::chrono::duration<double, std::milli>(held).count();
+        if (++m_sampleCount % kTimingStride == 0U)
+        {
+            const std::size_t count{std::min(m_sampleCount, kTimingWindow)};
+            m_holdP95.store(percentile(m_holdSamples, count), std::memory_order_relaxed);
+        }
+        if (LockTimingStore::m_enabled.load(std::memory_order_acquire))
+        {
+            LockTimingStore& store{lockTimingStore()};
+            std::lock_guard lock{store.m_mutex};
+            if (LockTimingStore::m_enabled.load(std::memory_order_relaxed))
+                appendLockSample(store.m_telemetry.holdUs, std::chrono::duration_cast<std::chrono::microseconds>(held).count());
+        }
+    }
     m_deviceMutex.unlock();
 }
 
-AVBufferRefPtr HwDeviceContext::createDevice(void* hostDevice, void* hostContext, Status& status)
+double HwDeviceContext::lockWaitP95Ms(std::chrono::steady_clock::time_point since) const noexcept
 {
-    status = Status::Error(ErrorCode::OpenFailed, "D3D11VA is unavailable on this platform");
+    return m_waitSamples.p95Ms(since);
+}
+double HwDeviceContext::lockHoldP95Ms() const noexcept { return m_holdP95.load(std::memory_order_relaxed); }
+
+void HwDeviceContext::recordReadback(std::chrono::steady_clock::duration elapsed)
+{
+    if (!LockTimingStore::m_enabled.load(std::memory_order_acquire))
+        return;
+    LockTimingStore& store{lockTimingStore()};
+    std::lock_guard lock{store.m_mutex};
+    if (LockTimingStore::m_enabled.load(std::memory_order_relaxed))
+        appendLockSample(store.m_telemetry.readbackUs, std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+}
+
+void HwDeviceContext::resetLockTelemetry(bool enable)
+{
+    LockTimingStore& store{lockTimingStore()};
+    std::lock_guard lock{store.m_mutex};
+    LockTimingStore::m_enabled.store(false, std::memory_order_release);
+    store.m_telemetry = {};
+    if (enable)
+    {
+        // The FFmpeg callbacks are noexcept and must never grow these vectors.
+        store.m_telemetry.waitUs.reserve(kMaxLockSamples);
+        store.m_telemetry.holdUs.reserve(kMaxLockSamples);
+        store.m_telemetry.readbackUs.reserve(kMaxLockSamples);
+        LockTimingStore::m_enabled.store(true, std::memory_order_release);
+    }
+}
+
+HwDeviceContext::LockTelemetry HwDeviceContext::lockTelemetry()
+{
+    LockTimingStore& store{lockTimingStore()};
+    std::lock_guard lock{store.m_mutex};
+    return store.m_telemetry;
+}
+
+std::optional<uint64_t> HwDeviceContext::adapterLuid(void* device) noexcept
+{
 #if defined(_WIN32)
-    std::lock_guard lock{m_deviceMutex};
-    if (!hostDevice && m_standaloneDevice)
+    ComPtr<IDXGIDevice> dxgi{};
+    ComPtr<IDXGIAdapter> adapter{};
+    DXGI_ADAPTER_DESC desc{};
+    if (device && SUCCEEDED(static_cast<ID3D11Device*>(device)->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf())))
+        && SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && SUCCEEDED(adapter->GetDesc(&desc)))
+        return encodeLuid(desc.AdapterLuid);
+#else
+    (void)device;
+#endif
+    return {};
+}
+
+AVBufferRefPtr HwDeviceContext::createDevice(std::optional<uint64_t> target, Status& status)
+{
+#if defined(_WIN32)
+    DeviceLock lock{this};
+    if (m_standaloneDevice && m_cachedTarget == target)
     {
         AVBufferRefPtr ref{av_buffer_ref(m_standaloneDevice.get())};
         status = ref ? Status::Ok() : Status::Error(ErrorCode::InternalError, "Device reference failed");
         return ref;
     }
-    AVBufferRef* buffer{av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA)};
+    status = Status::Error(ErrorCode::OpenFailed, "D3D11 adapter LUID unavailable");
+    ComPtr<IDXGIFactory1> factory{};
+    ComPtr<IDXGIAdapter1> adapter{};
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
+        return {};
+    for (UINT index{};; ++index)
+    {
+        if (FAILED(factory->EnumAdapters1(index, adapter.ReleaseAndGetAddressOf())))
+            return {};
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc)) || (target && encodeLuid(desc.AdapterLuid) != *target))
+            continue;
+        if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            break;
+        if (target)
+        {
+            status = Status::Error(ErrorCode::OpenFailed, "Software D3D11 adapter cannot decode video");
+            return {};
+        }
+    }
+    constexpr UINT kDeviceFlags{D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT};
+    ComPtr<ID3D11Device> device{};
+    ComPtr<ID3D11DeviceContext> immediate{};
+    ComPtr<ID3D10Multithread> multithread{};
+    if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, kDeviceFlags, nullptr, 0,
+                                 D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, immediate.GetAddressOf()))
+        || FAILED(device.As(&multithread)))
+    {
+        status = Status::Error(ErrorCode::OpenFailed, "Multithreaded D3D11 device unavailable");
+        return {};
+    }
+    const std::optional<uint64_t> actual{adapterLuid(device.Get())};
+    if (!actual || (target && *actual != *target))
+    {
+        status = Status::Error(ErrorCode::OpenFailed, "D3D11 decoder adapter mismatch");
+        return {};
+    }
+    multithread->SetMultithreadProtected(TRUE);
+    AVBufferRefPtr buffer{av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA)};
     if (!buffer)
     {
         status = Status::Error(ErrorCode::InternalError, "D3D11VA device allocation failed");
         return {};
     }
-    AVHWDeviceContext* hwContext{reinterpret_cast<AVHWDeviceContext*>(buffer->data)};
-    AVD3D11VADeviceContext* d3dContext{static_cast<AVD3D11VADeviceContext*>(hwContext->hwctx)};
-    if (hostDevice)
-    {
-        d3dContext->device = static_cast<ID3D11Device*>(hostDevice);
-        d3dContext->device->AddRef();
-        if (hostContext)
-        {
-            d3dContext->device_context = static_cast<ID3D11DeviceContext*>(hostContext);
-            d3dContext->device_context->AddRef();
-        }
-    }
-    else
-    {
-        constexpr UINT kDeviceFlags{D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT};
-        const HRESULT created{D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, kDeviceFlags,
-                                               nullptr, 0, D3D11_SDK_VERSION, &d3dContext->device, nullptr,
-                                               &d3dContext->device_context)};
-        ID3D10Multithread* multithread{};
-        if (FAILED(created) || FAILED(d3dContext->device->QueryInterface(IID_PPV_ARGS(&multithread))))
-        {
-            status = Status::Error(ErrorCode::OpenFailed, "Multithreaded D3D11 device unavailable");
-            av_buffer_unref(&buffer);
-            return {};
-        }
-        multithread->SetMultithreadProtected(TRUE);
-        multithread->Release();
-    }
-    d3dContext->lock = &lockDeviceCallback;
-    d3dContext->unlock = &unlockDeviceCallback;
-    d3dContext->lock_ctx = this;
-    const int result{av_hwdevice_ctx_init(buffer)};
+    AVHWDeviceContext* hw{reinterpret_cast<AVHWDeviceContext*>(buffer->data)};
+    AVD3D11VADeviceContext* d3d{static_cast<AVD3D11VADeviceContext*>(hw->hwctx)};
+    d3d->device = device.Detach();
+    d3d->device_context = immediate.Detach();
+    d3d->lock = &lockDeviceCallback;
+    d3d->unlock = &unlockDeviceCallback;
+    d3d->lock_ctx = this;
+    const int result{av_hwdevice_ctx_init(buffer.get())};
     if (result < 0)
     {
         status = ffError(ErrorCode::OpenFailed, result);
-        av_buffer_unref(&buffer);
         return {};
     }
-    if (!hostDevice)
-        m_standaloneDevice.reset(av_buffer_ref(buffer));
+    m_standaloneDevice.reset(av_buffer_ref(buffer.get()));
+    m_deviceLuid = *actual;
+    m_cachedTarget = target;
     status = Status::Ok();
-    return AVBufferRefPtr{buffer};
+    return buffer;
 #else
-    (void)hostDevice;
-    (void)hostContext;
+    (void)target;
+    status = Status::Error(ErrorCode::OpenFailed, "D3D11VA is unavailable on this platform");
     return {};
 #endif
-}
-
-std::shared_ptr<const void> HwDeviceContext::createLease(const AVFrame* frame) noexcept
-{
-    if (!frame)
-        return {};
-    AVFrame* clone{av_frame_clone(frame)};
-    if (!clone)
-        return {};
-    m_outstandingLeases.fetch_add(1U, std::memory_order_acq_rel);
-    std::shared_ptr<HwDeviceContext> keepAlive{};
-    try
-    {
-        keepAlive = shared_from_this();
-    }
-    catch (...)
-    {
-        av_frame_free(&clone);
-        m_outstandingLeases.fetch_sub(1U, std::memory_order_acq_rel);
-        return {};
-    }
-    return std::shared_ptr<const void>{clone, [keepAlive](const void* value) noexcept {
-        AVFrame* owned{const_cast<AVFrame*>(static_cast<const AVFrame*>(value))};
-        av_frame_free(&owned);
-        keepAlive->m_outstandingLeases.fetch_sub(1U, std::memory_order_acq_rel);
-    }};
 }
 } // namespace mymedia::engine

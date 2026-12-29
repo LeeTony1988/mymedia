@@ -4,7 +4,7 @@ import QtQuick.Window
 import QtQuick.Layouts
 import MyMedia.Player
 
-Rectangle {
+FocusScope {
     id: bar
     required property string mediaTitle
     required property bool toolsOpen
@@ -18,7 +18,7 @@ Rectangle {
     signal pointerMoved()
 
     height: Theme.titleBarHeight
-    color: Theme.surface
+    Rectangle { anchors.fill: parent; color: Theme.surface }
     visible: bar.hostWindow === null || bar.hostWindow.visibility !== Window.FullScreen
 
     function toggleMaximized(): void {

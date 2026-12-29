@@ -1,3 +1,4 @@
+#include <iostream>
 #if MYMEDIA_HAS_PROTOCOL && defined(_WIN32)
 #include "integration/stage_c_loopback_servers.h"
 #include "integration/stage_c_media.h"
@@ -6,6 +7,7 @@
 #include "integration/stage_b_audio.h"
 #include "host_d3d11.h"
 #include "multi_pane_controller.h"
+#include "vsync_scheduler.h"
 #include <QFileInfo>
 #include <QQmlComponent>
 #include <QRegularExpression>
@@ -13,6 +15,8 @@
 #include <QTimer>
 #include <algorithm>
 #include <mutex>
+#include <thread>
+#include <QThread>
 #include <gtest/gtest.h>
 #include <QQmlExtensionPlugin>
 
@@ -26,6 +30,8 @@ Q_IMPORT_QML_PLUGIN(MyMediaPlayerPlugin)
 #include <QQmlApplicationEngine>
 #include <QQmlProperty>
 #include <QQuickWindow>
+#include <QScopeGuard>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <array>
@@ -86,6 +92,76 @@ struct ObservePanes
     friend auto panesMember(PanesMember) { return Member; }
 };
 template struct ObservePanes<&MultiPaneController::m_panes>;
+
+struct EventMember
+{
+    friend auto eventMember(EventMember);
+};
+
+template<auto Member>
+struct ObserveEvent
+{
+    friend auto eventMember(EventMember) { return Member; }
+};
+template struct ObserveEvent<&MultiPaneController::queuePaneEvent>;
+
+struct ScheduledPanesMember
+{
+    friend auto scheduledPanesMember(ScheduledPanesMember);
+};
+
+template<auto Member>
+struct ObserveScheduledPanes
+{
+    friend auto scheduledPanesMember(ScheduledPanesMember) { return Member; }
+};
+template struct ObserveScheduledPanes<&VsyncScheduler::m_panes>;
+
+class FakeSharedRing final : public SharedFrameRingHandle
+{
+public:
+    FakeSharedRing(int width, int height) : m_width{width}, m_height{height} {}
+    uint64_t adapterLuid() const noexcept override { return m_luid; }
+    uint64_t ringGeneration() const noexcept override { return m_generation; }
+    SharedPixelFormat pixelFormat() const noexcept override { return SharedPixelFormat::Nv12; }
+    int width() const noexcept override { return m_width; }
+    int height() const noexcept override { return m_height; }
+    uint32_t slotCount() const noexcept override { return kSharedSlotCount; }
+    void* sharedHandle(uint32_t index) const noexcept override
+    {
+        return index < slotCount() ? reinterpret_cast<void*>(static_cast<uintptr_t>(index + 1U)) : nullptr;
+    }
+    bool active() const noexcept override { return m_active; }
+    void setActive(bool active) noexcept { m_active = active; }
+
+private:
+    uint64_t m_luid{};
+    uint64_t m_generation{1U};
+    int m_width{};
+    int m_height{};
+    bool m_active{true};
+};
+
+class FakeSlotLease final : public SharedTextureSlotLease
+{
+public:
+    FakeSlotLease(const SharedFrameRingHandle* ring, uint32_t slotIndex) : m_ring{ring}, m_slotIndex{slotIndex} {}
+    uint32_t slotIndex() const noexcept override { return m_slotIndex; }
+    const SharedFrameRingHandle* ring() const noexcept override { return m_ring; }
+    void finishConsumption(int32_t result) noexcept override
+    {
+        m_finished = true;
+        m_result = result;
+    }
+    bool finished() const noexcept { return m_finished; }
+    int32_t result() const noexcept { return m_result; }
+
+private:
+    const SharedFrameRingHandle* m_ring{};
+    uint32_t m_slotIndex{};
+    bool m_finished{};
+    int32_t m_result{};
+};
 
 template<class Predicate>
 bool waitUntil(Predicate predicate, std::chrono::milliseconds timeout = kStateTimeout)
@@ -228,6 +304,133 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_01_MissingMediaAndRetry)
     EXPECT_EQ(controller.currentPath(), missing);
 }
 
+TEST_F(MultiPaneControllerTest, PlaybackErrorReleasesResourcesAndAllowsRetry)
+{
+    ASSERT_NO_FATAL_FAILURE(generateShortMedia());
+    VideoItem item{};
+    MultiPaneController controller{};
+    controller.attachPaneVideoItem(kFirst, &item);
+    const auto& pane{(controller.*panesMember(PanesMember{}))[kFirst]};
+    VsyncScheduler* scheduler{controller.findChild<VsyncScheduler*>()};
+    ASSERT_NE(scheduler, nullptr);
+    const auto& scheduled{scheduler->*scheduledPanesMember(ScheduledPanesMember{})};
+    AudioRouter& router{*(controller.*runtimeMember(RuntimeMember{}))->audioRouter()};
+    ASSERT_TRUE(controller.openFile(m_videoPath));
+    ASSERT_TRUE(waitUntil([&] { return controller.playing() && item.hasFrame(); }));
+    ASSERT_EQ(controller.runtimeActiveSessions(), kSingle);
+    ASSERT_EQ(router.stats().activeTrackCount, kSingle);
+    ASSERT_EQ(scheduled.count(kFirst), 1U);
+    PlayerEvent error{};
+    error.type = PlayerEventType::Error;
+    error.error.message = "Playback failed";
+    (controller.*eventMember(EventMember{}))(kFirst, pane.m_sessionGeneration, error);
+    ASSERT_TRUE(waitUntil([&] { return controller.hasError(); }));
+    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+    EXPECT_EQ(scheduled.count(kFirst), 0U);
+    EXPECT_EQ(router.stats().activeTrackCount, 0U);
+    EXPECT_EQ(pane.m_audioTrack, kInvalidAudioTrackId);
+    EXPECT_FALSE(item.hasFrame());
+    EXPECT_FALSE(item.hasGpuLease());
+    EXPECT_EQ(controller.currentPath(), m_videoPath);
+    EXPECT_EQ(controller.stateName(), QStringLiteral("Error"));
+    EXPECT_EQ(controller.errorMessage(), QString::fromStdString(error.error.message));
+    ASSERT_TRUE(controller.retryOpen());
+    ASSERT_TRUE(waitUntil([&] { return controller.playing() && item.hasFrame(); }));
+    EXPECT_FALSE(controller.hasError());
+    EXPECT_EQ(controller.currentPath(), m_videoPath);
+    EXPECT_EQ(controller.runtimeActiveSessions(), kSingle);
+    EXPECT_EQ(router.stats().activeTrackCount, kSingle);
+    EXPECT_EQ(scheduled.count(kFirst), 1U);
+}
+
+TEST_F(MultiPaneControllerTest, PauseAllWhileOpeningIsAppliedAfterAsyncStart)
+{
+    ASSERT_NO_FATAL_FAILURE(generateShortMedia());
+    MultiPaneController controller{};
+    ASSERT_TRUE(controller.openFile(m_videoPath));
+    ASSERT_TRUE(controller.opening());
+    controller.pauseAllPanes();
+    ASSERT_TRUE(waitUntil([&] { return !controller.opening(); }));
+    pump(kSettle);
+    ASSERT_NE(sessionAt(controller, kFirst), nullptr);
+    EXPECT_EQ(sessionAt(controller, kFirst)->state(), PlayerState::Paused);
+    EXPECT_TRUE(controller.paused());
+    EXPECT_FALSE(controller.playing());
+    controller.playAllPanes();
+    EXPECT_TRUE(waitUntil([&] { return controller.playing(); }));
+}
+
+TEST_F(MultiPaneControllerTest, OpeningPauseCapturesLandingFrameWithoutResuming)
+{
+    ASSERT_NO_FATAL_FAILURE(generateShortMedia());
+    VideoItem item{};
+    MultiPaneController controller{};
+    controller.attachPaneVideoItem(kFirst, &item);
+    ASSERT_TRUE(controller.openFile(m_videoPath));
+    controller.pauseAllPanes();
+    ASSERT_TRUE(waitUntil([&] { return controller.paused() && item.hasFrame(); }));
+    EXPECT_TRUE(item.pausedFrame().frame.valid());
+    EXPECT_EQ(sessionAt(controller, kFirst)->state(), PlayerState::Paused);
+}
+
+TEST_F(MultiPaneControllerTest, PlayAllCancelsOpeningPauseWithoutChangingIdlePanes)
+{
+    ASSERT_NO_FATAL_FAILURE(generateShortMedia());
+    MultiPaneController controller{};
+    const auto& panes{controller.*panesMember(PanesMember{})};
+    ASSERT_TRUE(controller.openFile(m_videoPath));
+    ASSERT_TRUE(controller.opening());
+    controller.pauseAllPanes();
+    EXPECT_TRUE(panes[kFirst].m_pauseRequested);
+    EXPECT_FALSE(panes[kSecond].m_pauseRequested);
+    controller.playAllPanes();
+    EXPECT_FALSE(panes[kFirst].m_pauseRequested);
+    ASSERT_TRUE(waitUntil([&] { return !controller.opening(); }));
+    EXPECT_TRUE(controller.playing());
+    EXPECT_EQ(sessionAt(controller, kFirst)->state(), PlayerState::Playing);
+}
+
+TEST_F(MultiPaneControllerTest, AmplifiedGainSurvivesShortcutAndShutdown)
+{
+    constexpr double kBoost{1.75};
+    constexpr double kStep{0.125};
+    AppConfigStore store{m_directory.path()};
+    MultiPaneController controller{&store};
+    EXPECT_DOUBLE_EQ(controller.volume(), AppConfig::kDefaultVolume);
+    controller.setPaneGain(kFirst, kBoost);
+    controller.adjustVolume(-kStep);
+    EXPECT_DOUBLE_EQ(controller.volume(), kBoost - kStep);
+    controller.shutdown();
+    EXPECT_FLOAT_EQ(store.load().volume, kBoost - kStep);
+    MultiPaneController restored{&store};
+    EXPECT_DOUBLE_EQ(restored.volume(), kBoost - kStep);
+    restored.setFocusedVolume(restored.maximumGain() + kStep);
+    EXPECT_DOUBLE_EQ(restored.volume(), AppConfig::kMaxVolume);
+}
+
+TEST_F(MultiPaneControllerTest, SchedulerStopsAfterReentrantRemovalAndVisibilityChange)
+{
+    VsyncScheduler scheduler{};
+    int firstCalls{};
+    int secondCalls{};
+    scheduler.registerPane(kFirst, [&](double) {
+        ++firstCalls;
+        scheduler.unregisterPane(kFirst);
+        scheduler.registerPane(kSecond, [&](double) { ++secondCalls; });
+        scheduler.setPaneVisible(kSecond, false);
+    });
+    scheduler.tick();
+    pump(kSettle);
+    EXPECT_EQ(firstCalls, 1);
+    EXPECT_EQ(secondCalls, 0);
+    scheduler.setPaneVisible(kSecond, true);
+    ASSERT_TRUE(waitUntil([&] { return secondCalls > 0; }));
+    scheduler.setPaneVisible(kSecond, false);
+    const int stopped{secondCalls};
+    pump(kSettle);
+    EXPECT_EQ(secondCalls, stopped);
+}
+
 TEST_F(MultiPaneControllerTest, TC_CTRL_01_AudioOnlyActivatesFocusedTrack)
 {
     ASSERT_NO_FATAL_FAILURE(generateShortMedia());
@@ -235,8 +438,11 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_01_AudioOnlyActivatesFocusedTrack)
     ASSERT_TRUE(controller.openFile(m_audioPath));
     ASSERT_TRUE(waitUntil([&] { return controller.hasMedia(); }));
     ASSERT_NE(sessionAt(controller, kFirst), nullptr);
-    pump(kSettle);
-    EXPECT_TRUE(controller.playing()) << controller.stateName().toStdString();
+    ASSERT_TRUE(waitUntil([&] {
+        const auto session{sessionAt(controller, kFirst)};
+        return controller.playing() && session && session->audioTrackId() != kInvalidAudioTrackId
+            && session->stats().decodedAudioFrames > 0U;
+    })) << controller.stateName().toStdString();
     EXPECT_TRUE(controller.hasAudio());
     EXPECT_FALSE(controller.hasVideo());
     EXPECT_EQ(controller.title(), QFileInfo{m_audioPath}.fileName());
@@ -345,12 +551,68 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_03_LoopSingle)
     controller.setLoopMode(kLoopSingle);
     ASSERT_TRUE(controller.openFile(m_videoPath));
     ASSERT_TRUE(waitUntil([&] { return controller.positionSec() >= kLoopProgressThresholdSec; }, kLoopWaitTimeout));
+    PlaybackSession* const initialSession{sessionAt(controller, kFirst)};
+    ASSERT_NE(initialSession, nullptr);
+    const StreamEpoch initialEpoch{initialSession->stats().streamEpoch};
     EXPECT_TRUE(waitUntil([&] {
         return controller.playing() && controller.positionSec() < kLoopRestartThresholdSec;
     }, kLoopWaitTimeout)) << controller.stateName().toStdString();
+    // LoopSingle reuses the same session, decoder and renderer pipeline.
+    EXPECT_EQ(sessionAt(controller, kFirst), initialSession);
+    EXPECT_GT(sessionAt(controller, kFirst)->stats().streamEpoch, initialEpoch);
+    EXPECT_TRUE(item.hasFrame() || item.hasGpuLease());
+    VsyncScheduler* scheduler{controller.findChild<VsyncScheduler*>()};
+    ASSERT_NE(scheduler, nullptr);
+    const auto& scheduled{scheduler->*scheduledPanesMember(ScheduledPanesMember{})};
+    ASSERT_EQ(scheduled.count(kFirst), 1U);
+    EXPECT_TRUE(scheduled.at(kFirst).visible);
     EXPECT_TRUE(waitUntil([&] {
         return controller.playing() && controller.positionSec() >= kLoopProgressThresholdSec;
     }, kLoopWaitTimeout));
+    EXPECT_EQ(sessionAt(controller, kFirst), initialSession);
+    EXPECT_FALSE(controller.hasError());
+}
+
+TEST_F(MultiPaneControllerTest, LoopSingleReplayErrorFallsBackToRetryOpen)
+{
+    ASSERT_NO_FATAL_FAILURE(generateShortMedia());
+    VideoItem item{};
+    MultiPaneController controller{};
+    controller.attachPaneVideoItem(kFirst, &item);
+    controller.setLoopMode(kLoopSingle);
+    ASSERT_TRUE(controller.openFile(m_videoPath));
+    ASSERT_TRUE(waitUntil([&] { return controller.playing(); }));
+    PlaybackSession* const original{sessionAt(controller, kFirst)};
+    ASSERT_NE(original, nullptr);
+    auto& pane{(controller.*panesMember(PanesMember{}))[kFirst]};
+    const StreamEpoch epoch{original->stats().streamEpoch};
+    const uint64_t generation{pane.m_sessionGeneration};
+    // Replay advances the stream epoch before its asynchronous seek lands.
+    // An error tagged with that pending epoch must fall back to one retry-open
+    // instead of terminating the session.
+    const StreamEpoch replayEpoch{epoch + 1U};
+    pane.m_replayPending = replayEpoch;
+    PlayerEvent error{};
+    error.type = PlayerEventType::Error;
+    error.epoch = replayEpoch;
+    error.error.message = "Replay seek failed";
+    (controller.*eventMember(EventMember{}))(kFirst, pane.m_sessionGeneration, error);
+    const bool retried{waitUntil([&] {
+        return pane.m_sessionGeneration > generation && sessionAt(controller, kFirst) != nullptr
+            && controller.playing() && !controller.opening();
+    })};
+    ASSERT_TRUE(retried) << "state=" << controller.stateName().toStdString()
+        << " opening=" << controller.opening()
+        << " generation=" << generation << "->" << pane.m_sessionGeneration
+        << " session=" << (sessionAt(controller, kFirst) != nullptr)
+        << " epoch=" << replayEpoch << " current=" << (sessionAt(controller, kFirst)
+            ? sessionAt(controller, kFirst)->stats().streamEpoch : kInvalidEpoch)
+        << " replayPending=" << pane.m_replayPending.has_value()
+        << " error=" << controller.errorMessage().toStdString();
+    EXPECT_FALSE(pane.m_replayPending.has_value());
+    EXPECT_FALSE(controller.hasError());
+    EXPECT_EQ(controller.currentPath(), m_videoPath);
+    ASSERT_TRUE(waitUntil([&] { return item.hasFrame() || item.hasGpuLease(); }));
 }
 
 TEST_F(MultiPaneControllerTest, TC_CTRL_03_PlaylistAdvanceAndWrap)
@@ -562,7 +824,8 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_06_LayoutsAndDoubleClickZoomVisibility)
     std::array<VideoItem, kQuad> items;
     HostD3D11Device host{};
 #ifdef _WIN32
-    ASSERT_TRUE(host.initialize());
+    if (!host.initialize())
+        GTEST_SKIP() << "D3D11 device unavailable";
 #endif
     MultiPaneController controller{&host};
     for (const int count : kLayouts)
@@ -596,12 +859,21 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_06_LayoutsAndDoubleClickZoomVisibility)
     EXPECT_EQ(controller.runtimeVisibleSessions(), kQuad);
     for (const VideoItem& item : items)
         EXPECT_TRUE(item.hasFrame() || item.hasGpuLease());
+    // Shared-ring leases are only transiently held in the item mailbox and must
+    // be released by the renderer. Offscreen tests run the non-D3D11 CPU path.
+    const bool d3d{QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11 && host.isValid()};
     std::cout << "[B3] HW=" << controller.runtimeHwSessions() << " leases before zoom="
               << std::count_if(items.begin(), items.end(), [](const VideoItem& item) { return item.hasGpuLease(); }) << std::endl;
-#ifdef _WIN32
     for (const VideoItem& item : items)
-        EXPECT_TRUE(item.hasGpuLease());
-#endif
+    {
+        if (d3d)
+            EXPECT_TRUE(item.hasGpuLease());
+        else
+        {
+            EXPECT_FALSE(item.hasGpuLease());
+            EXPECT_TRUE(item.hasFrame());
+        }
+    }
     controller.toggleZoomPane(kFocus);
     EXPECT_EQ(controller.zoomedPane(), kFocus);
     EXPECT_EQ(controller.hiddenActiveCount(), kQuad - kSingle);
@@ -612,18 +884,30 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_06_LayoutsAndDoubleClickZoomVisibility)
     for (int index{}; index < kQuad; ++index)
     {
         if (index != kFocus)
+        {
             EXPECT_FALSE(items[index].hasGpuLease()) << index;
+            EXPECT_FALSE(items[index].hasFrame()) << index;
+        }
     }
+    EXPECT_TRUE(items[kFocus].hasFrame() || items[kFocus].hasGpuLease());
     pump(kSettle);
     for (int index{}; index < kQuad; ++index)
     {
         if (index != kFocus)
+        {
             EXPECT_FALSE(items[index].hasGpuLease()) << index;
+            EXPECT_FALSE(items[index].hasFrame()) << index;
+        }
     }
     controller.toggleZoomPane(kFocus);
     pump(kSettle);
     EXPECT_EQ(controller.zoomedPane(), kNoZoom);
     EXPECT_EQ(controller.runtimeVisibleSessions(), kQuad);
+    ASSERT_TRUE(waitUntil([&] {
+        return std::all_of(items.begin(), items.end(), [](const VideoItem& item) {
+            return item.hasFrame() || item.hasGpuLease();
+        });
+    }));
     controller.setLayoutCount(kSingle);
     EXPECT_EQ(controller.runtimeActiveSessions(), kQuad);
     EXPECT_EQ(controller.runtimeVisibleSessions(), kSingle);
@@ -638,6 +922,7 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_06_LayoutsAndDoubleClickZoomVisibility)
         EXPECT_FALSE(sessionAt(controller, index)->stats().visible);
         EXPECT_EQ(sessionAt(controller, index)->audioTrackId(), kInvalidAudioTrackId);
         EXPECT_FALSE(items[index].hasGpuLease());
+        EXPECT_FALSE(items[index].hasFrame());
     }
     controller.setLayoutCount(kQuad);
     EXPECT_EQ(controller.runtimeVisibleSessions(), kQuad);
@@ -652,34 +937,186 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_06_LayoutsAndDoubleClickZoomVisibility)
     EXPECT_EQ(controller.runtimeActiveSessions(), 0);
 }
 
-TEST_F(MultiPaneControllerTest, VideoItemPausedSnapshotAndInactiveReleaseGpuLease)
+TEST_F(MultiPaneControllerTest, WindowDestroyedBeforeControllerShutdownDoesNotCrash)
+{
+    MultiPaneController controller{};
+    auto window{std::make_unique<QQuickWindow>()};
+    QPointer<QQuickWindow> observed{window.get()};
+    controller.attachWindow(window.get());
+    window.reset();
+    ASSERT_TRUE(observed.isNull());
+    EXPECT_NO_THROW(controller.shutdown());
+    EXPECT_EQ(controller.runtimeActiveSessions(), 0);
+}
+
+TEST_F(MultiPaneControllerTest, VideoItemKeepsFirstGpuPublicationUntilRenderOrDeactivation)
 {
     VideoItem item{};
-    auto lease{std::make_shared<int>()};
+    auto ring{std::make_shared<FakeSharedRing>(stage_b::kWidth, stage_b::kHeight)};
+    auto lease{std::make_shared<FakeSlotLease>(ring.get(), 0U)};
     const auto submit{[&] {
         GpuVideoFrame frame{};
-        frame.textureHandle = lease.get();
-        frame.width = stage_b::kWidth;
-        frame.height = stage_b::kHeight;
-        frame.lease = lease;
+        frame.width = ring->width();
+        frame.height = ring->height();
+        frame.format = PixelFormat::Nv12;
+        frame.kind = GpuFrameKind::SharedRingSlot;
+        frame.sharedFormat = ring->pixelFormat();
+        frame.slotIndex = lease->slotIndex();
+        frame.ringGeneration = ring->ringGeneration();
+        frame.sharedRing = ring;
+        frame.slotLease = lease;
         item.submitGpuFrame(frame);
     }};
     submit();
     pump(kSettle);
     ASSERT_TRUE(item.hasGpuLease());
     EXPECT_GT(lease.use_count(), 1);
+    EXPECT_FALSE(lease->finished());
     item.setPausedSnapshot(true);
-    EXPECT_FALSE(item.hasGpuLease());
-    EXPECT_EQ(lease.use_count(), 1);
+    EXPECT_TRUE(item.hasGpuLease());
+    EXPECT_TRUE(item.hasFrame());
+    EXPECT_GT(lease.use_count(), 1);
+    const VideoItem::PausedFrame paused{item.pausedFrame()};
+    EXPECT_FALSE(paused.frame.gpuFrame.slotLease);
+    EXPECT_FALSE(paused.frame.valid());
+    EXPECT_EQ(paused.slot, nullptr);
+    VideoItem::PendingCapture capture{item.takePendingCapture()};
+    ASSERT_NE(capture.slot, nullptr);
+    item.clear();
+    item.restorePausedFrame({{}, capture.slot});
+    EXPECT_FALSE(item.hasFrame());
+    item.resumeCapture(capture);
+    EXPECT_TRUE(item.hasFrame());
+    EXPECT_TRUE(item.hasGpuLease());
+    EXPECT_FALSE(lease->finished());
     item.setPausedSnapshot(false);
     submit();
     ASSERT_TRUE(item.hasGpuLease());
+    std::atomic<QThread*> signalThread{};
+    QObject::connect(&item, &VideoItem::gpuStateChanged, &item, [&] {
+        signalThread.store(QThread::currentThread());
+    }, Qt::DirectConnection);
+    constexpr int kPixelBytes{4};
+    constexpr int kOnePixel{1};
+    std::array<uint8_t, kPixelBytes> pixel{};
+    VideoFrame cpu{};
+    cpu.width = cpu.height = kOnePixel;
+    cpu.format = PixelFormat::Bgra32;
+    cpu.data.front() = pixel.data();
+    cpu.linesize.front() = kPixelBytes;
+    std::thread producer{[&] { item.onVideoFrame(cpu); }};
+    producer.join();
+    EXPECT_EQ(signalThread.load(), nullptr);
+    ASSERT_TRUE(waitUntil([&] { return signalThread.load() != nullptr; }));
+    EXPECT_EQ(signalThread.load(), item.thread());
+    submit();
+    QSignalSpy gpuChanges{&item, &VideoItem::gpuStateChanged};
     item.setPaneActive(false);
+    EXPECT_EQ(gpuChanges.count(), 1);
+    item.clear();
+    EXPECT_EQ(gpuChanges.count(), 1);
     EXPECT_FALSE(item.hasGpuLease());
     EXPECT_EQ(lease.use_count(), 1);
     pump(kSettle);
     EXPECT_FALSE(item.hasGpuLease());
     EXPECT_EQ(lease.use_count(), 1);
+}
+
+TEST_F(MultiPaneControllerTest, BgraDirectUploadPreservesAdjacentChromaAndPaddedStride)
+{
+    constexpr int kWidth{128};
+    constexpr int kHeight{64};
+    constexpr int kPaddingPixels{4};
+    constexpr int kPixelBytes{4};
+    constexpr int kStripePeriod{2};
+    constexpr int kMaxChannel{255};
+    constexpr int kTolerance{2};
+    QQuickWindow window{};
+    window.resize(kWidth, kHeight);
+    VideoItem item{window.contentItem()};
+    item.setSize(window.size());
+    auto image{std::make_shared<QImage>(kWidth + kPaddingPixels, kHeight, QImage::Format_ARGB32)};
+    for (int y{}; y < kHeight; ++y)
+        for (int x{}; x < kWidth; ++x)
+            image->setPixelColor(x, y, x % kStripePeriod == 0 ? Qt::red : Qt::blue);
+    VideoFrame frame{};
+    frame.width = kWidth;
+    frame.height = kHeight;
+    frame.format = PixelFormat::Bgra32;
+    frame.linesize.front() = (kWidth + kPaddingPixels) * kPixelBytes;
+    frame.data.front() = image->constBits();
+    frame.owner = image;
+    item.onVideoFrame(frame);
+    item.setPausedSnapshot(true);
+    window.show();
+    ASSERT_TRUE(waitUntil([&] { return item.renderedFrames() > 0U; }));
+    EXPECT_FALSE(item.gpuZeroCopyActive());
+    EXPECT_EQ(item.pausedFrame().frame.format, PixelFormat::Bgra32);
+    if (QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11)
+    {
+        const QImage result{window.grabWindow()};
+        ASSERT_FALSE(result.isNull());
+        // At native resolution adjacent red/blue stripes would blend through 4:2:0.
+        if (result.width() == kWidth)
+        {
+            const int center{kWidth / 2};
+            EXPECT_NEAR(result.pixelColor(center, kHeight / 2).red(), kMaxChannel, kTolerance);
+            EXPECT_NEAR(result.pixelColor(center + 1, kHeight / 2).blue(), kMaxChannel, kTolerance);
+        }
+    }
+}
+
+TEST_F(MultiPaneControllerTest, PauseBeforeFirstSyncDrawsAndRestoresFirstFrame)
+{
+    HostD3D11Device host{};
+    const bool d3d{QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11};
+    if (d3d && !host.initialize())
+        GTEST_SKIP() << "D3D11 device unavailable";
+    MultiPaneController controller{&host};
+    QQuickWindow window{};
+    if (d3d)
+        ASSERT_TRUE(host.configureWindow(&window));
+    window.resize(stage_b::kWidth, stage_b::kHeight);
+    VideoItem first{window.contentItem()};
+    first.setSize(window.size());
+    controller.attachPaneVideoItem(kFirst, &first);
+    ASSERT_TRUE(controller.openFile(QString::fromStdString(stage_b::samplePath())));
+    ASSERT_TRUE(waitUntil([&] { return first.hasFrame(); }));
+    ASSERT_EQ(first.renderedFrames(), 0U);
+    controller.setPanePaused(kFirst, true);
+    if (d3d)
+    {
+        ASSERT_TRUE(first.hasGpuLease());
+        EXPECT_FALSE(first.pausedFrame().slot);
+    }
+    window.show();
+    ASSERT_TRUE(waitUntil([&] { return first.renderedFrames() && !first.hasGpuLease(); }));
+    const VideoItem::PausedFrame saved{first.pausedFrame()};
+    EXPECT_FALSE(saved.frame.gpuFrame.slotLease);
+    ASSERT_TRUE(d3d ? saved.slot != nullptr : saved.frame.valid());
+    controller.detachPaneVideoItem(kFirst, &first);
+    first.setVisible(false);
+    VideoItem second{window.contentItem()};
+    second.setSize(window.size());
+    controller.attachPaneVideoItem(kFirst, &second);
+    ASSERT_TRUE(waitUntil([&] { return second.renderedFrames() > 0U; }));
+    EXPECT_TRUE(second.hasFrame());
+    EXPECT_FALSE(second.hasGpuLease());
+    if (d3d)
+    {
+        const QImage image{window.grabWindow()};
+        ASSERT_FALSE(image.isNull());
+        constexpr double kProbeX{0.3};
+        constexpr double kProbeY{0.35};
+        constexpr int kMinimumSpread{80};
+        const QColor pixel{image.pixelColor(qRound(image.width() * kProbeX), qRound(image.height() * kProbeY))};
+        EXPECT_GT(std::max({pixel.red(), pixel.green(), pixel.blue()})
+            - std::min({pixel.red(), pixel.green(), pixel.blue()}), kMinimumSpread);
+    }
+    const quint64 before{second.renderedFrames()};
+    controller.setPanePaused(kFirst, false);
+    EXPECT_TRUE(waitUntil([&] { return second.renderedFrames() > before; }));
+    EXPECT_TRUE(controller.playing());
 }
 
 TEST_F(MultiPaneControllerTest, TC_CTRL_07_BatchFillTransportAndClose)
@@ -1000,8 +1437,10 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_09_RuntimeAndFocusedOsdSwitchLanguages)
     const AudioRouterStats audio{runtime.audioRouter()->stats()};
     EXPECT_EQ(controller.runtimeHwSessions(), static_cast<int>(runtime.stats().activeHwSessions));
     EXPECT_EQ(controller.runtimeDegradedSessions(), static_cast<int>(runtime.stats().degradedSessionCount));
-    EXPECT_DOUBLE_EQ(controller.audioCallbackP99Us(), audio.callbackDurationP99Us);
-    EXPECT_EQ(controller.audioUnderrunCount(), audio.underrunCount);
+    // The live router can advance between the metrics timer and this assertion.
+    // Verify both getters against the exact sample displayed in the OSD.
+    EXPECT_GT(audio.callbackCount, 0U);
+    EXPECT_LE(controller.audioUnderrunCount(), audio.underrunCount);
     EXPECT_GT(controller.workingSetMiB(), 0.0);
     const QString summary{controller.osdSummary()};
     std::cout << summary.toStdString() << std::endl;
@@ -1012,6 +1451,10 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_09_RuntimeAndFocusedOsdSwitchLanguages)
     for (const char* field : {"Global Runtime", "Layout: 1", "Active 1", "Visible 1", "Hidden 0", "HW", "SW",
              "Degraded", "FocusOnly", "P99", "Underrun", "Memory", "MiB", "Upstream 1", "Merged", "Hubs", "Reuse", "Subs"})
         EXPECT_TRUE(global.contains(QLatin1String{field})) << field;
+    constexpr int kRatePrecision{1};
+    const QString audioLine{QStringLiteral("P99 %1 us | Underrun %2")
+        .arg(QString::number(controller.audioCallbackP99Us(), 'f', kRatePrecision)).arg(controller.audioUnderrunCount())};
+    EXPECT_TRUE(global.contains(audioLine)) << audioLine.toStdString();
     EXPECT_TRUE(global.contains(controller.streamBackend(), Qt::CaseInsensitive));
     EXPECT_TRUE(focused.contains(controller.focusedPaneObject()->displaySource()));
     for (const char* field : {"Source", "Playing", "Tier", "fps", "Packets", "Clock"})
@@ -1057,6 +1500,9 @@ TEST_F(MultiPaneControllerTest, TC_CTRL_09_RuntimeAndFocusedOsdSwitchLanguages)
     const QString source{MultiPaneController::tr("Source: %1").arg(controller.focusedPaneObject()->displaySource())};
     EXPECT_TRUE(source.contains(han));
     EXPECT_TRUE(focusLines.contains(source));
+    EXPECT_FALSE(translated.contains("Playing"));
+    EXPECT_FALSE(translated.contains("Full"));
+    EXPECT_EQ(controller.stateName(), QStringLiteral("Playing"));
     EXPECT_FALSE(translated.contains("FocusOnly"));
     EXPECT_FALSE(translated.contains("Underrun"));
     EXPECT_FALSE(translated.contains("Upstream"));
@@ -1075,8 +1521,9 @@ public:
     QmlWarnings()
     {
         std::lock_guard lock{m_mutex};
-        m_target = &m_messages;
-        m_previous = qInstallMessageHandler(capture);
+        if (m_targets.empty())
+            m_previous = qInstallMessageHandler(capture);
+        m_targets.push_back(&m_messages);
     }
 
     void observe(QQmlEngine& engine)
@@ -1090,25 +1537,35 @@ public:
 
     ~QmlWarnings()
     {
-        qInstallMessageHandler(m_previous);
-        std::lock_guard lock{m_mutex};
-        m_target = nullptr;
+        {
+            std::lock_guard lock{m_mutex};
+            m_targets.pop_back();
+            if (m_targets.empty())
+                qInstallMessageHandler(m_previous);
+        }
         EXPECT_TRUE(m_messages.isEmpty()) << m_messages.join('\n').toStdString();
     }
 
 private:
     static void capture(QtMsgType type, const QMessageLogContext& context, const QString& message)
     {
-        if (type != QtWarningMsg && type != QtCriticalMsg && type != QtFatalMsg)
-            return;
-        std::lock_guard lock{m_mutex};
-        if (m_target)
-            m_target->append(QStringLiteral("%1:%2 %3").arg(QString::fromUtf8(context.file)).arg(context.line).arg(message));
+        QtMessageHandler previous{};
+        {
+            std::lock_guard lock{m_mutex};
+            previous = m_previous;
+            if (type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg)
+                for (QStringList* target : m_targets)
+                    target->append(QStringLiteral("%1:%2 %3").arg(QString::fromUtf8(context.file)).arg(context.line).arg(message));
+        }
+        if (previous)
+            previous(type, context, message);
+        else
+            std::cerr << qFormatLogMessage(type, context, message).toStdString() << std::endl;
     }
 
     inline static std::mutex m_mutex{};
-    inline static QStringList* m_target{};
-    QtMessageHandler m_previous{};
+    inline static std::vector<QStringList*> m_targets{};
+    inline static QtMessageHandler m_previous{};
     QStringList m_messages{};
 };
 
@@ -1271,6 +1728,95 @@ QObject* loadedPopup(QQuickWindow& window)
     }
     return nullptr;
 }
+
+void checkPausedLayoutRestore(const QString& path, HostD3D11Device* host)
+{
+    I18nManager i18n{nullptr};
+    MultiPaneController controller{nullptr, &i18n, host, false};
+    controller.setLayoutCount(kQuad);
+    QQmlApplicationEngine engine{};
+    const auto shutdown{qScopeGuard([&controller] { controller.shutdown(); })};
+    engine.setInitialProperties({{"visible", false}, {"controller", QVariant::fromValue(&controller)},
+        {"i18n", QVariant::fromValue(&i18n)}});
+    engine.loadFromModule("MyMedia.Player", "Main");
+    ASSERT_FALSE(engine.rootObjects().isEmpty());
+    QQuickWindow* window{qobject_cast<QQuickWindow*>(engine.rootObjects().first())};
+    ASSERT_NE(window, nullptr);
+    const bool d3d{QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11};
+    if (host && d3d)
+        ASSERT_TRUE(host->configureWindow(window));
+    controller.attachWindow(window);
+    window->show();
+    const auto& pane{(controller.*panesMember(PanesMember{}))[kSecond]};
+    ASSERT_EQ(controller.fillCurrentGrid(path), kQuad);
+    ASSERT_TRUE(waitUntil([&] {
+        return allPlaying(controller) && pane.m_item && pane.m_item->renderedFrames() > 0U
+            && !pane.m_item->hasGpuLease();
+    }));
+    controller.setPanePaused(kSecond, true);
+    ASSERT_TRUE(controller.pane(kSecond)->paused());
+    QPointer<VideoItem> original{pane.m_item};
+    ASSERT_TRUE(original->hasFrame());
+    const QSize size{original->frameWidth(), original->frameHeight()};
+    ASSERT_FALSE(pane.m_pausedFrame.frame.gpuFrame.slotLease);
+    EXPECT_TRUE(pane.m_pausedFrame.slot || pane.m_pausedFrame.frame.owner);
+    const std::weak_ptr<void> cache{pane.m_pausedFrame.slot ? std::shared_ptr<void>{pane.m_pausedFrame.slot}
+                                                            : pane.m_pausedFrame.frame.owner};
+    ASSERT_FALSE(cache.expired());
+    controller.setLayoutCount(kSingle);
+    ASSERT_TRUE(waitUntil([&] { return original.isNull(); }));
+    EXPECT_FALSE(cache.expired());
+    controller.setLayoutCount(kQuad);
+    ASSERT_TRUE(waitUntil([&] { return !pane.m_item.isNull(); }));
+    EXPECT_TRUE(pane.m_item->hasFrame());
+    EXPECT_EQ(pane.m_item->frameWidth(), size.width());
+    EXPECT_EQ(pane.m_item->frameHeight(), size.height());
+    EXPECT_FALSE(pane.m_item->hasGpuLease());
+    EXPECT_TRUE(pane.m_item->isVisible());
+    EXPECT_TRUE(waitUntil([&] {
+        return pane.m_item->renderedFrames() > 0U && (!d3d || pane.m_item->gpuZeroCopyActive() == (host != nullptr));
+    }));
+    EXPECT_TRUE(controller.pane(kSecond)->paused());
+    EXPECT_FALSE(pane.m_pausedFrame.frame.gpuFrame.slotLease);
+    if (d3d && host)
+        EXPECT_TRUE(pane.m_pausedFrame.slot != nullptr);
+    if (d3d)
+    {
+        EXPECT_EQ(pane.m_item->gpuZeroCopyActive(), host != nullptr);
+        const QImage image{window->grabWindow()};
+        ASSERT_FALSE(image.isNull());
+        // Sample the test pattern away from the central playback badge.
+        constexpr double kProbeY{0.35};
+        constexpr double kProbeXs[]{0.3, 0.7};
+        constexpr int kMinimumColorSpread{80};
+        for (const double x : kProbeXs)
+        {
+            const QPointF point{pane.m_item->mapToScene({x * pane.m_item->width(), kProbeY * pane.m_item->height()})};
+            const QColor pixel{image.pixelColor((point * image.devicePixelRatio()).toPoint())};
+            EXPECT_GT(std::max({pixel.red(), pixel.green(), pixel.blue()})
+                - std::min({pixel.red(), pixel.green(), pixel.blue()}), kMinimumColorSpread);
+        }
+    }
+    controller.closePane(kSecond);
+    EXPECT_FALSE(pane.m_item->hasFrame());
+    EXPECT_TRUE(waitUntil([&] { return cache.expired(); }));
+}
+
+TEST_F(MultiPaneControllerTest, PausedVideoSurvivesQuadSingleQuadDelegateRecreation)
+{
+    ASSERT_NO_FATAL_FAILURE(generateShortMedia());
+    checkPausedLayoutRestore(m_videoPath, nullptr);
+}
+
+#ifdef _WIN32
+TEST_F(MultiPaneControllerTest, PausedGpuVideoSurvivesQuadSingleQuadDelegateRecreation)
+{
+    HostD3D11Device host{};
+    if (!host.initialize())
+        GTEST_SKIP() << "D3D11 device unavailable";
+    checkPausedLayoutRestore(QString::fromStdString(stage_b::samplePath()), &host);
+}
+#endif
 
 TEST_F(MultiPaneControllerTest, TC_QML_02_MainRuntimeLoadersAndShutdown)
 {

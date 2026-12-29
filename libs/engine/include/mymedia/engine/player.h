@@ -28,8 +28,13 @@ public:
     Player();
     explicit Player(std::shared_ptr<EngineRuntime> runtime);
     ~Player();
-    // Outputs and the observer are borrowed until stop() returns or the player is destroyed.
-    // Serialize control methods on the owning thread.
+    Player(const Player&) = delete;
+    Player& operator=(const Player&) = delete;
+    // Serialize control calls on the owner thread except for callback stop().
+    // Outputs and the observer are borrowed until stop() returns. stop() is
+    // safe from observer and video-sink callbacks. A callback-thread stop
+    // detaches borrowed objects before returning and completes close
+    // asynchronously, while a non-callback stop waits for close completion.
     base::Status open(const std::string& url, IVideoSink* videoSink, IAudioOutput* audioOutput, IPlayerObserver* observer = nullptr);
     base::Status start();
     base::Status pause();
@@ -46,7 +51,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> m_impl;
+    std::shared_ptr<Impl> m_impl;
 };
 } // namespace mymedia::engine
 

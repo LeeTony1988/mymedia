@@ -15,10 +15,10 @@ inline constexpr int kSdlRunning{0};
 
 struct SdlAudioDevice::Impl
 {
-    std::atomic<engine::IAudioDevice::AudioRenderCallback> callback{};
-    std::atomic<void*> userData{};
-    std::atomic<double> latencySec{};
-    SDL_AudioDeviceID device{};
+    std::atomic<engine::IAudioDevice::AudioRenderCallback> m_callback{};
+    std::atomic<void*> m_userData{};
+    std::atomic<double> m_latencySec{};
+    SDL_AudioDeviceID m_device{};
 };
 
 namespace
@@ -28,14 +28,14 @@ void SDLCALL renderCallback(void* userData, Uint8* stream, int length)
     SdlAudioDevice::Impl* impl{static_cast<SdlAudioDevice::Impl*>(userData)};
     const std::size_t bytesPerFrame{sizeof(int16_t) * static_cast<std::size_t>(engine::kDefaultAudioChannels)};
     const std::size_t frames{length > 0 ? static_cast<std::size_t>(length) / bytesPerFrame : 0U};
-    const engine::IAudioDevice::AudioRenderCallback callback{impl->callback.load(std::memory_order_acquire)};
+    const engine::IAudioDevice::AudioRenderCallback callback{impl->m_callback.load(std::memory_order_acquire)};
     if (!callback)
     {
         std::memset(stream, 0, length > 0 ? static_cast<std::size_t>(length) : 0U);
         return;
     }
-    callback(impl->userData.load(std::memory_order_acquire), reinterpret_cast<int16_t*>(stream), frames,
-             impl->latencySec.load(std::memory_order_relaxed));
+    callback(impl->m_userData.load(std::memory_order_acquire), reinterpret_cast<int16_t*>(stream), frames,
+             impl->m_latencySec.load(std::memory_order_relaxed));
 }
 } // namespace
 
@@ -46,13 +46,15 @@ SdlAudioDevice::SdlAudioDevice()
 
 SdlAudioDevice::~SdlAudioDevice()
 {
-    close();
+    std::lock_guard lock{m_deviceMutex};
+    closeLocked();
 }
 
 base::Status SdlAudioDevice::open(const engine::AudioSpec& spec, std::size_t periodFrames,
                                   AudioRenderCallback callback, void* userData)
 {
-    close();
+    std::lock_guard lock{m_deviceMutex};
+    closeLocked();
     if (spec.sampleRate != engine::kDefaultAudioSampleRate || spec.channels != engine::kDefaultAudioChannels ||
         spec.format != engine::SampleFormat::S16 || periodFrames != kAudioPeriodFrames || !callback)
         return base::Status::Error(base::ErrorCode::NotSupported, "Expected 48 kHz stereo S16 with 1024 frames");
@@ -73,42 +75,50 @@ base::Status SdlAudioDevice::open(const engine::AudioSpec& spec, std::size_t per
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         return error;
     }
-    m_impl->device = device;
-    m_impl->callback.store(callback, std::memory_order_release);
-    m_impl->userData.store(userData, std::memory_order_release);
-    m_impl->latencySec.store(static_cast<double>(kAudioPeriodFrames) / engine::kDefaultAudioSampleRate,
+    m_impl->m_device = device;
+    m_impl->m_callback.store(callback, std::memory_order_release);
+    m_impl->m_userData.store(userData, std::memory_order_release);
+    m_impl->m_latencySec.store(static_cast<double>(kAudioPeriodFrames) / engine::kDefaultAudioSampleRate,
                              std::memory_order_release);
     return base::Status::Ok();
 }
 
 void SdlAudioDevice::start()
 {
-    if (m_impl->device)
-        SDL_PauseAudioDevice(m_impl->device, kSdlRunning);
+    std::lock_guard lock{m_deviceMutex};
+    if (m_impl->m_device)
+        SDL_PauseAudioDevice(m_impl->m_device, kSdlRunning);
 }
 
 void SdlAudioDevice::stop()
 {
-    if (m_impl->device)
-        SDL_PauseAudioDevice(m_impl->device, kSdlPaused);
+    std::lock_guard lock{m_deviceMutex};
+    if (m_impl->m_device)
+        SDL_PauseAudioDevice(m_impl->m_device, kSdlPaused);
 }
 
 void SdlAudioDevice::close()
 {
-    if (m_impl->device)
+    std::lock_guard lock{m_deviceMutex};
+    closeLocked();
+}
+
+void SdlAudioDevice::closeLocked() noexcept
+{
+    if (m_impl->m_device)
     {
-        SDL_PauseAudioDevice(m_impl->device, kSdlPaused);
-        SDL_CloseAudioDevice(m_impl->device);
+        SDL_PauseAudioDevice(m_impl->m_device, kSdlPaused);
+        SDL_CloseAudioDevice(m_impl->m_device);
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
-        m_impl->device = 0;
+        m_impl->m_device = 0;
     }
-    m_impl->callback.store(nullptr, std::memory_order_release);
-    m_impl->userData.store(nullptr, std::memory_order_release);
-    m_impl->latencySec.store(0.0, std::memory_order_release);
+    m_impl->m_callback.store(nullptr, std::memory_order_release);
+    m_impl->m_userData.store(nullptr, std::memory_order_release);
+    m_impl->m_latencySec.store(0.0, std::memory_order_release);
 }
 
 double SdlAudioDevice::outputLatencySec() const noexcept
 {
-    return m_impl->latencySec.load(std::memory_order_acquire);
+    return m_impl->m_latencySec.load(std::memory_order_acquire);
 }
 } // namespace mymedia::audio_sdl

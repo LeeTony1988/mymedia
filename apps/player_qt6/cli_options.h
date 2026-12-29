@@ -1,5 +1,6 @@
 #ifndef MYMEDIA_PLAYER_QT6_CLI_OPTIONS_H
 #define MYMEDIA_PLAYER_QT6_CLI_OPTIONS_H
+#include "player_keys.h"
 #include <QStringList>
 struct CliOptions
 {
@@ -16,7 +17,7 @@ struct CliOptions
     int layout{1};
     bool mixAll{false};
     bool fillAll{false};
-    QString streamBackend{QStringLiteral("protocol")};
+    QString streamBackend{PlayerKeys::kProtocol};
     bool parse(const QStringList& arguments, QString* error = nullptr);
     QString usage() const;
 };

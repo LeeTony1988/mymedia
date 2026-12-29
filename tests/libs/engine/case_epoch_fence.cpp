@@ -5,6 +5,7 @@
 #include <mymedia/engine/engine_runtime.h>
 #include <mymedia/engine/playback_session.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -13,6 +14,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <future>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -192,7 +195,7 @@ TEST_F(EpochFenceTest, ConcurrentRandomSeeksOnTinyWorkerPoolNeverDeadlock)
         for (std::size_t index{0}; index < kSeekSessionCount; ++index)
         {
             openThreads.emplace_back([&, index] {
-                const mymedia::base::Status openStatus{sessions[index]->open(m_seekClip, nullptr, nullptr)};
+                const mymedia::base::Status openStatus{sessions[index]->open(m_longClip, nullptr, nullptr)};
                 if (!openStatus.ok())
                 {
                     openFailures.fetch_add(1U, std::memory_order_acq_rel);
@@ -454,10 +457,10 @@ TEST_F(EpochFenceTest, OnDemandAudioDormantToActiveActivationWorks)
     SdlAudioGuard sdlAudio{};
     ASSERT_TRUE(sdlAudio.m_initialized) << SDL_GetError();
 
+    SdlAudioOutput audioOutput{};
     EngineRuntime runtime{};
     std::shared_ptr<PlaybackSession> session{runtime.createSession()};
     ASSERT_NE(session, nullptr);
-    SdlAudioOutput audioOutput{};
     const mymedia::base::Status openStatus{session->open(m_longClip, &audioOutput, nullptr)};
     ASSERT_TRUE(openStatus.ok()) << openStatus.message;
     EXPECT_TRUE(session->mediaInfo().hasVideo());
@@ -572,7 +575,11 @@ TEST_F(EpochFenceTest, SyntheticPollTimeFreezesAdvancesAndSkipsBufferedFrames)
     constexpr double kFastForwardSec{1.0};
     constexpr std::chrono::milliseconds kWallClockDelay{120ms};
     constexpr uint64_t kBufferedFrames{5U};
-    EngineRuntime runtime{};
+    // This clock test needs five buffered frames plus two retained results.
+    // A shared ring has three slots by design.
+    EngineRuntimeConfig config{};
+    config.enableSharedTextures = false;
+    EngineRuntime runtime{config};
     const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
     ASSERT_NE(session, nullptr);
     ASSERT_TRUE(session->open(m_longClip).ok());
@@ -755,4 +762,601 @@ TEST_F(EpochFenceTest, ConcurrentCloseWaitsForSingleStoppedCallbackOnSameSession
     EXPECT_EQ(runtime.stats().activeSessions, 0U);
     runtime.shutdown();
 }
+
+namespace session_cases
+{
+using namespace mymedia::engine;
+using mymedia::base::ErrorCode;
+using mymedia::base::Status;
+constexpr std::chrono::milliseconds kBlockedProbe{40ms};
+constexpr int kStreamIndex{0};
+constexpr int kPcmLevel{1024};
+constexpr std::size_t kFlacFrames{4608U};
+constexpr std::size_t kPacketCount{16U};
+constexpr double kPacketStartSec{0.5};
+constexpr double kPtsTolerance{0.000001};
+
+struct Source final : IMediaSource
+{
+    Source()
+    {
+        m_info.audio = {kStreamIndex, kDefaultAudioSampleRate, kDefaultAudioChannels, "pcm_s16le"};
+    }
+
+    SourceCapabilities capabilities() const noexcept override
+    {
+        return {SourceDeliveryMode::PushAsync, m_live, !m_live, true, m_info.durationSec};
+    }
+    MediaInfo mediaInfo() const override { return m_info; }
+    Status attachSink(IMediaPacketSink* sink, StreamEpoch epoch) override
+    {
+        m_sink = sink;
+        m_epoch = epoch;
+        return m_attach ? m_attach() : Status::Ok();
+    }
+    void detachSink() noexcept override { m_sink = nullptr; }
+    Status pullBatch(std::size_t, StreamEpoch, bool&) override { return Status::Ok(); }
+    Status requestSeek(double, SeekMode, StreamEpoch epoch) override
+    {
+        ++m_seeks;
+        m_epoch = epoch;
+        return Status::Ok();
+    }
+    Status switchProfile(StreamProfile, StreamEpoch) override
+    {
+        return Status::Error(ErrorCode::NotSupported, "Rejected profile");
+    }
+    void setDemandActive(bool) noexcept override {}
+    void cancel() noexcept override { if (m_cancel) m_cancel(); }
+    void selectVideo()
+    {
+        m_info.audio = {};
+        m_info.video = {kStreamIndex, kClipWidth, kClipHeight, kClipFps, "h264"};
+    }
+
+    IMediaPacketSink* m_sink{};
+    MediaInfo m_info{};
+    StreamEpoch m_epoch{};
+    bool m_live{};
+    unsigned m_seeks{};
+    std::function<Status()> m_attach{};
+    std::function<void()> m_cancel{};
+};
+
+struct Output final : IAudioOutput
+{
+    Status open(const AudioSpec&, ClockUpdateCallback) override { return m_openStatus; }
+    void start() override { if (m_control) m_control(); }
+    void setPaused(bool) override { if (m_control) m_control(); }
+    void stop() override { ++m_stops; }
+    void close() override { ++m_closes; }
+    void setVolume(float) override {}
+    void setMuted(bool) override {}
+    void flush(StreamEpoch) override
+    {
+        ++m_flushes;
+        if (m_flush)
+            m_flush();
+    }
+    bool pushFrame(AudioFrame) override { return true; }
+    void setEof(StreamEpoch) override {}
+    void abort() override { if (m_abort) m_abort(); }
+
+    std::function<void()> m_abort{};
+    Status m_openStatus{};
+    std::function<void()> m_control{};
+    std::function<void()> m_flush{};
+    std::atomic<unsigned> m_stops{};
+    std::atomic<unsigned> m_closes{};
+    std::atomic<unsigned> m_flushes{};
+};
+
+struct Observer final : IPlayerObserver
+{
+    void onEvent(const PlayerEvent& event) noexcept override
+    {
+        if (event.type == PlayerEventType::StateChanged && event.state == PlayerState::Stopped)
+            ++m_stops;
+        if (m_event)
+            m_event(event);
+    }
+    std::function<void(const PlayerEvent&)> m_event{};
+    std::atomic<unsigned> m_stops{};
+};
+
+TEST_F(EpochFenceTest, CloseDrainsStartPauseResumeAndObserverBeforeStopped)
+{
+    enum class Operation { Start, Pause, Resume, Observe };
+    for (Operation op : {Operation::Start, Operation::Pause, Operation::Resume, Operation::Observe})
+    {
+        SCOPED_TRACE(static_cast<int>(op));
+        std::promise<void> entered{};
+        std::promise<void> release{};
+        std::atomic<bool> inside{};
+        const auto block{[&] {
+            inside = true;
+            entered.set_value();
+            release.get_future().wait_for(kCloseTimeoutBudget);
+            inside = false;
+        }};
+        Observer observer{};
+        Output output{};
+        EngineRuntime runtime{};
+        const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+        ASSERT_TRUE(session->openWithSource(std::make_shared<Source>(), &output, &observer).ok());
+        if (op != Operation::Start)
+            ASSERT_TRUE(session->start().ok());
+        if (op == Operation::Resume)
+            ASSERT_TRUE(session->pause().ok());
+        if (op != Operation::Observe)
+            output.m_control = block;
+        observer.m_event = [&](const PlayerEvent& event) {
+            if (op == Operation::Observe && event.state == PlayerState::Paused)
+                block();
+            if (event.state == PlayerState::Stopped)
+            {
+                EXPECT_FALSE(inside.load());
+                EXPECT_EQ(output.m_closes.load(), 1U);
+            }
+        };
+        std::future<Status> action{std::async(std::launch::async, [&] {
+            if (op == Operation::Start)
+                return session->start();
+            return op == Operation::Resume ? session->resume() : session->pause();
+        })};
+        ASSERT_EQ(entered.get_future().wait_for(kCloseTimeoutBudget), std::future_status::ready);
+        std::future<void> closing{std::async(std::launch::async, [&] { session->close(); })};
+        EXPECT_EQ(closing.wait_for(kBlockedProbe), std::future_status::timeout);
+        EXPECT_EQ(output.m_stops.load(), 0U);
+        EXPECT_EQ(output.m_closes.load(), 0U);
+        EXPECT_EQ(observer.m_stops.load(), 0U);
+        release.set_value();
+        closing.get();
+        const Status result{action.get()};
+        EXPECT_TRUE(result.ok() || (op == Operation::Start && result.code == ErrorCode::Aborted));
+        EXPECT_EQ(observer.m_stops.load(), 1U);
+        EXPECT_EQ(session->state(), PlayerState::Stopped);
+    }
+}
+
+TEST_F(EpochFenceTest, DecodeObserverCanShutdownOrReleaseLastRuntime)
+{
+    for (bool release : {false, true})
+    {
+        Observer observer{};
+        std::promise<void> returned{};
+        auto runtime{std::make_shared<EngineRuntime>()};
+        const std::shared_ptr<PlaybackSession> session{runtime->createSession()};
+        auto source{std::make_shared<Source>()};
+        const std::thread::id caller{std::this_thread::get_id()};
+        observer.m_event = [&](const PlayerEvent& event) {
+            if (event.type != PlayerEventType::Error)
+                return;
+            EXPECT_NE(caller, std::this_thread::get_id());
+            if (release)
+                runtime.reset();
+            else
+                runtime->shutdown();
+            returned.set_value();
+        };
+        ASSERT_TRUE(session->openWithSource(source, nullptr, &observer).ok());
+        ASSERT_TRUE(session->start().ok());
+        source->m_sink->onSourceError(Status::Error(ErrorCode::DecodeFailed, "Test error"), kInitialEpoch);
+        ASSERT_EQ(returned.get_future().wait_for(kCloseTimeoutBudget), std::future_status::ready);
+        session->close();
+        EXPECT_EQ(observer.m_stops.load(), 1U);
+        EXPECT_EQ(session->state(), PlayerState::Stopped);
+    }
+}
+
+TEST_F(EpochFenceTest, ShutdownRejectsReopenAndStart)
+{
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    ASSERT_TRUE(session->openWithSource(source).ok());
+    runtime.shutdown();
+    EXPECT_EQ(session->start().code, ErrorCode::Aborted);
+    EXPECT_EQ(session->openWithSource(source).code, ErrorCode::Aborted);
+    EXPECT_EQ(session->open(m_seekClip).code, ErrorCode::Aborted);
+    EXPECT_EQ(runtime.stats().activeSessions, 0U);
+    EXPECT_EQ(source->m_sink, nullptr);
+}
+
+TEST_F(EpochFenceTest, FailedAttachClosesBorrowedOutputBeforeReturn)
+{
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    source->m_attach = [] { return Status::Error(ErrorCode::OpenFailed, "Attach failed"); };
+    auto output{std::make_unique<Output>()};
+    auto observer{std::make_unique<Observer>()};
+    EXPECT_FALSE(session->openWithSource(source, output.get(), observer.get()).ok());
+    EXPECT_EQ(output->m_closes.load(), 1U);
+    EXPECT_EQ(source->m_sink, nullptr);
+    output.reset();
+    observer.reset();
+    session->close();
+    EXPECT_EQ(session->state(), PlayerState::Stopped);
+}
+
+TEST_F(EpochFenceTest, NullRuntimeIsInert)
+{
+    PlaybackSession session{nullptr};
+    EXPECT_FALSE(session.open(m_longClip).ok());
+    EXPECT_FALSE(session.openWithSource(std::make_shared<Source>()).ok());
+    EXPECT_FALSE(session.start().ok());
+    EXPECT_FALSE(session.pause().ok());
+    EXPECT_FALSE(session.resume().ok());
+    EXPECT_FALSE(session.replay().ok());
+    EXPECT_FALSE(session.seek(kSeekMinTargetSec).ok());
+    session.setVisible(false);
+    session.setAudioAudible(true);
+    session.setDecodeTierPolicy(DecodeTierPolicy::LockSuspended);
+    EXPECT_EQ(session.pollDueFrame(steadyNowSeconds()).result, FramePollResult::NoChange);
+    session.close();
+}
+
+TEST_F(EpochFenceTest, LockedSuspensionParksVisibleVodUntilPromotion)
+{
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    ASSERT_TRUE(session->open(m_longClip).ok());
+    session->setDecodeTierPolicy(DecodeTierPolicy::LockSuspended);
+    ASSERT_TRUE(session->start().ok());
+    std::this_thread::sleep_for(kHiddenObservation);
+    EXPECT_EQ(session->state(), PlayerState::Playing);
+    EXPECT_EQ(session->stats().decodeTier, DecodeTier::Suspended);
+    EXPECT_EQ(session->stats().queuedPacketItems, 0U);
+    EXPECT_EQ(session->stats().decodedVideoFrames, 0U);
+    session->setDecodeTierPolicy(DecodeTierPolicy::LockFull);
+    const Clock::time_point deadline{Clock::now() + kStablePollTimeout};
+    while (Clock::now() < deadline && !session->stats().presentedVideoFrames)
+    {
+        session->pollDueFrame(steadyNowSeconds());
+        std::this_thread::sleep_for(kPollTickInterval);
+    }
+    EXPECT_GT(session->stats().presentedVideoFrames, 0U);
+    EXPECT_EQ(session->state(), PlayerState::Playing);
+}
+
+TEST_F(EpochFenceTest, OpenFailuresReleaseHardwareBudgetImmediately)
+{
+    Output output{};
+    output.m_openStatus = Status::Error(ErrorCode::OpenFailed, "Output unavailable");
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    EXPECT_EQ(session->open(m_seekClip, &output).code, ErrorCode::OpenFailed);
+    EXPECT_EQ(runtime.stats().activeHwSessions, 0U);
+    EXPECT_FALSE(session->stats().hardwareDecode);
+    auto source{std::make_shared<Source>()};
+    source->selectVideo();
+    source->m_attach = [&] {
+        source->m_sink->onConfigTransition(source->m_info, kInitialEpoch);
+        return Status::Error(ErrorCode::OpenFailed, "Attach failed");
+    };
+    EXPECT_EQ(session->openWithSource(source).code, ErrorCode::OpenFailed);
+    EXPECT_EQ(session->state(), PlayerState::Error);
+    EXPECT_EQ(runtime.stats().activeHwSessions, 0U);
+    EXPECT_FALSE(session->stats().hardwareDecode);
+}
+
+TEST_F(EpochFenceTest, ParkedSeekCompletesAtRequestedClock)
+{
+    for (bool video : {false, true})
+    {
+        Observer observer{};
+        EngineRuntime runtime{};
+        const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+        auto source{std::make_shared<Source>()};
+        if (video)
+        {
+            source->selectVideo();
+            session->setVisible(false);
+        }
+        std::atomic<unsigned> completed{};
+        observer.m_event = [&](const PlayerEvent& event) {
+            if (event.type == PlayerEventType::SeekCompleted)
+            {
+                EXPECT_DOUBLE_EQ(event.positionSec, kSeekMaxTargetSec);
+                EXPECT_EQ(event.epoch, session->stats().streamEpoch);
+                ++completed;
+            }
+        };
+        ASSERT_TRUE(session->openWithSource(source, nullptr, &observer).ok());
+        ASSERT_TRUE(session->start().ok());
+        ASSERT_TRUE(session->pause().ok());
+        ASSERT_TRUE(session->seek(kSeekMaxTargetSec).ok());
+        EXPECT_DOUBLE_EQ(session->stats().masterClockSec, kSeekMaxTargetSec);
+        session->close();
+        EXPECT_EQ(completed.load(), 1U);
+    }
+}
+
+TEST_F(EpochFenceTest, FailedProfileKeepsOldPacketsAndLiveRestoreDoesNotSeek)
+{
+    Output output{};
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    source->selectVideo();
+    source->m_live = true;
+    ASSERT_TRUE(session->openWithSource(source, &output).ok());
+    ASSERT_TRUE(session->start().ok());
+    ASSERT_TRUE(session->pause().ok());
+    session->setVisible(false);
+    session->setVisible(true);
+    EXPECT_EQ(source->m_seeks, 0U);
+    EXPECT_EQ(session->stats().streamEpoch, kInitialEpoch);
+    EXPECT_EQ(session->switchStreamProfile(StreamProfile::SubStream).code, ErrorCode::NotSupported);
+    EXPECT_EQ(session->stats().streamEpoch, kInitialEpoch);
+    EXPECT_EQ(output.m_flushes.load(), 0U);
+    MediaPacket packet{};
+    packet.mediaType = MediaType::Video;
+    packet.streamEpoch = kInitialEpoch;
+    packet.isKeyFrame = true;
+    ASSERT_TRUE(source->m_sink->onPacket(packet));
+    EXPECT_EQ(session->stats().queuedPacketItems, 1U);
+    EXPECT_EQ(session->stats().droppedStalePackets, 0U);
+}
+
+TEST_F(EpochFenceTest, ShutdownCancelsPendingAttachBeforeWaitingForOpen)
+{
+    std::promise<void> entered{};
+    std::promise<void> cancelled{};
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    source->m_attach = [&] {
+        entered.set_value();
+        EXPECT_EQ(cancelled.get_future().wait_for(kCloseTimeoutBudget), std::future_status::ready);
+        return Status::Ok();
+    };
+    source->m_cancel = [&] { cancelled.set_value(); };
+    std::future<Status> opening{std::async(std::launch::async, [&] { return session->openWithSource(source); })};
+    ASSERT_EQ(entered.get_future().wait_for(kCloseTimeoutBudget), std::future_status::ready);
+    runtime.shutdown();
+    EXPECT_EQ(opening.get().code, ErrorCode::Aborted);
+    EXPECT_EQ(source->m_sink, nullptr);
+    EXPECT_EQ(runtime.stats().activeSessions, 0U);
+}
+
+TEST_F(EpochFenceTest, ConcurrentOutputControlsWaitForConfigFlush)
+{
+    Output output{};
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    ASSERT_TRUE(session->openWithSource(source, &output).ok());
+    ASSERT_TRUE(session->start().ok());
+    std::promise<void> entered{};
+    std::promise<void> release{};
+    std::atomic<bool> first{true};
+    std::atomic<unsigned> inFlight{};
+    std::atomic<unsigned> overlaps{};
+    std::atomic<unsigned> pauses{};
+    std::atomic<unsigned> aborts{};
+    const auto check{[&] {
+        if (inFlight.fetch_add(1U))
+            ++overlaps;
+        if (first.exchange(false))
+        {
+            entered.set_value();
+            release.get_future().wait_for(kCloseTimeoutBudget);
+        }
+        --inFlight;
+    }};
+    output.m_flush = check;
+    output.m_control = [&] { ++pauses; check(); };
+    output.m_abort = [&] { ++aborts; check(); };
+    std::future<void> config{std::async(std::launch::async, [&] {
+        source->m_sink->onConfigTransition(source->m_info, kInitialEpoch);
+    })};
+    ASSERT_EQ(entered.get_future().wait_for(kCloseTimeoutBudget), std::future_status::ready);
+    std::future<Status> pause{std::async(std::launch::async, [&] { return session->pause(); })};
+    std::future<Status> seek{std::async(std::launch::async, [&] { return session->seek(kSeekMinTargetSec); })};
+    EXPECT_EQ(pause.wait_for(kBlockedProbe), std::future_status::timeout);
+    EXPECT_EQ(seek.wait_for(kBlockedProbe), std::future_status::timeout);
+    EXPECT_EQ(output.m_flushes, 1U);
+    EXPECT_EQ(pauses, 0U);
+    release.set_value();
+    config.get();
+    EXPECT_TRUE(pause.get().ok());
+    EXPECT_TRUE(seek.get().ok());
+    session->close();
+    EXPECT_GT(output.m_flushes, 1U);
+    EXPECT_GT(pauses, 0U);
+    EXPECT_EQ(aborts, 1U);
+    EXPECT_EQ(overlaps, 0U);
+}
+
+TEST_F(EpochFenceTest, AttachAndConfigFlushAllowCrossThreadControl)
+{
+    Output output{};
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    output.m_flush = [&] {
+        std::future<void> control{std::async(std::launch::async, [&] { session->setVisible(false); })};
+        EXPECT_EQ(control.wait_for(kCloseTimeoutBudget), std::future_status::ready);
+    };
+    source->m_attach = [&] {
+        std::future<void> config{std::async(std::launch::async, [&] {
+            source->m_sink->onConfigTransition(source->m_info, kInitialEpoch);
+        })};
+        EXPECT_EQ(config.wait_for(kCloseTimeoutBudget), std::future_status::ready);
+        EXPECT_EQ(session->openWithSource(std::make_shared<Source>()).code, ErrorCode::Aborted);
+        return Status::Ok();
+    };
+    ASSERT_TRUE(session->openWithSource(source, &output).ok());
+    EXPECT_FALSE(session->stats().visible);
+    EXPECT_EQ(output.m_flushes.load(), 1U);
+    EXPECT_GT(session->stats().streamEpoch, kInitialEpoch);
+}
+
+TEST_F(EpochFenceTest, AudioPassesFullVideoQueueWithoutGuiAndClosesDuringRender)
+{
+    constexpr std::size_t kPeriodFrames{1024U};
+    constexpr double kBeyondVideoQueueSec{5.0};
+    constexpr std::chrono::milliseconds kRenderInterval{2ms};
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    ASSERT_TRUE(session->open(m_longClip).ok());
+    session->setAudioAudible(true);
+    ASSERT_TRUE(session->start().ok());
+    AudioRouter& router{*runtime.audioRouter()};
+    const AudioTrackId track{session->audioTrackId()};
+    std::atomic<bool> stop{};
+    std::thread render{[&] {
+        std::array<int16_t, kPeriodFrames * kDefaultAudioChannels> block{};
+        while (!stop.load())
+        {
+            router.renderBlockForTest(block.data(), kPeriodFrames, 0.0);
+            std::this_thread::sleep_for(kRenderInterval);
+        }
+    }};
+    const Clock::time_point deadline{Clock::now() + kAudioActivationTimeout};
+    AudioClockSnapshot snapshot{};
+    while (Clock::now() < deadline)
+    {
+        snapshot = router.readTrackClockSnapshot(track);
+        if (snapshot.valid && snapshot.ptsSec > kBeyondVideoQueueSec)
+            break;
+        std::this_thread::sleep_for(kDecodeProbeInterval);
+    }
+    EXPECT_TRUE(snapshot.valid);
+    EXPECT_GT(snapshot.ptsSec, kBeyondVideoQueueSec);
+    EXPECT_EQ(session->stats().presentedVideoFrames, 0U);
+    session->setAudioAudible(false);
+    session->setAudioAudible(true);
+    EXPECT_TRUE(session->seek(kSeekMinTargetSec).ok());
+    const Clock::time_point begin{Clock::now()};
+    session->close();
+    stop = true;
+    render.join();
+    EXPECT_LT(Clock::now() - begin, kCloseTimeoutBudget);
+    EXPECT_EQ(router.stats().activeTrackCount, 0U);
+    EXPECT_EQ(runtime.stats().activeHwSessions, 0U);
+}
+
+TEST_F(EpochFenceTest, ReplayRestartsSameSessionAndResetsCycleOnly)
+{
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    ASSERT_TRUE(session->open(m_seekClip).ok());
+    ASSERT_TRUE(session->start().ok());
+    const Clock::time_point deadline{Clock::now() + kStablePollTimeout};
+    while (!session->isFinished() && Clock::now() < deadline)
+    {
+        session->pollDueFrame(steadyNowSeconds());
+        std::this_thread::sleep_for(kDecodeProbeInterval);
+    }
+    ASSERT_EQ(session->state(), PlayerState::EndOfFile);
+    const PlaybackSessionStats before{session->stats()};
+    ASSERT_GT(before.presentedVideoFrames, 0U);
+    const uint64_t generation{session->hwDecodeTelemetry().ringGeneration};
+    session->setDecodeTierPolicy(DecodeTierPolicy::LockKeyFrameOnly);
+    ASSERT_EQ(session->stats().decodeTier, DecodeTier::KeyFrameOnly);
+    ASSERT_TRUE(session->replay().ok());
+    const PlaybackSessionStats after{session->stats()};
+    EXPECT_EQ(after.streamEpoch, before.streamEpoch + 1U);
+    EXPECT_EQ(after.decodeTier, DecodeTier::Full);
+    EXPECT_EQ(after.cyclePresentedVideoFrames, 0U);
+    EXPECT_EQ(after.presentedVideoFrames, before.presentedVideoFrames);
+    EXPECT_EQ(after.decodedVideoFrames, before.decodedVideoFrames + after.cycleDecodedVideoFrames);
+    EXPECT_EQ(session->state(), PlayerState::Playing);
+    session->setDecodeTierPolicy(DecodeTierPolicy::Auto);
+    const Clock::time_point restartDeadline{Clock::now() + kStablePollTimeout};
+    PolledVideoFrame first{};
+    while (Clock::now() < restartDeadline && first.result != FramePollResult::FrameReady)
+    {
+        first = session->pollDueFrame(steadyNowSeconds());
+        std::this_thread::sleep_for(kDecodeProbeInterval);
+    }
+    ASSERT_EQ(first.result, FramePollResult::FrameReady);
+    EXPECT_EQ(first.frame.epoch, after.streamEpoch);
+    if (generation)
+    {
+        ASSERT_TRUE(first.hasGpuFrame());
+        EXPECT_GT(first.gpuFrame.ringGeneration, generation);
+    }
+}
+
+TEST_F(EpochFenceTest, ReplayRejectsLiveAndArbitratesWithUnmute)
+{
+    for (const bool live : {false, true})
+    {
+        EngineRuntime runtime{};
+        const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+        auto source{std::make_shared<Source>()};
+        source->m_live = live;
+        ASSERT_TRUE(session->openWithSource(source).ok());
+        ASSERT_TRUE(session->start().ok());
+        source->m_sink->onEndOfStream(kInitialEpoch);
+        const Clock::time_point deadline{Clock::now() + kStablePollTimeout};
+        while (!session->isFinished() && Clock::now() < deadline)
+            std::this_thread::sleep_for(kDecodeProbeInterval);
+        ASSERT_EQ(session->state(), PlayerState::EndOfFile);
+        if (live)
+        {
+            EXPECT_EQ(session->replay().code, ErrorCode::NotSupported);
+            EXPECT_EQ(source->m_seeks, 0U);
+            continue;
+        }
+        std::thread activate{[session] { session->setAudioAudible(true); }};
+        EXPECT_TRUE(session->replay().ok());
+        activate.join();
+        EXPECT_EQ(source->m_seeks, 1U);
+        EXPECT_EQ(session->stats().streamEpoch, kInitialEpoch + 1U);
+        EXPECT_EQ(session->state(), PlayerState::Playing);
+        session->close();
+        EXPECT_EQ(runtime.audioRouter()->stats().activeTrackCount, 0U);
+    }
+}
+
+TEST_F(EpochFenceTest, LargePcmPacketsSurviveRingBackpressureWithoutSampleLoss)
+{
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    ASSERT_TRUE(session->openWithSource(source).ok());
+    session->setAudioAudible(true);
+    ASSERT_TRUE(session->start().ok());
+    auto samples{std::make_shared<std::vector<int16_t>>(kFlacFrames * kDefaultAudioChannels, kPcmLevel)};
+    for (std::size_t index{}; index < kPacketCount; ++index)
+    {
+        MediaPacket packet{};
+        packet.mediaType = MediaType::Audio;
+        packet.streamEpoch = kInitialEpoch;
+        packet.ptsSec = kPacketStartSec + static_cast<double>(index * kFlacFrames) / kDefaultAudioSampleRate;
+        packet.owner = samples;
+        packet.data = reinterpret_cast<const uint8_t*>(samples->data());
+        packet.size = samples->size() * sizeof(int16_t);
+        ASSERT_TRUE(source->m_sink->onPacket(packet));
+    }
+    source->m_sink->onEndOfStream(kInitialEpoch);
+    const Clock::time_point deadline{Clock::now() + kAudioActivationTimeout};
+    while (session->stats().decodedAudioFrames < kPacketCount / 2U && Clock::now() < deadline)
+        std::this_thread::sleep_for(kDecodeProbeInterval);
+    const AudioTrackId track{session->audioTrackId()};
+    std::size_t rendered{};
+    std::vector<int16_t> block(kMaxPcmChunkFrames * kDefaultAudioChannels);
+    while (Clock::now() < deadline && !session->isFinished())
+    {
+        runtime.audioRouter()->renderBlockForTest(block.data(), kMaxPcmChunkFrames, 0.0);
+        rendered += std::count_if(block.begin(), block.end(), [](int16_t value) { return value > 0; });
+        std::this_thread::sleep_for(kDecodeProbeInterval);
+    }
+    constexpr std::size_t kSilentFadeStart{kDefaultAudioChannels};
+    EXPECT_EQ(rendered + kSilentFadeStart, kPacketCount * kFlacFrames * kDefaultAudioChannels);
+    EXPECT_EQ(session->stats().decodedAudioFrames, kPacketCount);
+    EXPECT_EQ(session->state(), PlayerState::EndOfFile);
+    EXPECT_NEAR(runtime.audioRouter()->readTrackClockSnapshot(track).ptsSec,
+                kPacketStartSec + static_cast<double>(kPacketCount * kFlacFrames) / kDefaultAudioSampleRate, kPtsTolerance);
+    session->setAudioAudible(false);
+    session->setAudioAudible(true);
+    EXPECT_EQ(source->m_seeks, 1U);
+    EXPECT_EQ(session->state(), PlayerState::Playing);
+}
+} // namespace session_cases
 } // namespace

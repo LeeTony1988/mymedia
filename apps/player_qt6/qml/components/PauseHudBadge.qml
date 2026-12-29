@@ -8,13 +8,13 @@ Image {
     objectName: "playbackHudIcon"
     required property string stateName
 
-    source: Theme.playbackIcon(badge.stateName === "Playing")
+    source: Theme.playbackIcon(badge.stateName === Theme.playingState)
     sourceSize.width: Theme.hudIconSize
     sourceSize.height: Theme.hudIconSize
     opacity: Theme.hiddenOpacity
     visible: opacity > Theme.hiddenOpacity
     scale: Theme.hudStartScale
-    state: badge.stateName === "Paused" || badge.stateName === "Playing" ? badge.stateName : ""
+    state: badge.stateName === Theme.pausedState || badge.stateName === Theme.playingState ? badge.stateName : ""
 
     layer.enabled: badge.visible && GraphicsInfo.api !== GraphicsInfo.Software
     layer.effect: MultiEffect {
@@ -27,20 +27,20 @@ Image {
 
     states: [
         State {
-            name: "Paused"
+            name: Theme.pausedState
             PropertyChanges {
                 badge.opacity: Theme.fullOpacity
                 badge.scale: 1
             }
         },
         State {
-            name: "Playing"
+            name: Theme.playingState
             PropertyChanges { badge.scale: Theme.hudEndScale }
         }
     ]
     transitions: [
         Transition {
-            to: "Paused"
+            to: Theme.pausedState
             NumberAnimation {
                 target: badge
                 properties: "scale,opacity"
@@ -49,8 +49,8 @@ Image {
             }
         },
         Transition {
-            from: "Paused"
-            to: "Playing"
+            from: Theme.pausedState
+            to: Theme.playingState
             SequentialAnimation {
                 PauseAnimation { duration: Theme.animFastMs }
                 NumberAnimation {

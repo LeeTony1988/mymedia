@@ -265,6 +265,65 @@ constexpr std::chrono::milliseconds kDeadZoneDuration{100ms};
 constexpr double kDeadZoneWaitMs{15.0};
 constexpr double kDeadZoneLagMs{80.0};
 
+TEST(ResourceGovernorTest, DeviceWaitHonorsStrictEntryAndRecoveryBoundaries)
+{
+    ResourceGovernor governor{};
+    HysteresisState state{};
+    DecodeTier tier{DecodeTier::Full};
+    const auto observe{[&](double wait, std::chrono::milliseconds time) {
+        ResourceMetrics sample{};
+        sample.hwLockWaitP95Ms = wait;
+        tier = governor.update(state, tier, DecodeTierPolicy::Auto, sample, timeAt(time));
+        return tier;
+    }};
+    EXPECT_EQ(observe(kEnterWaitMs, 0ms), DecodeTier::Full);
+    EXPECT_EQ(observe(kEnterWaitMs, kOverloadWindow), DecodeTier::Full);
+    EXPECT_EQ(observe(kOverloadedWaitMs, kOverloadWindow), DecodeTier::Full);
+    const auto degraded{kOverloadWindow + kOverloadWindow};
+    EXPECT_EQ(observe(kOverloadedWaitMs, degraded), DecodeTier::DropNonRef);
+    EXPECT_EQ(observe(kRecoverWaitBoundaryMs, degraded), DecodeTier::DropNonRef);
+    const auto recovery{degraded + kComputeCooldown};
+    EXPECT_EQ(observe(kRecoverWaitBoundaryMs, recovery), DecodeTier::DropNonRef);
+    EXPECT_EQ(observe(kRecoveryWaitMs, recovery), DecodeTier::DropNonRef);
+    EXPECT_EQ(observe(kRecoveryWaitMs, recovery + kComputeCooldown), DecodeTier::Full);
+}
+
+TEST(ResourceGovernorTest, ComputeAndMixedPressureRecoverAtFourP010RouteWorkingSet)
+{
+    constexpr uint64_t kFourRouteWorkingSet{1435U * kMiB};
+    constexpr double kUnderrunRate{0.25};
+    ResourceGovernor governor{};
+    ResourceMetrics queue{};
+    queue.hwQueueWaitP95Ms = kOverloadedWaitMs;
+    ResourceMetrics device{};
+    device.hwLockWaitP95Ms = kOverloadedWaitMs;
+    ResourceMetrics empty{};
+    empty.ringEmptyMs = kOverloadedLagMs;
+    ResourceMetrics audio{};
+    audio.audioUnderrunRate = kUnderrunRate;
+    for (ResourceMetrics load : {lagOverload(), queue, device, empty, audio})
+    {
+        HysteresisState state{};
+        DecodeTier tier{DecodeTier::Full};
+        const auto sample{[&](std::chrono::milliseconds time, const ResourceMetrics& value) {
+            tier = governor.update(state, tier, DecodeTierPolicy::Auto, value, timeAt(time));
+            return tier;
+        }};
+        load.processWorkingSetBytes = kFourRouteWorkingSet;
+        const ResourceMetrics idle{metrics(0.0, 0.0, kFourRouteWorkingSet)};
+        EXPECT_EQ(sample(0ms, load), DecodeTier::Full);
+        ASSERT_EQ(sample(kOverloadWindow, load), DecodeTier::DropNonRef);
+        EXPECT_EQ(sample(kOverloadWindow, memoryOverload()), DecodeTier::DropNonRef);
+        ASSERT_EQ(sample(kOverloadWindow * 2, memoryOverload()), DecodeTier::KeyFrameOnly);
+        EXPECT_FALSE(state.memoryOnlyOverload);
+        const auto start{kOverloadWindow * 2};
+        sample(start, idle);
+        EXPECT_EQ(sample(start + kComputeCooldown, idle), DecodeTier::DropNonRef);
+        sample(start + kComputeCooldown, idle);
+        EXPECT_EQ(sample(start + kComputeCooldown * 2, idle), DecodeTier::Full);
+    }
+}
+
 TEST(ResourceGovernorTest, VisibilityRestoresAutoOrLockedTierImmediately)
 {
     ResourceGovernor governor{};

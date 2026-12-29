@@ -19,7 +19,8 @@ namespace mymedia::engine
 enum class DecodeDomain
 {
     HardwareSubmit,
-    SoftwareCompute
+    SoftwareCompute,
+    Audio
 };
 
 enum class DecodeStrandState : uint8_t
@@ -53,19 +54,21 @@ private:
     friend class DecodeScheduler;
     bool schedule(DecodeScheduler& scheduler, DecodeDomain domain);
     bool executeQuantum();
+    std::atomic<DecodeDomain> m_nextDomain{DecodeDomain::SoftwareCompute};
     std::atomic<DecodeStrandState> m_state{DecodeStrandState::Idle};
     std::atomic<DecodePriority> m_priority{DecodePriority::Normal};
     std::atomic<bool> m_controlBoost{false};
     mutable std::mutex m_mutex{};
     std::mutex m_inFlightMutex{};
     std::condition_variable m_inFlightCondition{};
-    bool m_inFlight{false};
+    std::thread::id m_inFlightThread{};
     Quantum m_quantum{};
     std::atomic<bool> m_closing{false};
 };
 
 struct DecodeSchedulerStats
 {
+    double hwQueueWaitP95Ms{};
     double swQueueWaitP95Ms{0.0};
     uint64_t executedQuanta{0};
     std::size_t queuedSoftware{0};
@@ -81,44 +84,16 @@ public:
     DecodeScheduler& operator=(const DecodeScheduler&) = delete;
     bool enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain, DecodePriority priority);
     static bool isWorkerThread() noexcept;
-    DecodeSchedulerStats stats() const;
+    static DecodeDomain currentDomain() noexcept;
+    DecodeSchedulerStats stats(std::chrono::steady_clock::time_point since = {}) const;
+    double hwQueueWaitP95Ms() const;
+    void watchAudio(const std::shared_ptr<DecodeStrand>& strand, std::function<void()> check);
     void shutdown() noexcept;
 
 private:
-    struct WorkItem
-    {
-        std::shared_ptr<DecodeStrand> m_strand{};
-        DecodePriority m_priority{DecodePriority::Normal};
-        std::chrono::steady_clock::time_point m_enqueuedAt{};
-    };
-
-    void run(DecodeDomain domain);
-    std::deque<WorkItem>& queueForPriorityLocked(DecodePriority priority);
-    void normalizeQueueLocked(std::deque<WorkItem>& queue, DecodePriority bucket);
-    void normalizeQueuesLocked();
-    bool allNonEmptyQuotasExhaustedLocked() const;
-    void resetQuotasLocked();
-    bool takeSoftwareItemLocked(std::chrono::steady_clock::time_point now, WorkItem& item);
-    static bool isAged(const WorkItem& item, std::chrono::steady_clock::time_point now);
-    std::size_t m_hardwareWorkerCount{2U};
-    std::size_t m_softwareWorkerCount{2U};
-    mutable std::mutex m_hardwareMutex{};
-    mutable std::mutex m_softwareMutex{};
-    std::condition_variable m_hardwareCondition{};
-    std::condition_variable m_softwareCondition{};
-    std::deque<WorkItem> m_hardwareQueue{};
-    std::deque<WorkItem> m_highQueue{};
-    std::deque<WorkItem> m_normalQueue{};
-    std::deque<WorkItem> m_lowQueue{};
-    std::vector<double> m_waitSamples{};
-    uint64_t m_executedQuanta{0};
-    std::size_t m_highBudget{4U};
-    std::size_t m_normalBudget{2U};
-    std::size_t m_lowBudget{1U};
-    bool m_agingPromotionUsed{false};
-    uint64_t m_highPickCount{0U};
-    uint64_t m_lowPickCount{0U};
-    std::atomic<bool> m_stopping{false};
+    struct State;
+    std::shared_ptr<State> m_state;
+    std::thread m_audioWorker{};
     std::vector<std::thread> m_hardwareWorkers{};
     std::vector<std::thread> m_softwareWorkers{};
 };

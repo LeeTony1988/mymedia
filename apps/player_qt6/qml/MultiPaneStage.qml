@@ -12,6 +12,7 @@ Item {
     readonly property int rows: Math.ceil(root.count / root.columns)
     readonly property int zoom: root.controller.zoomedPane
     signal openRequested()
+    signal filesDropped(int index, DragEvent drop)
     signal fullscreenRequested()
     signal stageTapped()
     signal pointerMoved()
@@ -52,42 +53,15 @@ Item {
                 root.stageTapped()
             }
 
-            Loader {
-                id: videoLoader
-                active: true
+            VideoItem {
+                objectName: "videoItem"
                 anchors.fill: parent
                 anchors.margins: pane.border.width
-                sourceComponent: VideoItem {
-                    objectName: "videoItem"
-                    visible: pane.dataSource.hasVideo && !pane.statusVisible
-                    Component.onCompleted: root.controller.attachPaneVideoItem(pane.index, this)
-                    Component.onDestruction: root.controller.detachPaneVideoItem(pane.index, this)
-                }
+                visible: pane.dataSource.hasVideo && !pane.statusVisible
+                Component.onCompleted: root.controller.attachPaneVideoItem(pane.index, this)
+                Component.onDestruction: root.controller.detachPaneVideoItem(pane.index, this)
             }
-            Item {
-                id: centerArea
-                anchors.fill: parent
-                anchors.bottomMargin: pane.single || pane.enlarged ? Theme.controlBarHeight : 0
-                anchors.rightMargin: pane.single ? root.drawerInset : 0
-                Loader {
-                    active: pane.single && !pane.statusVisible && !pane.dataSource.hasMedia
-                    anchors.centerIn: parent
-                    sourceComponent: WelcomeCard {
-                        scale: Math.max(0, Math.min(1, (centerArea.width - Theme.space4) / width, centerArea.height / height))
-                        onOpenRequested: root.openRequested()
-                    }
-                }
-                Loader {
-                    active: pane.single && !pane.statusVisible && pane.dataSource.hasAudio && !pane.dataSource.hasVideo
-                    anchors.centerIn: parent
-                    sourceComponent: AudioCard {
-                        scale: Math.max(0, Math.min(1, (centerArea.width - Theme.space4) / width, centerArea.height / height))
-                        title: pane.dataSource.title
-                        playing: pane.dataSource.playing
-                        hudVisible: hud.visible
-                    }
-                }
-            }
+            // Keep background gestures behind interactive card controls.
             Item {
                 anchors.fill: parent
                 TapHandler {
@@ -112,6 +86,30 @@ Item {
                         pane.selectPane()
                         const pt = pane.mapToItem(root, point.position.x, point.position.y)
                         root.contextMenuRequested(pt.x, pt.y)
+                    }
+                }
+            }
+            Item {
+                id: centerArea
+                anchors.fill: parent
+                anchors.bottomMargin: pane.single || pane.enlarged ? Theme.controlBarHeight : 0
+                anchors.rightMargin: pane.single ? root.drawerInset : 0
+                Loader {
+                    active: pane.single && !pane.statusVisible && !pane.dataSource.hasMedia
+                    anchors.centerIn: parent
+                    sourceComponent: WelcomeCard {
+                        scale: Math.max(0, Math.min(1, (centerArea.width - Theme.space4) / width, centerArea.height / height))
+                        onOpenRequested: root.openRequested()
+                    }
+                }
+                Loader {
+                    active: pane.single && !pane.statusVisible && pane.dataSource.hasAudio && !pane.dataSource.hasVideo
+                    anchors.centerIn: parent
+                    sourceComponent: AudioCard {
+                        scale: Math.max(0, Math.min(1, (centerArea.width - Theme.space4) / width, centerArea.height / height))
+                        title: pane.dataSource.title
+                        playing: pane.dataSource.playing
+                        hudVisible: hud.visible
                     }
                 }
             }
@@ -177,8 +175,7 @@ Item {
                 onDropped: function(drop: DragEvent): void {
                     if (drop.hasUrls && drop.urls.length) {
                         pane.selectPane()
-                        if (root.controller.openFilesFromPane(pane.index, drop.urls))
-                            drop.acceptProposedAction()
+                        root.filesDropped(pane.index, drop)
                     }
                 }
             }

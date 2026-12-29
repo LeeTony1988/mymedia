@@ -4,17 +4,18 @@ find_package(GTest CONFIG REQUIRED)
 find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample)
 find_package(SDL2 2.0.18 CONFIG REQUIRED)
 if(MYMEDIA_BUILD_QT6_PLAYER)
-    find_package(Qt6 6.9 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickDialogs2 QuickLayouts ShaderTools Svg)
+    find_package(Qt6 6.9 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickDialogs2 QuickLayouts ShaderTools Svg Test)
 endif()
+
 find_program(MYMEDIA_FFMPEG_EXECUTABLE ffmpeg HINTS "${FFMPEG_ROOT}/bin" REQUIRED)
 
 add_library(mymedia_tests_whitebox OBJECT
     libs/engine/case_media_clock.cpp
-    libs/engine/case_player_control_unit.cpp
     libs/engine/case_demux_decode.cpp
     libs/engine/case_decode_scheduler.cpp
     libs/engine/case_resource_governor.cpp
     integration/case_m0_smoke.cpp)
+target_include_directories(mymedia_tests_whitebox PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(mymedia_tests_whitebox PRIVATE
     mymedia_engine_internal
     mymedia::engine
@@ -57,6 +58,7 @@ if(MYMEDIA_BUILD_QT6_PLAYER)
         apps/player_qt6/case_cli_options.cpp
         apps/player_qt6/case_app_config_store.cpp
         apps/player_qt6/case_i18n_manager.cpp
+        apps/player_qt6/case_local_file_dialog.cpp
         apps/player_qt6/case_playlist_model.cpp
         apps/player_qt6/case_video_geometry.cpp
         apps/player_qt6/case_multi_pane_controller.cpp)
@@ -66,7 +68,8 @@ target_include_directories(mymedia_tests_public PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/libs/backends/audio_sdl/include")
 if(MYMEDIA_BUILD_QT6_PLAYER)
-    target_compile_definitions(mymedia_tests_public PRIVATE MYMEDIA_TEST_QT6=1)
+    target_compile_definitions(mymedia_tests_public PRIVATE MYMEDIA_TEST_QT6=1
+        MYMEDIA_TEST_QML_IMPORT_PATH="${CMAKE_BINARY_DIR}/apps/player_qt6")
     target_include_directories(mymedia_tests_public PRIVATE "${PROJECT_SOURCE_DIR}/apps/player_qt6")
 endif()
 target_link_libraries(mymedia_tests_public PRIVATE
@@ -85,6 +88,7 @@ if(MYMEDIA_BUILD_QT6_PLAYER)
     target_link_libraries(mymedia_tests_public PRIVATE
         mymedia_player_qt6_core
         mymedia_player_qt6_plugin
+        Qt6::Test
         Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::QuickDialogs2 Qt6::QuickLayouts Qt6::ShaderTools Qt6::Svg)
 endif()
 
@@ -100,13 +104,17 @@ set(_test_sources_with_definitions
     integration/case_player_control.cpp)
 list(APPEND _test_sources_with_definitions ${_stage_c_sources})
 if(MYMEDIA_BUILD_QT6_PLAYER)
-    list(APPEND _test_sources_with_definitions apps/player_qt6/case_multi_pane_controller.cpp)
+    list(APPEND _test_sources_with_definitions
+        apps/player_qt6/case_multi_pane_controller.cpp
+        apps/player_qt6/case_local_file_dialog.cpp)
 endif()
 set_source_files_properties(${_test_sources_with_definitions}
     PROPERTIES COMPILE_DEFINITIONS
     "MYMEDIA_FFMPEG_EXECUTABLE=\"${MYMEDIA_FFMPEG_EXECUTABLE}\";MYMEDIA_TEST_TEMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 if(MYMEDIA_BUILD_PROTOCOL)
     set_property(SOURCE libs/engine/case_source_manager.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS MYMEDIA_TEST_PROTOCOL=1)
+    set_property(SOURCE libs/engine/case_live_stream_hub.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS MYMEDIA_TEST_PROTOCOL=1)
     set_source_files_properties(
         libs/protocol/case_protocol_parsers.cpp
@@ -136,6 +144,7 @@ if(WIN32)
         list(APPEND _test_env_mods "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         get_filename_component(_qt6_prefix "${Qt6_DIR}/../../.." ABSOLUTE)
         set(_qt6_plugin_dir "${_qt6_prefix}/plugins")
+        set(_qt6_qml_import_path "${CMAKE_BINARY_DIR}/apps/player_qt6\\;${_qt6_prefix}/qml")
     endif()
     foreach(module IN ITEMS base engine audio_sdl)
         list(APPEND _test_env_mods "PATH=path_list_prepend:$<TARGET_FILE_DIR:mymedia_${module}>")
@@ -173,10 +182,88 @@ add_test(NAME mymedia_tests
 )
 set(_test_environment "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy;QT_QPA_PLATFORM=offscreen")
 if(MYMEDIA_BUILD_QT6_PLAYER)
-    string(APPEND _test_environment ";QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${CMAKE_BINARY_DIR}/apps/player_qt6")
+    string(APPEND _test_environment ";QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${_qt6_qml_import_path}")
 endif()
 set_tests_properties(mymedia_tests PROPERTIES
+    LABELS "fast"
     ENVIRONMENT "${_test_environment}"
     ENVIRONMENT_MODIFICATION "${_test_env_mods}"
     TIMEOUT 240
 )
+
+# Real-window jank coverage is an independent target so the default offscreen
+# regression executable remains deterministic and fast.
+option(MYMEDIA_BUILD_QT6_JANK_TESTS "Build the real Qt Quick presentation jank harness" ON)
+if(MYMEDIA_BUILD_QT6_PLAYER AND MYMEDIA_BUILD_QT6_JANK_TESTS AND WIN32)
+    add_executable(mymedia_qt6_jank_tests
+        apps/player_qt6/case_multivideo_playback_jank.cpp)
+    target_compile_definitions(mymedia_qt6_jank_tests PRIVATE
+        MYMEDIA_FFMPEG_EXECUTABLE="${MYMEDIA_FFMPEG_EXECUTABLE}")
+    target_include_directories(mymedia_qt6_jank_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${PROJECT_SOURCE_DIR}/apps/player_qt6"
+        "${PROJECT_SOURCE_DIR}/libs/engine/src"
+        ${FFMPEG_INCLUDE_DIRS})
+    target_link_libraries(mymedia_qt6_jank_tests PRIVATE
+        mymedia_player_qt6_core
+        mymedia_player_qt6_plugin
+        mymedia::engine
+        mymedia::audio_sdl
+        mymedia::base
+        Qt6::Test
+        Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::QuickDialogs2
+        Qt6::QuickLayouts Qt6::ShaderTools Qt6::Svg
+        GTest::gtest_main)
+    function(mymedia_add_qt6_jank_test name scenario)
+        add_test(NAME mymedia_qt6_jank_${name}
+            COMMAND mymedia_qt6_jank_tests --gtest_filter=MultiVideoPlaybackJank.RedBaseline)
+        set_tests_properties(mymedia_qt6_jank_${name} PROPERTIES
+            LABELS "e2e"
+            RUN_SERIAL TRUE
+            ENVIRONMENT_MODIFICATION "${_test_env_mods}"
+            ENVIRONMENT "MYMEDIA_JANK_SCENARIO=${scenario};QT_QPA_PLATFORM=windows;QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${CMAKE_BINARY_DIR}/apps/player_qt6;SDL_AUDIODRIVER=dummy")
+    endfunction()
+    mymedia_add_qt6_jank_test(4x1080p30 4)
+    mymedia_add_qt6_jank_test(5x1080p30 5)
+    mymedia_add_qt6_jank_test(10bit 10bit)
+    mymedia_add_qt6_jank_test(5x4k30 4k)
+    mymedia_add_qt6_jank_test(force_sw sw)
+    mymedia_add_qt6_jank_test(opengl_readback opengl)
+    mymedia_add_qt6_jank_test(5x1080p60 60fps)
+
+    add_executable(mymedia_qt6_real_3min_tests
+        apps/player_qt6/case_multivideo_real_3min.cpp)
+    target_compile_definitions(mymedia_qt6_real_3min_tests PRIVATE
+        MYMEDIA_FFMPEG_EXECUTABLE="${MYMEDIA_FFMPEG_EXECUTABLE}")
+    target_include_directories(mymedia_qt6_real_3min_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${PROJECT_SOURCE_DIR}/apps/player_qt6"
+        "${PROJECT_SOURCE_DIR}/libs/engine/src"
+        ${FFMPEG_INCLUDE_DIRS})
+    target_link_libraries(mymedia_qt6_real_3min_tests PRIVATE
+        mymedia_player_qt6_core
+        mymedia_player_qt6_plugin
+        mymedia::engine
+        mymedia::audio_sdl
+        mymedia::base
+        Qt6::Test
+        Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::QuickDialogs2
+        Qt6::QuickLayouts Qt6::ShaderTools Qt6::Svg
+        GTest::gtest_main)
+    set(_real_isolation_tests
+        Hevc10BitLoop180s
+        Hevc10BitStopAtEnd135s
+        H2648BitZeroCopyLoop145s
+        Hevc10BitLoopNoMidGrab145s
+        P010GpuVsCpuSwsReferenceAccuracy)
+    foreach(_real_isolation_test IN LISTS _real_isolation_tests)
+        add_test(NAME mymedia_qt6_real_${_real_isolation_test}
+            COMMAND mymedia_qt6_real_3min_tests --gtest_filter=MultiVideoRealIsolation.${_real_isolation_test})
+        set_tests_properties(mymedia_qt6_real_${_real_isolation_test} PROPERTIES
+            LABELS "real"
+            RUN_SERIAL TRUE
+            TIMEOUT 360
+            ENVIRONMENT_MODIFICATION "${_test_env_mods}"
+            ENVIRONMENT "MYMEDIA_REPRO_ARTIFACT_ROOT=${CMAKE_BINARY_DIR}/repro-final-artifacts;QT_QPA_PLATFORM=windows;QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${_qt6_qml_import_path};SDL_AUDIODRIVER=dummy")
+    endforeach()
+endif()

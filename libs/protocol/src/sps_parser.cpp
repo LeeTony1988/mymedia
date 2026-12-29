@@ -247,7 +247,7 @@ bool parseHevcSps(const uint8_t* nalu, std::size_t size, int& width, int& height
     const Bytes bytes{removeEmulation(nalu + 2, size - 2)};
     BitReader bits{bytes};
     uint32_t layers{};
-    if (!bits.skip(4) || !bits.read(3, layers) || layers >= kMaxLayers - 1 || !bits.skip(1 + kProfileBits + kLevelBits))
+    if (!bits.skip(4) || !bits.read(3, layers) || layers >= kMaxLayers || !bits.skip(1 + kProfileBits + kLevelBits))
         return false;
     std::array<bool, kMaxLayers> profile{}, level{};
     for (unsigned i{}; i < layers; ++i)

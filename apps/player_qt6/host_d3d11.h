@@ -3,6 +3,7 @@
 
 #include <QString>
 #include <memory>
+#include <cstdint>
 
 class QQuickWindow;
 
@@ -17,8 +18,7 @@ public:
     bool initialize();
     void shutdown() noexcept;
     bool isValid() const noexcept;
-    void* device() const noexcept;
-    void* context() const noexcept;
+    uint64_t adapterLuid() const noexcept;
     QString adapterName() const;
     bool configureWindow(QQuickWindow* window);
 

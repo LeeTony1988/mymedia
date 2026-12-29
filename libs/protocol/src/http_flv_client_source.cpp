@@ -64,7 +64,8 @@ public:
                 {
                     m_state = State::Raw;
                     const View length{headerValue(line, "content-length")};
-                    if (!length.empty() && !parseInteger(length, m_remaining))
+                    m_closeDelimited = length.empty();
+                    if (!m_closeDelimited && !parseInteger(length, m_remaining))
                         return invalid("Invalid HTTP content length");
                     if (!m_remaining)
                         return eof();
@@ -89,6 +90,11 @@ public:
         return {};
     }
 
+    bool transportEofIsEndOfStream() const noexcept override
+    {
+        return m_state == State::Raw && m_closeDelimited;
+    }
+
 private:
     static Status eof()
     {
@@ -103,6 +109,7 @@ private:
         BodyEnd
     };
     State m_state{State::Headers};
+    bool m_closeDelimited{};
     std::string m_line{};
     std::size_t m_remaining{std::numeric_limits<std::size_t>::max()};
     FlvStreamParser m_flv;

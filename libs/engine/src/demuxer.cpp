@@ -101,9 +101,8 @@ Status Demuxer::open(const std::string& url, const DemuxerOpenOptions& options)
     if (ctx->start_time != AV_NOPTS_VALUE)
         info.startSec = ctx->start_time / double(AV_TIME_BASE);
 
-    constexpr int kAutoSelectStream{-1};
-    const int video{av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, kAutoSelectStream, kAutoSelectStream, nullptr, 0)};
-    const int audio{av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, kAutoSelectStream, video >= 0 ? video : kAutoSelectStream, nullptr, 0)};
+    const int video{av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, kDefaultStreamIndex, kDefaultStreamIndex, nullptr, 0)};
+    const int audio{av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, kDefaultStreamIndex, video >= 0 ? video : kDefaultStreamIndex, nullptr, 0)};
     if (video >= 0)
     {
         AVStream* stream{ctx->streams[video]};

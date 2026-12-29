@@ -12,6 +12,12 @@ AudioDecoder::~AudioDecoder()
     close();
 }
 
+void AudioDecoder::setFallbackPts(double pts) noexcept
+{
+    if (!isValidPts(m_nextPts) && isValidPts(pts))
+        m_nextPts = pts;
+}
+
 void AudioDecoder::flush()
 {
     m_codec.flush();
@@ -113,6 +119,8 @@ Status AudioDecoder::resample(const AVFrame* frame, AudioFrame& out)
 
     out.spec = m_target;
     out.sampleCount = count;
+    if (!isValidPts(m_nextPts))
+        m_nextPts = 0.0;
     out.ptsSec = m_nextPts;
     m_nextPts += count / double(m_target.sampleRate);
     return Status::Ok();

@@ -2,12 +2,13 @@
 #define MYMEDIA_TESTS_APPS_PLAYER_QT6_QT_TEST_HELPER_H
 #include <QCoreApplication>
 #include <QGuiApplication>
+#include <QDir>
 #include <memory>
 #include "system_fonts.h"
 
 namespace
 {
-constexpr int kGuiApplicationArgumentCount{1};
+inline constexpr int kGuiApplicationArgumentCount{1};
 }
 
 inline QGuiApplication* ensureGuiApplication()
@@ -21,6 +22,12 @@ inline QGuiApplication* ensureGuiApplication()
             qputenv("QT_QUICK_BACKEND", QByteArray{"rhi"});
             qputenv("QSG_RHI_BACKEND", QByteArray{"null"});
         }
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        QByteArray imports{MYMEDIA_TEST_QML_IMPORT_PATH};
+        const QByteArray existing{qgetenv("QML2_IMPORT_PATH")};
+        if (!existing.isEmpty())
+            imports += QDir::listSeparator().toLatin1() + existing;
+        qputenv("QML2_IMPORT_PATH", imports);
         SystemFonts::preparePlatform();
         static int argc{kGuiApplicationArgumentCount};
         static char appName[]{"mymedia_tests"};

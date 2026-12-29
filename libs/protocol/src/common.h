@@ -30,6 +30,7 @@ inline constexpr unsigned kHevcTypeMask{0x3f};
 inline constexpr std::array<uint8_t, 4> kStartCode{0, 0, 0, 1};
 inline constexpr std::array<int, 13> kSampleRates{96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
 inline constexpr std::array<int, 8> kChannelCounts{0, 1, 2, 3, 4, 5, 6, 8};
+inline constexpr unsigned kMaxAudioChannels{8};
 
 inline Status invalid(const char* message)
 {
@@ -47,6 +48,13 @@ inline std::string lower(View s)
         if (c >= 'A' && c <= 'Z')
             c += 'a' - 'A';
     return result;
+}
+
+inline bool validControlField(View value)
+{
+    return !value.empty() && std::none_of(value.begin(), value.end(), [](unsigned char ch) {
+        return ch <= ' ' || ch == 0x7f || ch == '\\';
+    });
 }
 
 inline View trim(View s)
@@ -125,7 +133,8 @@ inline bool configureAac(engine::AudioStreamInfo& info, Bytes asc)
         return false;
     const unsigned rate{(read16(asc.data()) >> 7) & 0x0fU};
     const unsigned channels{(asc[1] >> 3) & 0x0fU};
-    if (rate >= kSampleRates.size() || channels >= kChannelCounts.size())
+    if (rate >= kSampleRates.size() || channels == 0U || channels >= kChannelCounts.size()
+        || kChannelCounts[channels] > kMaxAudioChannels)
         return false;
     info = {kAudioIndex, kSampleRates[rate], kChannelCounts[channels], "aac", std::move(asc)};
     return true;

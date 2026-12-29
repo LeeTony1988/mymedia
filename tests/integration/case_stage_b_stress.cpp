@@ -67,12 +67,13 @@ TEST(StageBStressTest, SixteenRoutesHwBudgetAndAudioRouterSteadyStress)
     ASSERT_NO_FATAL_FAILURE(audio.initialize());
     mymedia::audio_sdl::SdlAudioDevice device{};
     HostD3D11Device host{};
-    ASSERT_TRUE(host.initialize());
+    if (!host.initialize())
+        GTEST_SKIP() << "D3D11 device unavailable";
     EngineRuntimeConfig config{};
     config.maxHwDecodeSessions = kHardwareBudget;
     config.hwDecodePreference = HwDecodePreference::Auto;
     EngineRuntime runtime{config};
-    runtime.configureHostD3D11Device(host.device(), host.context());
+    runtime.configureDecodeAdapterLuid(host.adapterLuid());
     ASSERT_TRUE(runtime.attachAudioDevice(&device).ok());
     AudioRouter& router{*runtime.audioRouter()};
     router.setMixMode(AudioMixMode::FocusOnly);

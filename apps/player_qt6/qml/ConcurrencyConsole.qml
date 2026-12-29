@@ -7,6 +7,7 @@ import MyMedia.Player
 Popup {
     id: panel
     required property MultiPaneController controller
+    readonly property bool containsFocus: panel.contentItem.activeFocus
     readonly property PaneObject current: panel.controller.focusedPaneObject
     readonly property real hostWidth: panel.parent ? panel.parent.width : Theme.minimumWindowWidth
     readonly property real hostHeight: panel.parent ? panel.parent.height : Theme.minimumWindowHeight
@@ -45,7 +46,7 @@ Popup {
         horizontalPadding: Theme.space2
     }
 
-    contentItem: Item {
+    contentItem: FocusScope {
         RowLayout {
             id: header
             width: parent.width
@@ -131,8 +132,16 @@ Popup {
                 }
                 RowLayout {
                     Layout.fillWidth: true
-                    Action { text: qsTr("Open files in order"); onClicked: panel.filesRequested(false) }
-                    Action { text: qsTr("Fill with one file"); onClicked: panel.filesRequested(true) }
+                    Action {
+                        objectName: "btnOpenInOrder"
+                        text: qsTr("Open files in order")
+                        onClicked: panel.filesRequested(false)
+                    }
+                    Action {
+                        objectName: "btnFillWithFile"
+                        text: qsTr("Fill with one file")
+                        onClicked: panel.filesRequested(true)
+                    }
                 }
                 CinemaMenuSeparator { Layout.fillWidth: true }
                 Caption { text: qsTr("Batch controls") }
@@ -177,20 +186,21 @@ Popup {
                     Caption { text: qsTr("Gain %1%").arg(Math.round(panel.current.gain * Theme.percentage)) }
                     CinemaSlider {
                         id: gain
+                        objectName: "consoleGain"
                         Layout.fillWidth: true
                         Accessible.name: qsTr("Gain")
-                        from: 0
-                        to: Theme.maxConsoleGain
+                        from: panel.controller.minimumGain
+                        to: panel.controller.maximumGain
                         value: panel.current.gain
                         onMoved: panel.controller.setPaneGain(panel.controller.focusPane, gain.value)
                     }
                 }
                 SegmentBar {
                     Layout.fillWidth: true
-                    labels: ["Protocol (Asio)", "FFmpeg"]
-                    selectedIndex: panel.controller.streamBackend === "protocol" ? 0 : 1
+                    labels: [qsTr("Protocol"), qsTr("FFmpeg")]
+                    selectedIndex: panel.controller.streamBackend === panel.controller.protocolKey ? 0 : 1
                     disabledIndex: panel.controller.protocolBackendAvailable ? -1 : 0
-                    onChosen: function(index: int): void { panel.controller.streamBackend = index === 0 ? "protocol" : "ffmpeg" }
+                    onChosen: function(index: int): void { panel.controller.streamBackend = index === 0 ? panel.controller.protocolKey : panel.controller.ffmpegKey }
                 }
                 CinemaMenuSeparator { Layout.fillWidth: true }
                 Caption { text: qsTr("Decode and degradation policy") }

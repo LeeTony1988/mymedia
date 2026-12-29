@@ -41,7 +41,7 @@ TEST(AppConfigStoreTest, HandlesMissingCorruptAndOutOfRangeData)
     AppConfigStore missing{directory};
     const AppConfig defaults{missing.load()};
     EXPECT_TRUE(defaults.fontFamily.isEmpty());
-    EXPECT_EQ(defaults.volume, AppConfig::kMaxVolume);
+    EXPECT_EQ(defaults.volume, AppConfig::kDefaultVolume);
     EXPECT_EQ(defaults.windowSize, AppConfig::kDefaultWindowSize);
 
     ASSERT_TRUE(QDir{}.mkpath(directory));
@@ -50,7 +50,7 @@ TEST(AppConfigStoreTest, HandlesMissingCorruptAndOutOfRangeData)
     ASSERT_EQ(corrupt.write("{broken"), qsizetype{7});
     corrupt.close();
     const AppConfig recovered{missing.load()};
-    EXPECT_EQ(recovered.volume, AppConfig::kMaxVolume);
+    EXPECT_EQ(recovered.volume, AppConfig::kDefaultVolume);
     EXPECT_EQ(recovered.loopMode, AppConfig::kMinLoopMode);
 
     QFile valid{missing.filePath()};

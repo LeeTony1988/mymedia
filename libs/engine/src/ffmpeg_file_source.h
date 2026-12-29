@@ -3,6 +3,8 @@
 
 #include <mymedia/engine/media_source.h>
 #include <atomic>
+#include <condition_variable>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,7 +37,24 @@ public:
     void cancel() noexcept override;
 
 private:
+    struct PendingSeek
+    {
+        double m_target{};
+        StreamEpoch m_epoch{};
+    };
+    base::Status readBatch(std::size_t maxPackets, StreamEpoch epoch, bool& reachedEof);
+    base::Status finishIo(base::Status status, bool& reachedEof);
+    IMediaPacketSink* beginCallback(StreamEpoch epoch);
+    void endCallback();
+
     mutable std::mutex m_mutex{};
+    std::condition_variable m_idle{};
+    std::thread::id m_callbackThread{};
+    bool m_ioActive{};
+    std::optional<PendingSeek> m_pendingSeek{};
+    AVFormatContextPtr m_snapshot{};
+    const AVStream* m_videoStream{};
+    const AVStream* m_audioStream{};
     Demuxer m_demuxer{};
     std::optional<MediaPacket> m_pendingPacket{};
     IMediaPacketSink* m_sink{nullptr};
@@ -45,6 +64,7 @@ private:
     std::shared_ptr<std::atomic<bool>> m_cancelFlag{};
     std::mutex m_cancelMutex{};
     bool m_live{};
+    bool m_seekable{};
     MediaInfo m_info{};
 };
 } // namespace mymedia::engine

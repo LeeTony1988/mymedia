@@ -17,6 +17,7 @@ layout(binding = 3) uniform sampler2D texV;
 
 void main()
 {
+    // The per-frame rows already include the range scale and black/chroma offsets.
     vec4 yuv = vec4(texture(texY, uv).r, texture(texU, uv).r, texture(texV, uv).r, 1.0);
     vec3 rgb = vec3(dot(colorRow0, yuv), dot(colorRow1, yuv), dot(colorRow2, yuv));
     fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);

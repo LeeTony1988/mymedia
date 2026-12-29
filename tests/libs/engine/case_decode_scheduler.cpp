@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -22,6 +23,7 @@ using mymedia::engine::DecodeStrand;
 using mymedia::engine::DecodeStrandState;
 using Clock = std::chrono::steady_clock;
 
+constexpr std::size_t kSingleWorker{1U};
 constexpr std::size_t kHardwareWorkerCount{2U};
 constexpr std::size_t kSoftwareWorkerCount{2U};
 constexpr std::size_t kHardwareQuantaCount{10U};
@@ -89,9 +91,37 @@ struct PriorityProbe
     std::shared_ptr<DecodeStrand> m_strand{};
 };
 
+TEST(DecodeSchedulerTest, AudioProgressesWhileHardwareQueueIsBlockedAndWaitIsSampled)
+{
+    std::promise<void> started{};
+    std::promise<void> resume{};
+    std::promise<DecodeDomain> audioDone{};
+    std::promise<void> hwDone{};
+    auto blocker{std::make_shared<DecodeStrand>([&] {
+        started.set_value();
+        resume.get_future().wait_for(kCloseWaitTimeout);
+    })};
+    auto hw{std::make_shared<DecodeStrand>([&] { hwDone.set_value(); })};
+    auto audio{std::make_shared<DecodeStrand>([&] { audioDone.set_value(DecodeScheduler::currentDomain()); })};
+    DecodeScheduler scheduler{kSingleWorker, kSoftwareWorkerCount};
+    ASSERT_TRUE(blocker->notifyWorkAvailable(scheduler, DecodeDomain::HardwareSubmit, DecodePriority::High));
+    ASSERT_EQ(started.get_future().wait_for(kStartWaitTimeout), std::future_status::ready);
+    ASSERT_TRUE(hw->notifyWorkAvailable(scheduler, DecodeDomain::HardwareSubmit, DecodePriority::High));
+    ASSERT_TRUE(audio->notifyWorkAvailable(scheduler, DecodeDomain::Audio, DecodePriority::High));
+    std::future<DecodeDomain> ran{audioDone.get_future()};
+    ASSERT_EQ(ran.wait_for(kSoftwareQuantumDuration), std::future_status::ready);
+    EXPECT_EQ(ran.get(), DecodeDomain::Audio);
+    std::this_thread::sleep_for(kInFlightQuantumDuration);
+    resume.set_value();
+    ASSERT_EQ(hwDone.get_future().wait_for(kCompletionWaitTimeout), std::future_status::ready);
+    EXPECT_GE(scheduler.hwQueueWaitP95Ms(), kCloseWaitMinimum.count());
+    const Clock::time_point nextSample{Clock::now()};
+    EXPECT_DOUBLE_EQ(scheduler.stats(nextSample).hwQueueWaitP95Ms, 0.0);
+    EXPECT_GE(scheduler.hwQueueWaitP95Ms(), kCloseWaitMinimum.count());
+}
+
 TEST(DecodeSchedulerTest, HardwareAndSoftwareDomainsArePhysicallyIsolated)
 {
-    DecodeScheduler scheduler{kHardwareWorkerCount, kSoftwareWorkerCount};
     std::mutex mutex{};
     std::condition_variable condition{};
 
@@ -99,6 +129,7 @@ TEST(DecodeSchedulerTest, HardwareAndSoftwareDomainsArePhysicallyIsolated)
     std::atomic<int> softwareFinished{0};
     std::atomic<int> hardwareFinished{0};
     std::vector<std::shared_ptr<DecodeStrand>> softwareStrands{};
+    DecodeScheduler scheduler{kHardwareWorkerCount, kSoftwareWorkerCount};
     softwareStrands.reserve(2U);
     for (std::size_t index{0}; index < 2U; ++index)
     {
@@ -109,7 +140,14 @@ TEST(DecodeSchedulerTest, HardwareAndSoftwareDomainsArePhysicallyIsolated)
                 std::lock_guard lock{mutex};
                 condition.notify_all();
             }
-            std::this_thread::sleep_for(kSoftwareQuantumDuration);
+            // Windows timer granularity can expire a single sleep early.
+            // Occupy the software workers for the full measured interval.
+            const Clock::time_point deadline{Clock::now() + kSoftwareQuantumDuration};
+            {
+                std::unique_lock lock{mutex};
+                while (Clock::now() < deadline)
+                    condition.wait_until(lock, deadline);
+            }
             softwareFinished.fetch_add(1, std::memory_order_acq_rel);
             {
                 std::lock_guard lock{mutex};
@@ -118,6 +156,7 @@ TEST(DecodeSchedulerTest, HardwareAndSoftwareDomainsArePhysicallyIsolated)
         });
         softwareStrands.push_back(strand);
     }
+    const Clock::time_point softwareStart{Clock::now()};
     for (const auto& strand : softwareStrands)
         ASSERT_TRUE(strand->notifyWorkAvailable(scheduler, DecodeDomain::SoftwareCompute, DecodePriority::Normal));
     ASSERT_TRUE(waitFor(mutex, condition, kStartWaitTimeout, [&] { return softwareStarted.load() == 2; }));
@@ -146,18 +185,18 @@ TEST(DecodeSchedulerTest, HardwareAndSoftwareDomainsArePhysicallyIsolated)
     EXPECT_EQ(softwareFinished.load(), 0) << "Hardware domain must finish long before software quanta complete";
 
     ASSERT_TRUE(waitFor(mutex, condition, kCompletionWaitTimeout, [&] { return softwareFinished.load() == 2; }));
-    EXPECT_GT(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - hardwareStart).count(), kSoftwareQuantumDuration.count());
+    EXPECT_GE(Clock::now() - softwareStart, kSoftwareQuantumDuration);
 }
 
 TEST(DecodeSchedulerTest, DecodeStrandGuaranteesStrictSerializationAndDeduplication)
 {
-    DecodeScheduler scheduler{kHardwareWorkerCount, kSoftwareWorkerCount};
     std::mutex mutex{};
     std::condition_variable condition{};
     std::atomic<int> pending{0};
     std::atomic<int> processed{0};
     std::atomic<int> active{0};
     std::atomic<int> peakActive{0};
+    DecodeScheduler scheduler{kHardwareWorkerCount, kSoftwareWorkerCount};
     auto strand{std::make_shared<DecodeStrand>()};
     const std::weak_ptr<DecodeStrand> weakStrand{strand};
     strand->setQuantum([&, weakStrand] {
@@ -223,12 +262,12 @@ TEST(DecodeSchedulerTest, DecodeStrandGuaranteesStrictSerializationAndDeduplicat
 
 TEST(DecodeSchedulerTest, WeightedPriorityQuotaAndAgingPreventStarvation)
 {
-    DecodeScheduler scheduler{1U, kSoftwareWorkerCount};
     std::atomic<bool> stop{false};
     std::vector<std::shared_ptr<PriorityProbe>> probes{};
+    DecodeScheduler scheduler{kSingleWorker, kSoftwareWorkerCount};
     probes.reserve(kHighPriorityStrands + kNormalPriorityStrands + kLowPriorityStrands);
 
-    const auto addProbes = [&](std::size_t count, DecodePriority priority) {
+    const auto addProbes{[&](std::size_t count, DecodePriority priority) {
         for (std::size_t index{0}; index < count; ++index)
         {
             auto probe{std::make_shared<PriorityProbe>()};
@@ -260,7 +299,7 @@ TEST(DecodeSchedulerTest, WeightedPriorityQuotaAndAgingPreventStarvation)
             });
             probes.push_back(probe);
         }
-    };
+    }};
 
     addProbes(kHighPriorityStrands, DecodePriority::High);
     addProbes(kNormalPriorityStrands, DecodePriority::Normal);
@@ -309,9 +348,49 @@ TEST(DecodeSchedulerTest, WeightedPriorityQuotaAndAgingPreventStarvation)
     EXPECT_GT(stats.swQueueWaitP95Ms, 0.0);
 }
 
+TEST(DecodeSchedulerTest, WorkerCanShutDownOwnScheduler)
+{
+    std::promise<void> returned{};
+    DecodeScheduler scheduler{kHardwareWorkerCount, kSoftwareWorkerCount};
+    auto strand{std::make_shared<DecodeStrand>([&] {
+        scheduler.shutdown();
+        returned.set_value();
+    })};
+    ASSERT_TRUE(strand->notifyControlWorkAvailable(scheduler, DecodeDomain::SoftwareCompute));
+    EXPECT_EQ(returned.get_future().wait_for(kCompletionWaitTimeout), std::future_status::ready);
+    strand->close();
+    EXPECT_FALSE(scheduler.enqueue(strand, DecodeDomain::SoftwareCompute, DecodePriority::Normal));
+}
+
+TEST(DecodeSchedulerTest, CrossWorkerCloseWaitsForTargetQuantum)
+{
+    std::promise<void> entered{};
+    std::promise<void> release{};
+    std::promise<void> closing{};
+    std::promise<void> finished{};
+    std::future<void> done{finished.get_future()};
+    DecodeScheduler scheduler{kHardwareWorkerCount, kSoftwareWorkerCount};
+    auto target{std::make_shared<DecodeStrand>([&] {
+        entered.set_value();
+        release.get_future().wait_for(kCloseWaitTimeout);
+    })};
+    auto closer{std::make_shared<DecodeStrand>([&, target] {
+        closing.set_value();
+        target->close();
+        finished.set_value();
+    })};
+    ASSERT_TRUE(target->notifyControlWorkAvailable(scheduler, DecodeDomain::SoftwareCompute));
+    ASSERT_EQ(entered.get_future().wait_for(kStartWaitTimeout), std::future_status::ready);
+    ASSERT_TRUE(closer->notifyControlWorkAvailable(scheduler, DecodeDomain::SoftwareCompute));
+    ASSERT_EQ(closing.get_future().wait_for(kStartWaitTimeout), std::future_status::ready);
+    EXPECT_EQ(done.wait_for(kCloseWaitMinimum), std::future_status::timeout);
+    release.set_value();
+    EXPECT_EQ(done.wait_for(kCloseWaitTimeout), std::future_status::ready);
+    closer->close();
+}
+
 TEST(DecodeSchedulerTest, CloseWaitsForInFlightQuantumSafelyWithoutDeadlock)
 {
-    DecodeScheduler scheduler{1U, kSoftwareWorkerCount};
     std::mutex mutex{};
     std::condition_variable condition{};
     std::atomic<int> executions{0};
@@ -320,6 +399,7 @@ TEST(DecodeSchedulerTest, CloseWaitsForInFlightQuantumSafelyWithoutDeadlock)
     int64_t quantumFinishedUs{0};
     int64_t closeStartedUs{0};
     int64_t closeReturnedUs{0};
+    DecodeScheduler scheduler{kSingleWorker, kSoftwareWorkerCount};
 
     auto strand{std::make_shared<DecodeStrand>()};
     const std::weak_ptr<DecodeStrand> weakStrand{strand};

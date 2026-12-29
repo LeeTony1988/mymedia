@@ -15,7 +15,6 @@ EpochFenceTest.*
 MultiStreamHeadlessTest.*
 PlayerTest.*
 PlayerControlTest.*
-PlayerControlUnitTest.*
 SdlAudioOutputTest.*
 CliOptionsTest.*
 AppConfigStoreTest.*
@@ -23,8 +22,10 @@ I18nManagerTest.*
 PlaylistModelTest.*
 VideoGeometryTest.*
 HwDecodeBudgetTest.*
+D3D11SharedFrameRingTest.*
 AudioRouterTest.*
 MultiPaneControllerTest.*
+LocalFileDialogTest.*
 StageBStressTest.*
 LiveStreamHubTest.*
 StreamRecorderTest.*

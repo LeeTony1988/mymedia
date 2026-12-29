@@ -10,17 +10,47 @@ QString PaneObject::stateName() const
 {
     return m_stateName;
 }
+QString PaneObject::displayState() const
+{
+    if (m_stateName == PlayerKeys::kIdle)
+        return tr("Idle");
+    if (opening())
+        return tr("Opening");
+    if (playing())
+        return tr("Playing");
+    if (paused())
+        return tr("Paused");
+    if (m_stateName == PlayerKeys::kStopped)
+        return tr("Stopped");
+    if (m_stateName == PlayerKeys::kEndOfFile)
+        return tr("End of file");
+    if (m_stateName == PlayerKeys::kError)
+        return tr("Error");
+    return m_stateName;
+}
+
+QString PaneObject::displayTier() const
+{
+    if (m_decodeTierName == PlayerKeys::kDropNonRef)
+        return tr("Drop non-reference frames");
+    if (m_decodeTierName == PlayerKeys::kKeyFrameOnly)
+        return tr("Keyframes only");
+    if (m_decodeTierName == PlayerKeys::kSuspended)
+        return tr("Suspended");
+    return tr("Full");
+}
+
 bool PaneObject::opening() const noexcept
 {
     return m_opening;
 }
 bool PaneObject::playing() const noexcept
 {
-    return m_stateName == QStringLiteral("Playing");
+    return m_stateName == PlayerKeys::kPlaying;
 }
 bool PaneObject::paused() const noexcept
 {
-    return m_stateName == QStringLiteral("Paused");
+    return m_stateName == PlayerKeys::kPaused;
 }
 bool PaneObject::hasError() const noexcept
 {
@@ -133,7 +163,7 @@ void PaneObject::setError(const QString& message)
 {
     m_hasError = true;
     m_errorMessage = message;
-    m_stateName = QStringLiteral("Error");
+    m_stateName = PlayerKeys::kError;
     m_opening = false;
     emit stateChanged();
 }

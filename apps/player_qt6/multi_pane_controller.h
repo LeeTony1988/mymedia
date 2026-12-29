@@ -18,6 +18,8 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include "app_config_store.h"
 #include "pane_object.h"
 #include "playlist_model.h"
@@ -59,6 +61,10 @@ class MultiPaneController : public QObject
     Q_PROPERTY(double volume READ volume WRITE setFocusedVolume NOTIFY focusedPaneChanged)
     Q_PROPERTY(bool solo READ solo NOTIFY focusedPaneChanged)
     Q_PROPERTY(QString streamBackend READ streamBackend WRITE setStreamBackend NOTIFY streamBackendChanged)
+    Q_PROPERTY(double minimumGain READ minimumGain CONSTANT)
+    Q_PROPERTY(double maximumGain READ maximumGain CONSTANT)
+    Q_PROPERTY(QString protocolKey READ protocolKey CONSTANT)
+    Q_PROPERTY(QString ffmpegKey READ ffmpegKey CONSTANT)
     Q_PROPERTY(bool protocolBackendAvailable READ protocolBackendAvailable CONSTANT)
     Q_PROPERTY(int loopMode READ loopMode WRITE setLoopMode NOTIFY loopModeChanged)
     Q_PROPERTY(QStringList recentUrls READ recentUrls NOTIFY recentUrlsChanged)
@@ -82,7 +88,11 @@ public:
     static constexpr int kMetricsRefreshIntervalMs{250};
     static constexpr int kSeekPreviewThrottleMs{50};
     static constexpr int kRecentUrlsMaxCount{12};
-    static constexpr double kMaxTrackGain{4.0};
+    static constexpr double kMaxTrackGain{AppConfig::kMaxVolume};
+    double minimumGain() const noexcept { return AppConfig::kMinVolume; }
+    double maximumGain() const noexcept { return kMaxTrackGain; }
+    QString protocolKey() const { return PlayerKeys::kProtocol; }
+    QString ffmpegKey() const { return PlayerKeys::kFfmpeg; }
     explicit MultiPaneController(AppConfigStore* store = nullptr, I18nManager* i18n = nullptr, HostD3D11Device* host = nullptr, bool autoExit = false, QObject* parent = nullptr);
     explicit MultiPaneController(HostD3D11Device* host, QObject* parent = nullptr);
     ~MultiPaneController() override;
@@ -94,6 +104,9 @@ public:
     int audioMixMode() const noexcept;
     Q_INVOKABLE void setAudioMixMode(int mode);
     int runtimeActiveSessions() const;
+    uint32_t outstandingLeases() const;
+    std::optional<mymedia::engine::PlaybackSessionStats> paneSessionStats(int index) const;
+    std::optional<mymedia::engine::HwDecodeTelemetry> paneHardwareTelemetry(int index) const;
     int runtimeVisibleSessions() const;
     int runtimeHwSessions() const;
     int runtimeDegradedSessions() const;
@@ -201,10 +214,15 @@ signals:
 
 private:
     struct PaneObserver;
+    std::shared_ptr<mymedia::engine::PlaybackSession> sessionSnapshot(int index) const;
+    mutable std::mutex m_sessionMutex{};
     struct Pane
     {
         std::shared_ptr<mymedia::engine::PlaybackSession> m_session{};
         QPointer<VideoItem> m_item{};
+        VideoItem::PausedFrame m_pausedFrame{};
+        VideoItem::PendingCapture m_pendingCapture{};
+        bool m_waitForLanding{};
         QMetaObject::Connection m_detachConnection{};
         mymedia::engine::SourceCapabilities m_capabilities{};
         mymedia::engine::MediaInfo m_info{};
@@ -215,9 +233,10 @@ private:
         double m_renderFps{};
         bool m_visible{false};
         bool m_paused{false};
+        bool m_pauseRequested{false};
         bool m_muted{false};
         bool m_solo{false};
-        float m_gain{1.0F};
+        float m_gain{AppConfig::kDefaultVolume};
         mymedia::engine::AudioTrackId m_audioTrack{mymedia::engine::kInvalidAudioTrackId};
         PaneObject* m_object{};
         QString m_path{};
@@ -225,10 +244,15 @@ private:
         std::shared_ptr<std::atomic<bool>> m_cancelFlag{};
         std::shared_ptr<PaneObserver> m_observer{};
         uint64_t m_sessionGeneration{};
+        std::optional<mymedia::engine::StreamEpoch> m_replayPending{};
         int m_hwPreference{};
         int m_decodeTierPolicy{};
     };
     void refreshMetrics();
+    void sampleRuntimeStats();
+    void updateScheduling(int index);
+    void savePausedFrame(Pane& pane);
+    void restorePausedFrame(Pane& pane);
     void refreshOsd();
     bool refreshMedia(Pane& pane);
     void releasePane(int index, bool stopped);
@@ -237,11 +261,12 @@ private:
     void syncAudioTracks();
     std::unique_ptr<mymedia::engine::EngineRuntime> m_runtime{};
     std::unique_ptr<mymedia::audio_sdl::SdlAudioDevice> m_audioDevice{};
-    std::unique_ptr<VsyncScheduler> m_scheduler{};
+    mymedia::engine::EngineRuntimeStats m_runtimeStats{};
+    mymedia::engine::AudioRouterStats m_audioStats{};
+    VsyncScheduler* m_scheduler{};
     void queuePaneEvent(int index, uint64_t generation, const mymedia::engine::PlayerEvent& event) noexcept;
     void finishAsyncOpen(int index, uint64_t requestId, const mymedia::base::Status& status, std::shared_ptr<mymedia::engine::IMediaSource> source);
     std::array<Pane, kMaxMultiPanes> m_panes{};
-    std::array<std::unique_ptr<PaneObject>, kMaxMultiPanes> m_paneObjects{};
     int m_layoutCount{1};
     int m_focusPane{0};
     int m_zoomedPane{-1};
@@ -258,9 +283,9 @@ private:
     bool m_autoExit{false};
     bool m_protocolAvailable{false};
 #if MYMEDIA_HAS_PROTOCOL
-    QString m_streamBackend{QStringLiteral("protocol")};
+    QString m_streamBackend{PlayerKeys::kProtocol};
 #else
-    QString m_streamBackend{QStringLiteral("ffmpeg")};
+    QString m_streamBackend{PlayerKeys::kFfmpeg};
 #endif
     int m_loopMode{};
     QStringList m_recentUrls{};
@@ -269,7 +294,7 @@ private:
     int m_windowWidth{AppConfig::kDefaultWindowSize.width()};
     int m_windowHeight{AppConfig::kDefaultWindowSize.height()};
     QString m_fontFamily{};
-    std::unique_ptr<PlaylistModel> m_playlistModel{};
+    PlaylistModel* m_playlistModel{};
     QElapsedTimer m_seekPreviewClock{};
     int m_dragPane{-1};
 };

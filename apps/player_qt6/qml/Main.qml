@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Window
-import QtQuick.Dialogs
 import MyMedia.Player
 
 Window {
@@ -10,14 +9,16 @@ Window {
     required property I18nManager i18n
     property bool streamOpen: false
     property bool consoleOpen: false
-    property bool fillFromFile: false
     readonly property bool textEditing: drawer.editing || root.activeFocusItem instanceof TextInput
                                         || root.activeFocusItem instanceof TextEdit
     readonly property bool fullscreen: root.visibility === Window.FullScreen
     readonly property bool popupActive: root.contextOpen || root.toolsOpen || root.shortcutsOpen
                                         || root.fontSettingsOpen || root.streamOpen
-    readonly property bool playbackKeys: !root.textEditing && !root.popupActive && !files.visible
-    readonly property bool stageKeys: root.playbackKeys && !bar.activeFocus && !drawer.activeFocus
+    property ConcurrencyConsole consoleInstance: null
+    readonly property bool consoleFocused: root.consoleOpen && root.consoleInstance !== null
+                                           && root.consoleInstance.containsFocus
+    readonly property bool playbackKeys: !root.consoleFocused && !root.textEditing && !root.popupActive && !files.visible
+    readonly property bool stageKeys: root.playbackKeys && !titleBar.activeFocus && !bar.activeFocus && !drawer.activeFocus
     property bool contextOpen: false
     property point contextPoint
     property bool restoreMaximized: false
@@ -112,7 +113,7 @@ Window {
         layoutCount: root.controller.layoutCount
         toolsOpen: root.toolsOpen
         onPointerMoved: root.revealControls()
-        onOpenRequested: files.open()
+        onOpenRequested: files.choose(LocalFileDialog.FromPane)
         onToolsRequested: function(rightEdge: real): void {
             root.toolsRight = rightEdge
             root.toolsOpen = !root.toolsOpen
@@ -133,7 +134,11 @@ Window {
                 root.revealControls()
             event.accepted = false
         }
-        onOpenRequested: files.open()
+        onOpenRequested: files.choose(LocalFileDialog.FromPane)
+        onFilesDropped: function(index: int, drop: DragEvent): void {
+            if (files.openFromPane(index, drop.urls))
+                drop.acceptProposedAction()
+        }
         onFullscreenRequested: root.toggleFullscreen()
         onPointerMoved: root.revealControls()
         onStageTapped: root.drawerOpen = false
@@ -151,7 +156,7 @@ Window {
         fullscreen: root.fullscreen
         controlsVisible: root.controlsVisible
         drawerOpen: root.drawerOpen
-        onOpenRequested: files.open()
+        onOpenRequested: files.choose(LocalFileDialog.FromPane)
         onPlaylistRequested: root.drawerOpen = !root.drawerOpen
         onFullscreenRequested: root.toggleFullscreen()
     }
@@ -164,6 +169,8 @@ Window {
         controller: root.controller
         drawerOpen: root.drawerOpen
         onCloseRequested: root.drawerOpen = false
+        onAddFilesRequested: files.choose(LocalFileDialog.Playlist)
+        onAddPathRequested: function(path: string): void { files.addPaths([path]) }
     }
     ResizeHandles { anchors.fill: parent }
 
@@ -179,7 +186,7 @@ Window {
             drawerOpen: root.drawerOpen
             Component.onCompleted: contextPopup.openAt(root.contextPoint.x, root.contextPoint.y)
             onClosed: root.contextOpen = false
-            onOpenRequested: files.open()
+            onOpenRequested: files.choose(LocalFileDialog.FromPane)
             onFullscreenRequested: root.toggleFullscreen()
             onPlaylistRequested: root.drawerOpen = !root.drawerOpen
             onShortcutsRequested: root.shortcutsOpen = true
@@ -212,6 +219,7 @@ Window {
         asynchronous: true
         sourceComponent: ShortcutsPopup {
             id: shortcutsPopup
+            objectName: "shortcutsPopup"
             parent: root.contentItem
             anchors.centerIn: parent
             Component.onCompleted: shortcutsPopup.open()
@@ -254,34 +262,31 @@ Window {
             id: consolePanel
             parent: root.contentItem
             controller: root.controller
-            Component.onCompleted: consolePanel.open()
+            Component.onCompleted: {
+                root.consoleInstance = consolePanel
+                consolePanel.open()
+            }
+            Component.onDestruction: {
+                if (root.consoleInstance === consolePanel)
+                    root.consoleInstance = null
+            }
             onFilesRequested: function(fill: bool): void {
-                root.fillFromFile = fill
-                files.open()
+                files.choose(fill ? LocalFileDialog.FillGrid : LocalFileDialog.FromPane)
             }
             onClosed: root.consoleOpen = false
         }
     }
 
-    FileDialog {
+    LocalFileDialog {
         id: files
-        title: qsTr("Open media files")
+        controller: root.controller
         onVisibleChanged: {
-            if (!files.visible)
-                stage.forceActiveFocus()
-        }
-        fileMode: root.fillFromFile ? FileDialog.OpenFile : FileDialog.OpenFiles
-        onRejected: root.fillFromFile = false
-        nameFilters: [
-            qsTr("Media files (*.mp4 *.mkv *.mov *.avi *.flv *.ts *.webm *.m4v *.mpg *.mpeg *.m3u8 *.mp3 *.m4a *.flac *.wav *.ogg *.aac *.opus *.wma)"),
-            qsTr("All files (*)")
-        ]
-        onAccepted: {
-            if (root.fillFromFile)
-                root.controller.fillCurrentGrid(files.selectedFile.toString())
-            else
-                root.controller.openFiles(files.selectedFiles)
-            root.fillFromFile = false
+            if (!files.visible) {
+                if (root.drawerOpen)
+                    drawer.focusDrawer()
+                else
+                    stage.forceActiveFocus()
+            }
         }
     }
 
@@ -310,7 +315,7 @@ Window {
     Shortcut {
         sequence: "Ctrl+O"
         enabled: !root.popupActive && !files.visible
-        onActivated: files.open()
+        onActivated: files.choose(LocalFileDialog.FromPane)
     }
     Shortcut {
         sequence: "Esc"
@@ -319,7 +324,9 @@ Window {
                  && (root.drawerOpen || root.consoleOpen || root.controller.zoomedPane >= 0 || root.fullscreen)
         autoRepeat: false
         onActivated: {
-            if (root.drawerOpen)
+            if (root.consoleFocused)
+                root.consoleOpen = false
+            else if (root.drawerOpen)
                 root.drawerOpen = false
             else if (root.consoleOpen)
                 root.consoleOpen = false

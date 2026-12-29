@@ -16,6 +16,9 @@ namespace mymedia::base
 
 inline constexpr std::size_t kBytesPerMiB{1024U * 1024U};
 inline constexpr int64_t kMicrosecondsPerSecond{1000000};
+inline constexpr std::size_t kDefaultQueueMaxItems{128U};
+inline constexpr std::size_t kDefaultQueueMaxBytes{16U * kBytesPerMiB};
+inline constexpr double kDefaultLowWatermarkRatio{0.5};
 inline constexpr int64_t kQueueDurationOneRouteUs{3 * kMicrosecondsPerSecond};
 inline constexpr int64_t kQueueDurationFourRoutesUs{2500000};
 inline constexpr int64_t kQueueDurationNineRoutesUs{2000000};
@@ -31,8 +34,8 @@ enum class PacketQueueOverflowPolicy
 
 struct PacketQueueLimits
 {
-    std::size_t maxItems{128};
-    std::size_t maxBytes{16U * 1024U * 1024U};
+    std::size_t maxItems{kDefaultQueueMaxItems};
+    std::size_t maxBytes{kDefaultQueueMaxBytes};
     int64_t maxDurationUs{kQueueDurationOneRouteUs};
 };
 
@@ -137,7 +140,7 @@ public:
         }
         m_items.push_back(std::move(packet));
         m_bytes += bytes;
-        m_durationUs += durationUs;
+        m_durationUs = saturatingAdd(m_durationUs, durationUs);
         updatePeaks();
         return true;
     }
@@ -172,7 +175,12 @@ public:
         std::lock_guard lock{m_mutex};
         while (!m_items.empty() && static_cast<uint64_t>(m_items.front().streamEpoch) < epoch)
             removeFront(false, true);
-        m_droppingUntilKeyFrame = false;
+        if (m_policy == PacketQueueOverflowPolicy::DropToNextKeyFrame)
+        {
+            while (!m_items.empty() && !m_items.front().isKeyFrame)
+                removeFront(true);
+            m_droppingUntilKeyFrame = m_items.empty() || m_droppingUntilKeyFrame;
+        }
     }
 
     uint64_t minAcceptedEpoch() const noexcept
@@ -189,12 +197,16 @@ public:
     {
         std::lock_guard lock{m_mutex};
         m_limits = normalize(limits);
+        if (!overLimit())
+            return;
         while (overLimit() && !m_items.empty())
             removeFront(true);
         if (m_policy == PacketQueueOverflowPolicy::DropToNextKeyFrame)
         {
             while (!m_items.empty() && !m_items.front().isKeyFrame)
                 removeFront(true);
+            if (m_items.empty())
+                m_droppingUntilKeyFrame = true;
         }
     }
 
@@ -215,7 +227,11 @@ public:
     void setOverflowPolicy(PacketQueueOverflowPolicy policy) noexcept
     {
         std::lock_guard lock{m_mutex};
-        m_policy = policy;
+        if (policy != m_policy)
+        {
+            m_policy = policy;
+            m_droppingUntilKeyFrame = m_items.empty();
+        }
     }
 
     PacketQueueOverflowPolicy overflowPolicy() const noexcept
@@ -240,7 +256,7 @@ public:
         m_items.clear();
         m_bytes = 0;
         m_durationUs = 0;
-        m_droppingUntilKeyFrame = false;
+        m_droppingUntilKeyFrame = true;
     }
 
     // A fresh source starts at its own initial epoch. Only reset after detaching the previous source.
@@ -254,7 +270,7 @@ public:
         m_minAcceptedEpoch = 0;
         m_limits = normalize(limits);
         m_policy = policy;
-        m_droppingUntilKeyFrame = false;
+        m_droppingUntilKeyFrame = true;
     }
 
     std::size_t size() const
@@ -268,19 +284,19 @@ public:
         return size() == 0;
     }
 
-    bool isBelowLowWatermark(double ratio = 0.5) const
+    bool isBelowLowWatermark(double ratio = kDefaultLowWatermarkRatio) const
     {
-        const PacketQueueStats current{stats()};
-        const double itemRatio{static_cast<double>(current.items) / static_cast<double>(m_limits.maxItems)};
-        const double byteRatio{static_cast<double>(current.bytes) / static_cast<double>(m_limits.maxBytes)};
-        const double durationRatio{m_limits.maxDurationUs > 0 ? static_cast<double>(current.durationUs) / static_cast<double>(m_limits.maxDurationUs) : 0.0};
+        std::lock_guard lock{m_mutex};
+        const double itemRatio{static_cast<double>(m_items.size()) / static_cast<double>(m_limits.maxItems)};
+        const double byteRatio{static_cast<double>(m_bytes) / static_cast<double>(m_limits.maxBytes)};
+        const double durationRatio{m_limits.maxDurationUs > 0 ? static_cast<double>(m_durationUs) / static_cast<double>(m_limits.maxDurationUs) : 0.0};
         return std::max({itemRatio, byteRatio, durationRatio}) <= ratio;
     }
 
     bool isAtHighWatermark() const
     {
-        const PacketQueueStats current{stats()};
-        return current.items >= m_limits.maxItems || current.bytes >= m_limits.maxBytes || (m_limits.maxDurationUs > 0 && current.durationUs >= m_limits.maxDurationUs);
+        std::lock_guard lock{m_mutex};
+        return m_items.size() >= m_limits.maxItems || m_bytes >= m_limits.maxBytes || (m_limits.maxDurationUs > 0 && m_durationUs >= m_limits.maxDurationUs);
     }
 
 private:
@@ -302,10 +318,18 @@ private:
         const double seconds{static_cast<double>(packet.durationSec)};
         if (!(seconds > 0.0))
             return 0;
-        const double micros{seconds * 1000000.0};
+        const double micros{seconds * static_cast<double>(kMicrosecondsPerSecond)};
         if (micros >= static_cast<double>(std::numeric_limits<int64_t>::max()))
             return std::numeric_limits<int64_t>::max();
         return static_cast<int64_t>(micros);
+    }
+
+    static int64_t saturatingAdd(int64_t left, int64_t right)
+    {
+        if (right <= 0)
+            return left;
+        const int64_t maximum{std::numeric_limits<int64_t>::max()};
+        return left > maximum - right ? maximum : left + right;
     }
 
     bool fits(std::size_t bytes, int64_t durationUs) const
@@ -341,8 +365,16 @@ private:
         const std::size_t bytes{packetBytes(item)};
         const int64_t durationUs{packetDurationUs(item)};
         m_bytes = bytes > m_bytes ? 0 : m_bytes - bytes;
-        m_durationUs = durationUs > m_durationUs ? 0 : m_durationUs - durationUs;
         m_items.pop_front();
+        if (m_durationUs == std::numeric_limits<int64_t>::max())
+        {
+            // Saturation lost the excess. Restore the actual remaining sum.
+            m_durationUs = 0;
+            for (const T& remaining : m_items)
+                m_durationUs = saturatingAdd(m_durationUs, packetDurationUs(remaining));
+        }
+        else
+            m_durationUs = durationUs > m_durationUs ? 0 : m_durationUs - durationUs;
         if (overflowDrop)
             ++m_stats.droppedOverflow;
         if (staleDrop)
@@ -364,7 +396,9 @@ private:
     int64_t m_durationUs{0};
     PacketQueueStats m_stats{};
     std::atomic<uint64_t> m_minAcceptedEpoch{0};
-    bool m_droppingUntilKeyFrame{false};
+    // Ordinary pops can empty a queue in the middle of a decodable GOP.
+    // Only a discontinuity or a dropped reference frame requires a fresh key.
+    bool m_droppingUntilKeyFrame{true};
 };
 } // namespace mymedia::base
 

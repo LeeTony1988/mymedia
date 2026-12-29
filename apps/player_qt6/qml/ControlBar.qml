@@ -197,8 +197,8 @@ FocusScope {
                 id: volume
                 objectName: "volumeSlider"
                 Layout.preferredWidth: Theme.volumeWidth
-                from: 0
-                to: 1
+                from: bar.controller.minimumGain
+                to: bar.controller.maximumGain
                 stepSize: Theme.volumeStep
                 opacity: bar.controller.muted ? Theme.dimOpacity : Theme.fullOpacity
                 Accessible.name: qsTr("Volume")

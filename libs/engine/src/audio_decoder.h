@@ -16,6 +16,7 @@ public:
     base::Status sendPacket(const AVPacket* packet);
     // Success with an empty frame means more input is needed. EndOfFile denotes a fully drained decoder.
     base::Status receiveFrame(AudioFrame& out);
+    void setFallbackPts(double pts) noexcept;
     void flush();
     void close();
 

@@ -34,6 +34,14 @@ struct PlaybackSessionStats
     std::size_t queuedPacketBytes{0};
     int64_t queuedDurationUs{0};
     double masterClockSec{kInvalidPts};
+    uint64_t cycleDecodedVideoFrames{};
+    uint64_t cyclePresentedVideoFrames{};
+    uint64_t cycleDroppedVideoFrames{};
+    uint64_t cycleDecodedAudioFrames{};
+    uint64_t clockCorrections{};
+    double clockCorrectionSec{};
+    double ringEmptyMs{};
+    double clockLagMs{};
 };
 
 struct PolledVideoFrame
@@ -63,8 +71,9 @@ public:
     base::Status start();
     base::Status pause();
     base::Status resume();
+    base::Status replay();
     base::Status seek(double targetSec, SeekMode mode = SeekMode::Accurate);
-    // Decode callbacks request asynchronous close. Keep borrowed outputs and
+    // Reentrant and worker callbacks request asynchronous close. Keep borrowed outputs and
     // observers alive until Stopped or a subsequent non-worker close returns.
     void close() noexcept;
     void setVisible(bool visible) noexcept;
@@ -85,10 +94,13 @@ public:
 private:
     friend class Player;
     friend class EngineRuntime;
+    void closeImpl(bool detachPlayer) noexcept;
     void addRuntimeStats(EngineRuntimeStats& result) const;
     bool prepareOpen();
-    base::Status openForPlayer(const std::string& url, bool hasVideoSink, IAudioOutput* audioOutput, IPlayerObserver* observer);
-    base::Status openFile(const std::string& url, IAudioOutput* audioOutput, IPlayerObserver* observer, bool requireOutputs, bool hasVideoSink);
+    base::Status openSource(std::shared_ptr<IMediaSource> source, const std::string* url,
+                            IAudioOutput* audioOutput, IPlayerObserver* observer, bool requireOutputs, bool hasVideoSink,
+                            std::shared_ptr<IPlayerObserver> playerObserver = {});
+    base::Status openForPlayer(const std::string& url, bool hasVideoSink, IAudioOutput* audioOutput, const std::shared_ptr<IPlayerObserver>& observer);
     struct Impl;
     std::shared_ptr<Impl> m_impl;
 };

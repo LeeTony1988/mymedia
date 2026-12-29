@@ -4,6 +4,14 @@
 <context>
     <name>ConcurrencyConsole</name>
     <message>
+        <source>Protocol</source>
+        <translation>协议后端</translation>
+    </message>
+    <message>
+        <source>FFmpeg</source>
+        <translation>FFmpeg</translation>
+    </message>
+    <message>
         <source>Concurrency console</source>
         <translation>并发控制台</translation>
     </message>
@@ -232,6 +240,9 @@
         <source>MyMedia</source>
         <translation>MyMedia</translation>
     </message>
+</context>
+<context>
+    <name>LocalFileDialog</name>
     <message>
         <source>Open media files</source>
         <translation>打开媒体文件</translation>
@@ -247,6 +258,22 @@
 </context>
 <context>
     <name>MultiPaneController</name>
+    <message>
+        <source>Protocol</source>
+        <translation>协议后端</translation>
+    </message>
+    <message>
+        <source>FFmpeg</source>
+        <translation>FFmpeg</translation>
+    </message>
+    <message>
+        <source>HW (D3D11VA)</source>
+        <translation>硬解（D3D11VA）</translation>
+    </message>
+    <message>
+        <source>SW</source>
+        <translation>软解</translation>
+    </message>
     <message>
         <source>MixAll</source>
         <translation>全部混音</translation>
@@ -346,6 +373,14 @@
 <context>
     <name>OpenStreamDialog</name>
     <message>
+        <source>Protocol</source>
+        <translation>协议后端</translation>
+    </message>
+    <message>
+        <source>FFmpeg</source>
+        <translation>FFmpeg</translation>
+    </message>
+    <message>
         <source>Open stream</source>
         <translation>打开网络流</translation>
     </message>
@@ -372,6 +407,10 @@
 </context>
 <context>
     <name>PlaylistDrawer</name>
+    <message>
+        <source>Add files to playlist</source>
+        <translation>添加文件到播放列表</translation>
+    </message>
     <message>
         <source>Playlist</source>
         <translation>播放列表</translation>
@@ -588,6 +627,14 @@
 <context>
     <name>ToolsPopup</name>
     <message>
+        <source>Protocol</source>
+        <translation>协议后端</translation>
+    </message>
+    <message>
+        <source>FFmpeg</source>
+        <translation>FFmpeg</translation>
+    </message>
+    <message>
         <source>Font settings</source>
         <translation>字体设置</translation>
     </message>
@@ -637,6 +684,53 @@
     <message>
         <source>Open local file</source>
         <translation>打开本地文件</translation>
+    </message>
+</context>
+<context>
+    <name>PaneObject</name>
+    <message>
+        <source>Idle</source>
+        <translation>空闲</translation>
+    </message>
+    <message>
+        <source>Opening</source>
+        <translation>正在打开</translation>
+    </message>
+    <message>
+        <source>Playing</source>
+        <translation>播放中</translation>
+    </message>
+    <message>
+        <source>Paused</source>
+        <translation>已暂停</translation>
+    </message>
+    <message>
+        <source>Stopped</source>
+        <translation>已停止</translation>
+    </message>
+    <message>
+        <source>End of file</source>
+        <translation>播放结束</translation>
+    </message>
+    <message>
+        <source>Error</source>
+        <translation>出错</translation>
+    </message>
+    <message>
+        <source>Drop non-reference frames</source>
+        <translation>丢弃非参考帧</translation>
+    </message>
+    <message>
+        <source>Keyframes only</source>
+        <translation>仅解码关键帧</translation>
+    </message>
+    <message>
+        <source>Suspended</source>
+        <translation>已挂起</translation>
+    </message>
+    <message>
+        <source>Full</source>
+        <translation>全帧解码</translation>
     </message>
 </context>
 </TS>

@@ -6,12 +6,13 @@ qt_add_library(mymedia_player_qt6_core STATIC
     app_config_store.cpp app_config_store.h
     cli_options.cpp cli_options.h
     i18n_manager.cpp i18n_manager.h
-    pane_object.cpp pane_object.h
+    pane_object.cpp pane_object.h player_keys.h
     playlist_model.cpp playlist_model.h
     system_fonts.cpp system_fonts.h
     video_geometry.cpp video_geometry.h
     video_item.cpp video_item.h
-    host_d3d11.cpp host_d3d11.h
+    host_d3d11.cpp host_d3d11.h d3d11_adapter.h
+    shared_frame_consumer.cpp shared_frame_consumer.h
     vsync_scheduler.cpp vsync_scheduler.h
     multi_pane_controller.cpp multi_pane_controller.h
 )
@@ -44,6 +45,7 @@ qt_add_qml_module(mymedia_player_qt6_core
     QML_FILES
         qml/Theme.qml
         qml/Main.qml
+        qml/LocalFileDialog.qml
         qml/TitleBar.qml
         qml/MultiPaneStage.qml
         qml/OpenStreamDialog.qml
@@ -99,7 +101,7 @@ qt6_add_shaders(mymedia_player_qt6_core "player_qt6_shaders"
     PREFIX "/"
     GLSL "330,150"
     HLSL 50
-    FILES shaders/video.vert shaders/yuv420p.frag shaders/nv12.frag
+    FILES shaders/video.vert shaders/yuv420p.frag shaders/nv12.frag shaders/p010.frag shaders/bgra.frag
 )
 
 qt6_add_translation(_translations "${CMAKE_CURRENT_SOURCE_DIR}/translations/player_qt6_zh_CN.ts")

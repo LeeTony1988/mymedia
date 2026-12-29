@@ -7,6 +7,8 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <memory>
+#include <thread>
 #include <mutex>
 
 namespace mymedia::audio_sdl
@@ -14,6 +16,7 @@ namespace mymedia::audio_sdl
 class MYMEDIA_AUDIO_SDL_API SdlAudioOutput final : public engine::IAudioOutput
 {
 public:
+    SdlAudioOutput();
     ~SdlAudioOutput() override;
     base::Status open(const engine::AudioSpec& spec, ClockUpdateCallback onClockUpdate) override;
     void start() override;
@@ -38,22 +41,31 @@ public:
     }
 
 private:
+    enum class Lifecycle
+    {
+        Closed,
+        Opening,
+        Open,
+        Closing
+    };
+
     static void SDLCALL callback(void* userdata, Uint8* stream, int len);
     void fill(Uint8* stream, int len);
-    void closeDeviceLocked();
-
     static constexpr std::size_t kAudioSlotCount{16};
+    using Slots = std::array<engine::AudioFrame, kAudioSlotCount>;
+    void closeDeviceLocked(std::unique_lock<std::mutex>& deviceLock, Slots& retired);
 
     // Serialize SDL device operations without holding the callback's queue lock.
     std::mutex m_deviceMutex{};
+    std::condition_variable m_transition{};
+    Lifecycle m_lifecycle{Lifecycle::Closed};
     SDL_AudioDeviceID m_device{0};
-    // Immutable until SDL_CloseAudioDevice has joined the callback thread.
-    ClockUpdateCallback m_onClockUpdate{};
-    DrainCallback m_onDrained{};
+    bool m_audioInitialized{false};
+    struct Notifications;
+    const std::shared_ptr<Notifications> m_events;
+    std::thread m_notifier{};
     engine::AudioSpec m_spec{};
-    mutable std::mutex m_mutex{};
-    std::condition_variable m_changed{};
-    std::array<engine::AudioFrame, kAudioSlotCount> m_slots{};
+    Slots m_slots{};
     std::size_t m_head{0};
     std::size_t m_count{0};
     std::size_t m_offset{0};
@@ -68,8 +80,6 @@ private:
     int m_pendingPeriods{0};
     bool m_aborted{true};
     bool m_eof{false};
-    engine::StreamEpoch m_epoch{engine::kInitialEpoch};
-    bool m_paused{false};
     std::atomic<uint64_t> m_playedBytes{0};
     std::atomic<float> m_volume{1.0F};
     std::atomic<bool> m_muted{false};

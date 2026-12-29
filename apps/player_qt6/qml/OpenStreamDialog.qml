@@ -44,7 +44,7 @@ Popup {
                 font.pixelSize: Theme.fontSizeLg
             }
             Text {
-                text: qsTr("Backend: %1").arg(dialog.controller.streamBackend === "protocol" ? "Protocol" : "FFmpeg")
+                text: qsTr("Backend: %1").arg(dialog.controller.streamBackend === dialog.controller.protocolKey ? qsTr("Protocol") : qsTr("FFmpeg"))
                 color: Theme.secondary
                 font.family: Theme.fontUi
                 font.pixelSize: Theme.fontSizeMd

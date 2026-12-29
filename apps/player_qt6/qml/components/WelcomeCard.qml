@@ -45,6 +45,7 @@ Rectangle {
             font.weight: Font.Normal
         }
         CinemaButton {
+            objectName: "btnWelcomeOpenFile"
             Layout.alignment: Qt.AlignHCenter
             Layout.preferredHeight: Theme.actionHeight
             horizontalPadding: Theme.space2

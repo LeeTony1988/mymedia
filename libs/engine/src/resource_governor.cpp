@@ -19,6 +19,10 @@ constexpr uint64_t kRecoveryBudgetDenominator{9ULL};
 constexpr std::size_t kHardMemoryShrinkDivisor{2U};
 constexpr double kEnterQueueWaitMs{25.0};
 constexpr double kRecoverQueueWaitMs{10.0};
+constexpr double kEnterLockWaitMs{25.0};
+constexpr double kRecoverLockWaitMs{10.0};
+constexpr double kEnterUnderrunRate{0.10};
+constexpr double kRecoverUnderrunRate{0.02};
 constexpr double kEnterLagMs{150.0};
 constexpr double kRecoverLagMs{40.0};
 constexpr std::chrono::milliseconds kEnterWindow{500};
@@ -114,11 +118,17 @@ DecodeTier ResourceGovernor::update(HysteresisState& state, DecodeTier current, 
         return DecodeTier::Full;
     }
     const bool hardExceeded{hardMemoryLimitExceeded(metrics)};
-    const bool queueLagOverloaded{metrics.swQueueWaitP95Ms > kEnterQueueWaitMs || metrics.clockLagMs > kEnterLagMs};
+    const double waitMs{std::max(metrics.swQueueWaitP95Ms, metrics.hwQueueWaitP95Ms)};
+    const double lagMs{std::max(metrics.clockLagMs, metrics.ringEmptyMs)};
+    const bool computeOverloaded{waitMs > kEnterQueueWaitMs || lagMs > kEnterLagMs
+        || metrics.hwLockWaitP95Ms > kEnterLockWaitMs || metrics.audioUnderrunRate > kEnterUnderrunRate};
     const bool memoryOverloaded{metrics.processWorkingSetBytes > m_softMemoryBudgetBytes};
-    const bool memoryOnlySample{hardExceeded || (memoryOverloaded && !queueLagOverloaded)};
-    const bool overloaded{metrics.highPriority ? hardExceeded : (queueLagOverloaded || memoryOverloaded)};
-    const bool recovered{metrics.swQueueWaitP95Ms < kRecoverQueueWaitMs && metrics.clockLagMs < kRecoverLagMs && metrics.processWorkingSetBytes < m_recoveryMemoryBudgetBytes};
+    const bool memoryOnlySample{memoryOverloaded && !computeOverloaded};
+    const bool overloaded{metrics.highPriority ? hardExceeded : (computeOverloaded || memoryOverloaded)};
+    const uint64_t recoveryBudget{state.memoryOnlyOverload ? m_recoveryMemoryBudgetBytes : m_softMemoryBudgetBytes};
+    const bool recovered{waitMs < kRecoverQueueWaitMs && lagMs < kRecoverLagMs
+        && metrics.hwLockWaitP95Ms < kRecoverLockWaitMs && metrics.audioUnderrunRate < kRecoverUnderrunRate
+        && metrics.processWorkingSetBytes < recoveryBudget};
     if (overloaded)
     {
         if (state.overloadSince.time_since_epoch().count() == 0)
@@ -135,7 +145,8 @@ DecodeTier ResourceGovernor::update(HysteresisState& state, DecodeTier current, 
         {
             // A transient overload must not replace the cause of the last
             // actual downgrade, even if it interrupts the recovery window.
-            state.memoryOnlyOverload = state.pendingMemoryOnly;
+            state.memoryOnlyOverload = state.pendingMemoryOnly
+                && (current == DecodeTier::Full || state.memoryOnlyOverload);
             state.overloadSince = {};
             return current == DecodeTier::Full ? DecodeTier::DropNonRef : DecodeTier::KeyFrameOnly;
         }

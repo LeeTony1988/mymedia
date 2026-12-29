@@ -10,6 +10,7 @@
 #include <limits>
 #include <string>
 #include <tlhelp32.h>
+#include <system_error>
 
 namespace mymedia::tests
 {
@@ -34,58 +35,146 @@ std::size_t processThreadCount() noexcept
     return count;
 }
 
-bool HttpFlvLoopbackServer::start()
+bool LoopbackServer::startServer(Handler handler)
 {
+    stopServer();
+    struct Rollback
+    {
+        LoopbackServer& m_server;
+        bool m_committed{};
+        ~Rollback()
+        {
+            if (!m_committed)
+                m_server.stopServer();
+        }
+    } rollback{*this};
+
+    constexpr WORD kWinsockVersion{MAKEWORD(2, 2)};
     WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+    if (WSAStartup(kWinsockVersion, &data) != 0)
         return false;
+    m_wsaStarted = true;
     m_listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_listener == INVALID_SOCKET)
         return false;
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = 0;
-    if (::bind(m_listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR
-        || ::listen(m_listener, SOMAXCONN) == SOCKET_ERROR)
-        return false;
     int length{sizeof(address)};
-    if (::getsockname(m_listener, reinterpret_cast<sockaddr*>(&address), &length) == SOCKET_ERROR)
+    if (::bind(m_listener, reinterpret_cast<const sockaddr*>(&address), length) == SOCKET_ERROR
+        || ::listen(m_listener, SOMAXCONN) == SOCKET_ERROR
+        || ::getsockname(m_listener, reinterpret_cast<sockaddr*>(&address), &length) == SOCKET_ERROR)
         return false;
     m_port = ntohs(address.sin_port);
+    m_accepted = 0;
     m_running = true;
-    m_acceptThread = std::thread{&HttpFlvLoopbackServer::acceptLoop, this};
+    try
+    {
+        m_acceptThread = std::thread{&LoopbackServer::acceptLoop, this, std::move(handler)};
+    }
+    catch (const std::system_error&)
+    {
+        return false;
+    }
+    rollback.m_committed = true;
     return true;
 }
 
-void HttpFlvLoopbackServer::acceptLoop()
+void LoopbackServer::acceptLoop(const Handler& handler)
 {
     while (m_running)
     {
         const SOCKET client{::accept(m_listener, nullptr, nullptr)};
         if (client == INVALID_SOCKET)
             break;
-        ++m_accepted;
         std::lock_guard lock{m_clientsMutex};
-        m_clients.push_back(client);
-        m_clientThreads.emplace_back(&HttpFlvLoopbackServer::serve, this, client);
+        if (!m_running)
+        {
+            ::closesocket(client);
+            break;
+        }
+        constexpr DWORD kSendTimeoutMs{200};
+        if (::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&kSendTimeoutMs),
+                         sizeof(kSendTimeoutMs)) == SOCKET_ERROR)
+        {
+            ::closesocket(client);
+            break;
+        }
+        try
+        {
+            // List nodes remain stable until stopServer has joined every worker.
+            Connection& connection{m_clients.emplace_back()};
+            connection.m_socket = client;
+            connection.m_worker = std::thread{[this, &connection, client, handler] {
+                handler(client);
+                std::lock_guard clientLock{m_clientsMutex};
+                ::shutdown(client, SD_BOTH);
+                ::closesocket(client);
+                connection.m_socket = INVALID_SOCKET;
+            }};
+            ++m_accepted;
+        }
+        catch (const std::exception&)
+        {
+            if (!m_clients.empty() && m_clients.back().m_socket == client)
+                m_clients.pop_back();
+            ::closesocket(client);
+            break;
+        }
     }
 }
 
+void LoopbackServer::stopServer() noexcept
+{
+    m_running = false;
+    if (m_listener != INVALID_SOCKET)
+    {
+        ::shutdown(m_listener, SD_BOTH);
+        ::closesocket(m_listener);
+    }
+    {
+        // Wake blocked reads/writes. Each worker owns the only close, so an
+        // already recycled handle can never be closed from another thread.
+        std::lock_guard lock{m_clientsMutex};
+        for (const Connection& connection : m_clients)
+            if (connection.m_socket != INVALID_SOCKET)
+                ::shutdown(connection.m_socket, SD_BOTH);
+    }
+    if (m_acceptThread.joinable())
+        m_acceptThread.join();
+    m_listener = INVALID_SOCKET;
+    for (Connection& connection : m_clients)
+        if (connection.m_worker.joinable())
+            connection.m_worker.join();
+    m_clients.clear();
+    m_port = 0;
+    if (m_wsaStarted)
+    {
+        WSACleanup();
+        m_wsaStarted = false;
+    }
+}
+
+bool HttpFlvLoopbackServer::start()
+{
+    return startServer([this](SOCKET client) { serve(client); });
+}
+
+void HttpFlvLoopbackServer::stop() noexcept { stopServer(); }
+
 void HttpFlvLoopbackServer::serve(SOCKET client)
 {
+    constexpr std::chrono::milliseconds kStopPoll{10};
+    constexpr std::size_t kSendBytes{1024};
     if (m_ending == Ending::Silent)
     {
-        constexpr std::chrono::milliseconds kStopPoll{10};
         const auto deadline{std::chrono::steady_clock::now() + m_connectionLifetime};
         while (m_running && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(kStopPoll);
-        ::shutdown(client, SD_BOTH);
-        ::closesocket(client);
         return;
     }
-    const char response[] = "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n";
-    ::send(client, response, static_cast<int>(std::strlen(response)), 0);
+    constexpr char kResponse[]{"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n"};
+    ::send(client, kResponse, static_cast<int>(std::strlen(kResponse)), 0);
     const std::string chunkHeader{[](std::size_t size) {
         char buffer[32]{};
         std::snprintf(buffer, sizeof(buffer), "%zx\r\n", size);
@@ -96,7 +185,7 @@ void HttpFlvLoopbackServer::serve(SOCKET client)
     while (offset < m_payload.size() && m_running)
     {
         const int count{::send(client, reinterpret_cast<const char*>(m_payload.data() + offset),
-                               static_cast<int>(std::min<std::size_t>(1024U, m_payload.size() - offset)), 0)};
+                               static_cast<int>(std::min<std::size_t>(kSendBytes, m_payload.size() - offset)), 0)};
         if (count <= 0)
             break;
         offset += static_cast<std::size_t>(count);
@@ -108,28 +197,7 @@ void HttpFlvLoopbackServer::serve(SOCKET client)
     ::send(client, chunkEnd.data(), static_cast<int>(chunkEnd.size()), 0);
     const auto deadline{std::chrono::steady_clock::now() + m_connectionLifetime};
     while (m_running && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds{10});
-    ::shutdown(client, SD_BOTH);
-    ::closesocket(client);
-}
-
-void HttpFlvLoopbackServer::stop() noexcept
-{
-    if (!m_running.exchange(false))
-        return;
-    if (m_listener != INVALID_SOCKET)
-    {
-        ::shutdown(m_listener, SD_BOTH);
-        ::closesocket(m_listener);
-    }
-    if (m_acceptThread.joinable())
-        m_acceptThread.join();
-    m_listener = INVALID_SOCKET;
-    for (std::thread& thread : m_clientThreads)
-        if (thread.joinable())
-            thread.join();
-    m_clientThreads.clear();
-    WSACleanup();
+        std::this_thread::sleep_for(kStopPoll);
 }
 
 namespace
@@ -184,7 +252,6 @@ std::string base64(const std::vector<uint8_t>& bytes)
     return result;
 }
 
-#ifdef _WIN32
 bool sendAll(SOCKET socket, const uint8_t* data, std::size_t size)
 {
     while (size)
@@ -198,11 +265,30 @@ bool sendAll(SOCKET socket, const uint8_t* data, std::size_t size)
     return true;
 }
 
-bool receiveAll(SOCKET socket, uint8_t* data, std::size_t size)
+// Winsock shutdown alone may leave a blocking recv pending on a silent peer.
+// There is a single reader per socket, so recv follows readiness without racing another reader.
+int receiveWhileRunning(SOCKET socket, char* data, std::size_t size, const std::atomic<bool>& running)
+{
+    constexpr long kPollMicroseconds{20000};
+    while (running)
+    {
+        fd_set readable{};
+        FD_SET(socket, &readable);
+        timeval timeout{0, kPollMicroseconds};
+        const int ready{::select(0, &readable, nullptr, nullptr, &timeout)};
+        if (ready == SOCKET_ERROR || !running)
+            break;
+        if (ready > 0)
+            return ::recv(socket, data, static_cast<int>(size), 0);
+    }
+    return 0;
+}
+
+bool receiveAll(SOCKET socket, uint8_t* data, std::size_t size, const std::atomic<bool>& running)
 {
     while (size)
     {
-        const int count{::recv(socket, reinterpret_cast<char*>(data), static_cast<int>(size), 0)};
+        const int count{receiveWhileRunning(socket, reinterpret_cast<char*>(data), size, running)};
         if (count <= 0)
             return false;
         data += count;
@@ -300,7 +386,7 @@ bool sendGop(SOCKET client, const std::vector<FlvTag>& tags, const stage_c::Byte
 bool sendChunk(SOCKET socket, const protocol::RtmpMessage& message)
 {
     std::vector<uint8_t> bytes{};
-    if (!protocol::encodeChunkedMessage(message, 128, bytes).ok())
+    if (!protocol::encodeChunkedMessage(message, protocol::kDefaultRtmpChunkSize, bytes).ok())
         return false;
     return sendAll(socket, bytes.data(), bytes.size());
 }
@@ -312,168 +398,85 @@ bool sendCommand(SOCKET socket, const std::vector<protocol::Amf0Value>& values, 
         return false;
     return sendChunk(socket, {streamId ? 8U : 3U, 0, 20, streamId, std::move(body)});
 }
-#endif
+
+constexpr std::size_t kHandshakeBlock{1536};
+constexpr uint8_t kRtmpVersion{3};
+constexpr std::size_t kRequestBufferBytes{4096};
+constexpr uint8_t kAmfCommand{20};
+constexpr uint8_t kAudioTag{8};
+
+bool receiveCommand(SOCKET client, const std::string& expected, const std::atomic<bool>& running)
+{
+    bool found{};
+    protocol::RtmpChunkAssembler assembler{[&](protocol::RtmpMessage message) {
+        if (message.messageTypeId != kAmfCommand)
+            return;
+        std::vector<protocol::Amf0Value> values{};
+        if (protocol::Amf0Codec::decode(message.payload.data(), message.payload.size(), values).ok()
+            && !values.empty() && values.front().string == expected)
+            found = true;
+    }};
+    std::array<uint8_t, kRequestBufferBytes> buffer{};
+    while (!found)
+    {
+        const int received{receiveWhileRunning(client, reinterpret_cast<char*>(buffer.data()), buffer.size(), running)};
+        if (received <= 0 || !assembler.feed(buffer.data(), static_cast<std::size_t>(received)).ok())
+            return false;
+    }
+    return true;
+}
 } // namespace
 
 bool RtmpLoopbackServer::start()
 {
-#ifdef _WIN32
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
-        return false;
-    m_listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (m_listener == INVALID_SOCKET)
-        return false;
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::bind(m_listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR
-        || ::listen(m_listener, SOMAXCONN) == SOCKET_ERROR)
-        return false;
-    int length{sizeof(address)};
-    if (::getsockname(m_listener, reinterpret_cast<sockaddr*>(&address), &length) == SOCKET_ERROR)
-        return false;
-    m_port = ntohs(address.sin_port);
-    m_running = true;
-    m_acceptThread = std::thread{&RtmpLoopbackServer::acceptLoop, this};
-    return true;
-#else
-    return false;
-#endif
+    return startServer([this, flv = m_flv](SOCKET client) { serve(client, flv); });
 }
 
-void RtmpLoopbackServer::stop() noexcept
-{
-#ifdef _WIN32
-    if (!m_running.exchange(false))
-        return;
-    ::shutdown(m_listener, SD_BOTH);
-    ::closesocket(m_listener);
-    m_listener = INVALID_SOCKET;
-    if (m_acceptThread.joinable())
-        m_acceptThread.join();
-    WSACleanup();
-#endif
-}
+void RtmpLoopbackServer::stop() noexcept { stopServer(); }
 
-#ifdef _WIN32
-void RtmpLoopbackServer::acceptLoop()
+void RtmpLoopbackServer::serve(SOCKET client, const std::vector<uint8_t>& flv)
 {
-    while (m_running)
-    {
-        const SOCKET client{::accept(m_listener, nullptr, nullptr)};
-        if (client == INVALID_SOCKET)
-            break;
-        ++m_accepted;
-        std::thread{&RtmpLoopbackServer::serve, this, client}.detach();
-    }
-}
+    std::array<uint8_t, kHandshakeBlock + 1> c0c1{};
+    if (!receiveAll(client, c0c1.data(), c0c1.size(), m_running))
+        return;
+    std::array<uint8_t, 2 * kHandshakeBlock + 1> handshake{};
+    handshake.front() = kRtmpVersion;
+    std::copy(c0c1.begin() + 1, c0c1.end(), handshake.begin() + c0c1.size());
+    std::array<uint8_t, kHandshakeBlock> c2{};
+    if (!sendAll(client, handshake.data(), handshake.size()) || !receiveAll(client, c2.data(), c2.size(), m_running))
+        return;
+    using Value = protocol::Amf0Value;
+    if (!receiveCommand(client, "connect", m_running)
+        || !sendCommand(client, {Value::makeString("_result"), Value::makeNumber(1),
+                                 Value::makeNull(), Value::makeObject({})})
+        || !receiveCommand(client, "createStream", m_running)
+        || !sendCommand(client, {Value::makeString("_result"), Value::makeNumber(2),
+                                 Value::makeNull(), Value::makeNumber(1)})
+        || !receiveCommand(client, "play", m_running)
+        || !sendCommand(client, {Value::makeString("onStatus"), Value::makeNumber(0),
+                                 Value::makeNull(), Value::makeObject({
+                                     {"level", Value::makeString("status")},
+                                     {"code", Value::makeString("NetStream.Play.Start")}})}, 1))
+        return;
 
-void RtmpLoopbackServer::serve(SOCKET client)
-{
-    std::array<uint8_t, 1537> c0c1{};
-    if (!receiveAll(client, c0c1.data(), c0c1.size()))
+    for (const FlvTag& tag : extractTags(flv))
+        if ((tag.type == kAudioTag || tag.type == kAvcVideoTag)
+            && !sendChunk(client, {8, tag.timestamp, tag.type, 1, tag.payload}))
+            return;
+
+    // Keep the stream live until the peer disconnects or stopServer interrupts recv.
+    std::array<char, kRequestBufferBytes> buffer{};
+    while (receiveWhileRunning(client, buffer.data(), buffer.size(), m_running) > 0)
     {
-        ::closesocket(client);
-        return;
     }
-    std::vector<uint8_t> handshake(3073, 0);
-    handshake[0] = 3;
-    std::copy(c0c1.begin() + 1, c0c1.end(), handshake.begin() + 1537);
-    if (!sendAll(client, handshake.data(), handshake.size()))
-    {
-        ::closesocket(client);
-        return;
-    }
-    std::array<uint8_t, 1536> c2{};
-    receiveAll(client, c2.data(), c2.size());
-    std::this_thread::sleep_for(std::chrono::milliseconds{50});
-    sendCommand(client, {protocol::Amf0Value::makeString("_result"), protocol::Amf0Value::makeNumber(1),
-                         protocol::Amf0Value::makeNull(), protocol::Amf0Value::makeObject({})});
-    std::this_thread::sleep_for(std::chrono::milliseconds{50});
-    sendCommand(client, {protocol::Amf0Value::makeString("_result"), protocol::Amf0Value::makeNumber(2),
-                         protocol::Amf0Value::makeNull(), protocol::Amf0Value::makeNumber(1)});
-    std::this_thread::sleep_for(std::chrono::milliseconds{50});
-    sendCommand(client, {protocol::Amf0Value::makeString("onStatus"), protocol::Amf0Value::makeNumber(0),
-                         protocol::Amf0Value::makeNull(), protocol::Amf0Value::makeObject({
-                             {"level", protocol::Amf0Value::makeString("status")},
-                             {"code", protocol::Amf0Value::makeString("NetStream.Play.Start")}})}, 1);
-    for (const FlvTag& tag : extractTags(m_flv))
-        if (tag.type == 8 || tag.type == 9)
-            if (!sendChunk(client, {8, tag.timestamp, tag.type, 1, tag.payload}))
-                break;
-    std::this_thread::sleep_for(std::chrono::milliseconds{1000});
-    ::shutdown(client, SD_BOTH);
-    ::closesocket(client);
 }
-#endif
 
 bool RtspLoopbackServer::start()
 {
-#ifdef _WIN32
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
-        return false;
-    m_listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (m_listener == INVALID_SOCKET)
-        return false;
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::bind(m_listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR
-        || ::listen(m_listener, SOMAXCONN) == SOCKET_ERROR)
-        return false;
-    int length{sizeof(address)};
-    if (::getsockname(m_listener, reinterpret_cast<sockaddr*>(&address), &length) == SOCKET_ERROR)
-        return false;
-    m_port = ntohs(address.sin_port);
-    m_running = true;
-    m_acceptThread = std::thread{&RtspLoopbackServer::acceptLoop, this};
-    return true;
-#else
-    return false;
-#endif
+    return startServer([this](SOCKET client) { serve(client); });
 }
 
-void RtspLoopbackServer::stop() noexcept
-{
-#ifdef _WIN32
-    if (!m_running.exchange(false))
-        return;
-    ::shutdown(m_listener, SD_BOTH);
-    ::closesocket(m_listener);
-    {
-        std::lock_guard lock{m_peerMutex};
-        if (m_peer != INVALID_SOCKET)
-            ::shutdown(m_peer, SD_BOTH);
-    }
-    if (m_acceptThread.joinable())
-        m_acceptThread.join();
-    m_listener = INVALID_SOCKET;
-    WSACleanup();
-#endif
-}
-
-#ifdef _WIN32
-void RtspLoopbackServer::acceptLoop()
-{
-    while (m_running)
-    {
-        const SOCKET client{::accept(m_listener, nullptr, nullptr)};
-        if (client == INVALID_SOCKET)
-            break;
-        ++m_accepted;
-        {
-            std::lock_guard lock{m_peerMutex};
-            m_peer = client;
-        }
-        serve(client);
-        std::lock_guard lock{m_peerMutex};
-        ::shutdown(client, SD_BOTH);
-        ::closesocket(client);
-        m_peer = INVALID_SOCKET;
-    }
-}
+void RtspLoopbackServer::stop() noexcept { stopServer(); }
 
 void RtspLoopbackServer::serve(SOCKET client)
 {
@@ -512,8 +515,8 @@ void RtspLoopbackServer::serve(SOCKET client)
     bool playing{};
     while (m_running)
     {
-        std::array<char, 4096> buffer{};
-        const int count{::recv(client, buffer.data(), static_cast<int>(buffer.size()), 0)};
+        std::array<char, kRequestBufferBytes> buffer{};
+        const int count{receiveWhileRunning(client, buffer.data(), buffer.size(), m_running)};
         if (count <= 0)
             break;
         input.append(buffer.data(), static_cast<std::size_t>(count));
@@ -531,17 +534,27 @@ void RtspLoopbackServer::serve(SOCKET client)
         const std::string cseq{cseqPos == std::string::npos ? "1" : request.substr(cseqPos + 5, request.find("\r", cseqPos) - cseqPos - 5)};
         if (method == "DESCRIBE")
         {
-            std::string body{"v=0\r\n"
-                "m=video 0 RTP/AVP 96\r\n"
+            const bool sessionControl{m_parameters == Parameters::SessionControl};
+            std::string body{"v=0\r\n"};
+            if (sessionControl)
+                body += "a=control:group/./main\r\n";
+            body += "m=video 0 RTP/AVP 96\r\n"
                 "a=rtpmap:96 H264/90000\r\n"
-                "a=fmtp:96 packetization-mode=1"};
-            if (m_parameters == Parameters::Sdp)
+                "a=fmtp:96 packetization-mode=1";
+            if (m_parameters != Parameters::InBand)
                 body += ";sprop-parameter-sets=" + base64(sps) + "," + base64(pps);
             body += "\r\na=control:trackID=0\r\n";
-            sendText(client, "RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nContent-Base: rtsp://127.0.0.1/\r\nContent-Type: application/sdp\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+            const std::string base{sessionControl ? "" : "Content-Base: rtsp://127.0.0.1:" + std::to_string(port()) + "/\r\n"};
+            sendText(client, "RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\n" + base + "Content-Type: application/sdp\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
         }
         else if (method == "SETUP")
+        {
+            {
+                std::lock_guard lock{m_uriMutex};
+                m_setupUri = request.substr(firstSpace + 1, secondSpace - firstSpace - 1);
+            }
             sendText(client, "RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nSession: 1234\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nContent-Length: 0\r\n\r\n");
+        }
         else if (method == "PLAY")
         {
             sendText(client, "RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nSession: 1234\r\nContent-Length: 0\r\n\r\n");
@@ -570,6 +583,16 @@ void RtspLoopbackServer::serve(SOCKET client)
         }
     }
 }
-#endif
+}
+#else
+namespace mymedia::tests
+{
+std::size_t processThreadCount() noexcept { return 0; }
+bool HttpFlvLoopbackServer::start() { return false; }
+void HttpFlvLoopbackServer::stop() noexcept {}
+bool RtmpLoopbackServer::start() { return false; }
+void RtmpLoopbackServer::stop() noexcept {}
+bool RtspLoopbackServer::start() { return false; }
+void RtspLoopbackServer::stop() noexcept {}
 }
 #endif

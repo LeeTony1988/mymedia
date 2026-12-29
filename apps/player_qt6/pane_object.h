@@ -1,5 +1,6 @@
 #ifndef MYMEDIA_PLAYER_QT6_PANE_OBJECT_H
 #define MYMEDIA_PLAYER_QT6_PANE_OBJECT_H
+#include "player_keys.h"
 #include <QtQml/qqmlregistration.h>
 #include <QObject>
 #include <QString>
@@ -36,6 +37,8 @@ public:
     explicit PaneObject(int index, QObject* parent = nullptr);
     int paneIndex() const noexcept;
     QString stateName() const;
+    QString displayState() const;
+    QString displayTier() const;
     bool opening() const noexcept;
     bool playing() const noexcept;
     bool paused() const noexcept;
@@ -84,7 +87,7 @@ signals:
 
 private:
     int m_paneIndex{};
-    QString m_stateName{QStringLiteral("Idle")};
+    QString m_stateName{PlayerKeys::kIdle};
     bool m_opening{false};
     bool m_hasError{false};
     QString m_errorMessage{};
@@ -104,6 +107,6 @@ private:
     int m_hwDecodePreference{0};
     int m_decodeTierPolicy{0};
     bool m_hwActive{false};
-    QString m_decodeTierName{QStringLiteral("Full")};
+    QString m_decodeTierName{PlayerKeys::kFull};
 };
 #endif

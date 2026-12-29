@@ -11,7 +11,9 @@ option(MYMEDIA_BUILD_QT6_PLAYER "Build Qt6 QML player" ON)
 option(MYMEDIA_BUILD_PROTOCOL "Build optional protocol module" OFF)
 option(MYMEDIA_BUILD_TESTS "Build GoogleTest unit tests" ON)
 
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
+list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
+
+add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 
 # Resolve spdlog once for all targets (handles MinGW + MSVC .lib fallback cleanly).
 include(ResolveSpdlog)
@@ -20,7 +22,7 @@ include(ResolveSpdlog)
 add_subdirectory(libs)
 
 if(MYMEDIA_BUILD_QT6_PLAYER)
-    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/apps/player_qt6/CMakeLists.txt")
+    if(NOT EXISTS "${PROJECT_SOURCE_DIR}/apps/player_qt6/CMakeLists.txt")
         message(FATAL_ERROR "MYMEDIA_BUILD_QT6_PLAYER is ON but apps/player_qt6/CMakeLists.txt is missing")
     endif()
     find_package(Qt6 6.9 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickDialogs2 QuickLayouts ShaderTools LinguistTools Svg)

@@ -3,24 +3,60 @@
 #include <rhi/qrhi.h>
 #include <rhi/qshader.h>
 #include <QFile>
+#include <QElapsedTimer>
+#include <QThread>
+#include <QMetaMethod>
 #include <array>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <utility>
-#if defined(Q_OS_WIN)
-#include <rhi/qrhi_platform.h>
-#include <d3d11.h>
-#include <wrl/client.h>
-#endif
+#include "shared_frame_consumer.h"
 #include "video_geometry.h"
 
+using mymedia::engine::ColorRange;
+using mymedia::engine::ColorSpace;
 using mymedia::engine::PixelFormat;
 using mymedia::engine::GpuVideoFrame;
+using mymedia::engine::SharedPixelFormat;
 using mymedia::engine::VideoFrame;
 using VideoGeometry::VideoUniforms;
 
 namespace
 {
+inline constexpr std::size_t kMaxTimingSamples{100000U};
+inline constexpr quint64 kRenderedSignalStride{4U};
+inline constexpr std::int64_t kNanosecondsPerMicrosecond{1000};
+
+struct RenderTimingStore
+{
+    inline static std::atomic<bool> m_enabled{false};
+    std::mutex m_mutex{};
+    VideoItem::RenderTelemetry m_telemetry{};
+};
+
+RenderTimingStore& renderTimingStore()
+{
+    static RenderTimingStore store{};
+    return store;
+}
+
+QElapsedTimer startRenderTimer()
+{
+    QElapsedTimer timer{};
+    if (RenderTimingStore::m_enabled.load(std::memory_order_acquire))
+        timer.start();
+    return timer;
+}
+
+void appendTiming(std::vector<std::int64_t>& samples, std::int64_t elapsedUs)
+{
+    if (samples.size() < kMaxTimingSamples)
+        samples.push_back(elapsedUs);
+}
+
+constexpr int kPackedCount{1};
+constexpr int kBgraBytes{4};
 constexpr int kPlanarCount{3};
 constexpr int kSemiPlanarCount{2};
 constexpr int kChromaSubsample{2};
@@ -48,11 +84,13 @@ QSize chromaSize(const QSize& size)
     return {qCeil(double(size.width()) / kChromaSubsample), qCeil(double(size.height()) / kChromaSubsample)};
 }
 
-bool uploadPlane(QRhiResourceUpdateBatch* updates, QRhiTexture* texture, const VideoFrame& frame, int plane)
+bool uploadPlane(QRhiResourceUpdateBatch* updates, QRhiTexture* texture, const VideoFrame& frame, int plane,
+    QByteArray& packed)
 {
     const QSize size{texture->pixelSize()};
     const qint64 stride{frame.linesize[plane]};
-    const int bytesPerPixel{texture->format() == QRhiTexture::RG8 ? kInterleavedBytes : 1};
+    const int bytesPerPixel{texture->format() == QRhiTexture::BGRA8 ? kBgraBytes
+        : texture->format() == QRhiTexture::RG8 ? kInterleavedBytes : 1};
     const qint64 rowBytes{qint64(size.width()) * bytesPerPixel};
     const uint8_t* source{frame.data[plane]};
     if (!source || std::abs(stride) < rowBytes)
@@ -60,123 +98,39 @@ bool uploadPlane(QRhiResourceUpdateBatch* updates, QRhiTexture* texture, const V
 
     QRhiTextureSubresourceUploadDescription sub{};
     sub.setSourceSize(size);
+    const qsizetype packedSize{static_cast<qsizetype>(rowBytes * size.height())};
+    if (packed.size() != packedSize)
+        packed.resize(packedSize);
     if (stride == rowBytes)
     {
-        sub.setData(QByteArray{reinterpret_cast<const char*>(source), static_cast<qsizetype>(rowBytes * size.height())});
+        std::memcpy(packed.data(), source, static_cast<std::size_t>(packedSize));
     }
     else
     {
-        QByteArray packed{static_cast<qsizetype>(rowBytes * size.height()), Qt::Uninitialized};
         for (int row{0}; row < size.height(); ++row)
             std::memcpy(packed.data() + row * rowBytes, source + row * stride, static_cast<std::size_t>(rowBytes));
-        sub.setData(packed);
     }
+    sub.setData(packed);
     updates->uploadTexture(texture, QRhiTextureUploadDescription{QRhiTextureUploadEntry{0, 0, sub}});
     return true;
 }
 } // namespace
 
-// Shared with the item so a scene graph rebuild can redisplay a paused frame.
-// Only the render thread reuses a texture. A pause before sync gets a fresh one.
-struct VideoItem::Snapshot
+// A delegate can disappear between synchronize and render. Keep only the
+// completed private texture here, never the producer lease or a QRhi object.
+struct VideoItem::SnapshotSlot
 {
-#if defined(Q_OS_WIN)
-    Microsoft::WRL::ComPtr<ID3D11Device> m_device{};
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_texture{};
-    QSize m_size{};
-
-    static std::shared_ptr<Snapshot> capture(const GpuVideoFrame& frame, std::shared_ptr<Snapshot> target)
-    {
-        if (!frame.valid() || frame.format != PixelFormat::Nv12)
-            return {};
-        ID3D11Texture2D* source{static_cast<ID3D11Texture2D*>(frame.textureHandle)};
-        D3D11_TEXTURE2D_DESC desc{};
-        source->GetDesc(&desc);
-        const UINT width{static_cast<UINT>(frame.width)};
-        const UINT height{static_cast<UINT>(frame.height)};
-        if (desc.Format != DXGI_FORMAT_NV12 || desc.MipLevels != 1 || frame.subresourceIndex >= desc.ArraySize
-            || width > desc.Width || height > desc.Height || width % kChromaSubsample || height % kChromaSubsample)
-            return {};
-        Microsoft::WRL::ComPtr<ID3D11Device> device{};
-        source->GetDevice(device.GetAddressOf());
-        const QSize size{frame.width, frame.height};
-        if (!target || target->m_device.Get() != device.Get() || target->m_size != size)
-        {
-            target = std::make_shared<Snapshot>();
-            target->m_device = device;
-            target->m_size = size;
-            desc.Width = width;
-            desc.Height = height;
-            desc.ArraySize = 1;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, target->m_texture.GetAddressOf())))
-                return {};
-        }
-        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context{};
-        device->GetImmediateContext(context.GetAddressOf());
-        // Decoder array slices can include extra rows for alignment.
-        const D3D11_BOX visible{0, 0, 0, width, height, 1};
-        context->CopySubresourceRegion(target->m_texture.Get(), 0, 0, 0, 0, source, frame.subresourceIndex, &visible);
-        return target;
-    }
-
-    bool compatible(QRhi* rhi) const
-    {
-        if (rhi->backend() != QRhi::D3D11)
-            return false;
-        const QRhiD3D11NativeHandles* handles{static_cast<const QRhiD3D11NativeHandles*>(rhi->nativeHandles())};
-        return handles && handles->dev == m_device.Get();
-    }
-
-    bool importPlane(QRhiTexture* plane) const
-    {
-        return plane->createFrom({reinterpret_cast<quintptr>(m_texture.Get()), 0});
-    }
-
-    bool readback(VideoFrame& frame) const
-    {
-        D3D11_TEXTURE2D_DESC desc{};
-        m_texture->GetDesc(&desc);
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> staging{};
-        if (FAILED(m_device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
-            return false;
-        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context{};
-        m_device->GetImmediateContext(context.GetAddressOf());
-        context->CopyResource(staging.Get(), m_texture.Get());
-        const qsizetype rows{m_size.height() + chromaSize(m_size).height()};
-        const qsizetype width{m_size.width()};
-        auto pixels{std::make_shared<QByteArray>(rows * width, Qt::Uninitialized)};
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
-            return false;
-        for (qsizetype row{}; row < rows; ++row)
-            std::memcpy(pixels->data() + row * width, static_cast<const uint8_t*>(mapped.pData) + row * mapped.RowPitch, width);
-        context->Unmap(staging.Get(), 0);
-        frame.owner = pixels;
-        frame.data[0] = reinterpret_cast<const uint8_t*>(pixels->constData());
-        frame.data[1] = frame.data[0] + width * m_size.height();
-        frame.linesize[0] = frame.linesize[1] = m_size.width();
-        return true;
-    }
-#else
-    static std::shared_ptr<Snapshot> capture(const GpuVideoFrame&, std::shared_ptr<Snapshot>) { return {}; }
-    bool compatible(QRhi*) const { return false; }
-    bool importPlane(QRhiTexture*) const { return false; }
-    bool readback(VideoFrame&) const { return false; }
-#endif
+    mutable std::mutex m_mutex{};
+    std::shared_ptr<PrivateVideoTexture> m_texture{};
+    ColorSpace m_colorSpace{};
+    ColorRange m_colorRange{};
 };
 
 class VideoItemRenderer final : public QObject, public QQuickRhiItemRenderer
 {
     Q_OBJECT
 public:
-    explicit VideoItemRenderer(VideoItem* item)
+    explicit VideoItemRenderer(VideoItem* item) : m_renderedFrames{item->m_renderedFrames}
     {
         const auto updateBackend{[item](const QString& name) {
             if (item->m_backend == name)
@@ -184,49 +138,56 @@ public:
             item->m_backend = name;
             emit item->rhiBackendNameChanged();
         }};
-        const auto countFrame{[item](quint64 revision, bool imported) {
+        const auto notifyFrame{[item](quint64 revision, bool imported, quint64 rendered, bool released) {
             bool changed{};
             {
                 std::lock_guard lock{item->m_mutex};
                 if (item->m_revision == revision)
                     changed = std::exchange(item->m_gpuZeroCopyActive, imported) != imported;
             }
-            if (changed)
+            if (changed || released)
                 emit item->gpuStateChanged();
-            ++item->m_renderedFrames;
-            emit item->renderedFramesChanged();
+            if (rendered && rendered % kRenderedSignalStride == 0U)
+                emit item->renderedFramesChanged();
         }};
         connect(this, &VideoItemRenderer::backendChanged, item, updateBackend, Qt::QueuedConnection);
-        connect(this, &VideoItemRenderer::frameDrawn, item, countFrame, Qt::QueuedConnection);
-        connect(this, &VideoItemRenderer::leaseReleased, item, &VideoItem::gpuStateChanged, Qt::QueuedConnection);
+        connect(this, &VideoItemRenderer::renderStateChanged, item, notifyFrame, Qt::QueuedConnection);
     }
 signals:
     void backendChanged(const QString& name);
-    void frameDrawn(quint64 revision, bool imported);
-    void leaseReleased();
+    void renderStateChanged(quint64 revision, bool imported, quint64 rendered, bool released);
 
 private:
     void initialize(QRhiCommandBuffer* cb) override;
     void synchronize(QQuickRhiItem* item) override;
     void render(QRhiCommandBuffer* cb) override;
-    bool createPipeline(const QSize& size, bool nv12, std::shared_ptr<VideoItem::Snapshot> snapshot = {});
-    bool prepareFrame(QRhiResourceUpdateBatch* updates);
+    bool createPipeline(const QSize& size, PixelFormat format, std::shared_ptr<PrivateVideoTexture> texture = {});
+    bool prepareCpuFrame(QRhiResourceUpdateBatch* updates);
+    int32_t prepareGpuFrame();
     void resetPipeline();
 
     QRhi* m_device{};
     quint64 m_revision{};
     VideoFrame m_frame{};
-    std::shared_ptr<VideoItem::Snapshot> m_snapshot{};
-    std::shared_ptr<VideoItem::Snapshot> m_imported{};
+    std::shared_ptr<VideoItem::SnapshotSlot> m_slot{};
+    SharedFrameConsumer m_consumer{};
+    std::shared_ptr<PrivateVideoTexture> m_imported{};
     bool m_dirty{false};
     mymedia::engine::VideoConverter m_converter{};
-    QVector<quint32> m_passFormat{};
+    QRhiRenderTarget* m_target{};
+    quint64 m_passId{};
+    int m_samples{};
+    QRhiTexture::Format m_targetFormat{QRhiTexture::UnknownFormat};
+    bool m_notifyGpuState{};
+    bool m_notifyLease{};
     std::unique_ptr<QRhiBuffer> m_vertices{};
     std::unique_ptr<QRhiBuffer> m_uniforms{};
     std::unique_ptr<QRhiSampler> m_sampler{};
     std::array<std::unique_ptr<QRhiTexture>, kPlanarCount> m_textures{};
+    std::array<QByteArray, kPlanarCount> m_packedPlanes{};
     std::unique_ptr<QRhiShaderResourceBindings> m_bindings{};
     std::unique_ptr<QRhiGraphicsPipeline> m_pipeline{};
+    const std::shared_ptr<std::atomic<quint64>> m_renderedFrames;
 };
 
 void VideoItemRenderer::resetPipeline()
@@ -234,17 +195,25 @@ void VideoItemRenderer::resetPipeline()
     m_pipeline.reset();
     m_bindings.reset();
     m_textures = {};
+    m_packedPlanes = {};
     m_imported.reset();
+    m_consumer.reset();
     m_dirty = true;
 }
 
 void VideoItemRenderer::initialize(QRhiCommandBuffer* cb)
 {
-    const QVector<quint32> format{renderTarget()->renderPassDescriptor()->serializedFormat()};
-    if (m_passFormat != format)
+    QRhiRenderTarget* target{renderTarget()};
+    QRhiTexture* color{colorTexture() ? colorTexture() : resolveTexture()};
+    const QRhiTexture::Format format{color ? color->format() : QRhiTexture::UnknownFormat};
+    if (m_target != target || m_passId != target->renderPassDescriptor()->globalResourceId()
+        || m_samples != target->sampleCount() || m_targetFormat != format)
     {
         resetPipeline();
-        m_passFormat = format;
+        m_target = target;
+        m_passId = target->renderPassDescriptor()->globalResourceId();
+        m_samples = target->sampleCount();
+        m_targetFormat = format;
     }
     if (m_device == rhi() && m_vertices)
         return;
@@ -267,50 +236,70 @@ void VideoItemRenderer::initialize(QRhiCommandBuffer* cb)
 
 void VideoItemRenderer::synchronize(QQuickRhiItem* item)
 {
+    const QElapsedTimer timer{startRenderTimer()};
     VideoItem* source{static_cast<VideoItem*>(item)};
-    bool released{};
     {
         std::lock_guard lock{source->m_mutex};
         if (m_revision == source->m_revision)
             return;
         m_revision = source->m_revision;
-        if (source->m_pendingFrame.gpuFrame.valid())
-        {
-            source->captureSnapshotLocked(true);
-            released = true;
-        }
         m_frame = source->m_pendingFrame;
-        m_snapshot = source->m_snapshot;
+        source->m_pendingFrame.gpuFrame = {};
+        m_slot = source->m_slot;
+        // The steady-state path needs no per-publication GUI event unless a
+        // property observer actually tracks the transient mailbox lease.
+        static const QMetaMethod gpuSignal{QMetaMethod::fromSignal(&VideoItem::gpuStateChanged)};
+        m_notifyLease = m_frame.gpuFrame.slotLease && source->isSignalConnected(gpuSignal);
+        m_notifyGpuState = source->m_gpuZeroCopyActive != static_cast<bool>(m_slot);
+        if (!m_slot && !m_frame.valid())
+            resetPipeline();
     }
-    if (released)
-        emit leaseReleased();
     m_dirty = true;
+    VideoItem::recordTiming(VideoItem::TimingKind::Synchronize, timer);
 }
 
-bool VideoItemRenderer::createPipeline(const QSize& size, bool nv12, std::shared_ptr<VideoItem::Snapshot> snapshot)
+bool VideoItemRenderer::createPipeline(const QSize& size, PixelFormat format, std::shared_ptr<PrivateVideoTexture> texture)
 {
     resetPipeline();
-    m_imported = std::move(snapshot);
-    const QShader vertex{readShader(QStringLiteral(":/shaders/video.vert.qsb"))};
-    const QShader fragment{readShader(nv12 ? QStringLiteral(":/shaders/nv12.frag.qsb") : QStringLiteral(":/shaders/yuv420p.frag.qsb"))};
+    m_imported = std::move(texture);
+    const bool p010{m_imported && m_imported->format() == SharedPixelFormat::P010};
+    const bool bgra{format == PixelFormat::Bgra32};
+    const bool nv12{format == PixelFormat::Nv12};
+    static const QShader vertex{readShader(QStringLiteral(":/shaders/video.vert.qsb"))};
+    static const QShader bgraFragment{readShader(QStringLiteral(":/shaders/bgra.frag.qsb"))};
+    static const QShader p010Fragment{readShader(QStringLiteral(":/shaders/p010.frag.qsb"))};
+    static const QShader nv12Fragment{readShader(QStringLiteral(":/shaders/nv12.frag.qsb"))};
+    static const QShader planarFragment{readShader(QStringLiteral(":/shaders/yuv420p.frag.qsb"))};
+    const QShader& fragment{bgra ? bgraFragment : p010 ? p010Fragment : nv12 ? nv12Fragment : planarFragment};
     if (!vertex.isValid() || !fragment.isValid())
+    {
+        resetPipeline();
         return false;
+    }
 
     using Binding = QRhiShaderResourceBinding;
     QList<Binding> bindings{Binding::uniformBuffer(kUniformBinding, Binding::VertexStage | Binding::FragmentStage, m_uniforms.get())};
-    const int planes{nv12 ? kSemiPlanarCount : kPlanarCount};
+    const int planes{bgra ? kPackedCount : nv12 || p010 ? kSemiPlanarCount : kPlanarCount};
     for (int plane{0}; plane < planes; ++plane)
     {
-        const QRhiTexture::Format format{nv12 && plane != 0 ? QRhiTexture::RG8 : QRhiTexture::R8};
-        m_textures[plane].reset(m_device->newTexture(format, plane == 0 ? size : chromaSize(size)));
+        const QRhiTexture::Format planeFormat{bgra ? QRhiTexture::BGRA8
+            : p010 ? (plane == 0 ? QRhiTexture::R16 : QRhiTexture::RG16)
+            : nv12 && plane != 0 ? QRhiTexture::RG8 : QRhiTexture::R8};
+        m_textures[plane].reset(m_device->newTexture(planeFormat, plane == 0 ? size : chromaSize(size)));
         if (!(m_imported ? m_imported->importPlane(m_textures[plane].get()) : m_textures[plane]->create()))
+        {
+            resetPipeline();
             return false;
+        }
         bindings.append(Binding::sampledTexture(kTextureBindingBase + plane, Binding::FragmentStage, m_textures[plane].get(), m_sampler.get()));
     }
     m_bindings.reset(m_device->newShaderResourceBindings());
     m_bindings->setBindings(bindings.cbegin(), bindings.cend());
     if (!m_bindings->create())
+    {
+        resetPipeline();
         return false;
+    }
     QRhiVertexInputLayout layout{};
     layout.setBindings({{kVertexStride}});
     layout.setAttributes({{0, 0, QRhiVertexInputAttribute::Float2, 0}});
@@ -327,23 +316,45 @@ bool VideoItemRenderer::createPipeline(const QSize& size, bool nv12, std::shared
     return false;
 }
 
-bool VideoItemRenderer::prepareFrame(QRhiResourceUpdateBatch* updates)
+int32_t VideoItemRenderer::prepareGpuFrame()
 {
-    if (!m_dirty && m_pipeline)
-        return true;
-    const QSize size{m_frame.width, m_frame.height};
-    if (m_snapshot)
+    const GpuVideoFrame& gpu{m_frame.gpuFrame};
+    if (!m_vertices || !m_slot)
+        return SharedFrameConsumer::kFailure;
+    std::shared_ptr<PrivateVideoTexture> texture{};
     {
-        if (m_snapshot->compatible(m_device)
-            && ((m_pipeline && m_imported == m_snapshot) || createPipeline(size, true, m_snapshot)))
+        std::lock_guard lock{m_slot->m_mutex};
+        texture = m_slot->m_texture;
+        if (!gpu.slotLease)
         {
-            m_dirty = false;
-            return true;
+            m_frame.colorSpace = m_slot->m_colorSpace;
+            m_frame.colorRange = m_slot->m_colorRange;
         }
-        if (!m_snapshot->readback(m_frame))
-            return false;
     }
-    if (m_frame.format != PixelFormat::Yuv420p && m_frame.format != PixelFormat::Nv12)
+    if (gpu.slotLease && (!texture || !texture->compatible(m_device)
+        || texture->size() != QSize{gpu.width, gpu.height} || texture->format() != gpu.sharedFormat))
+    {
+        texture = std::make_shared<PrivateVideoTexture>();
+        const int32_t result{texture->create(m_device, gpu)};
+        if (result != SharedFrameConsumer::kSuccess)
+            return result;
+    }
+    if (!texture || !texture->compatible(m_device))
+        return SharedFrameConsumer::kFailure;
+    const QSize size{texture->size()};
+    m_frame.width = size.width();
+    m_frame.height = size.height();
+    if ((!m_pipeline || m_imported != texture)
+        && !createPipeline(size, texture->format() == SharedPixelFormat::Bgra8 ? PixelFormat::Bgra32 : PixelFormat::Nv12, texture))
+        return SharedFrameConsumer::kFailure;
+    return gpu.slotLease ? m_consumer.open(m_device, gpu) : SharedFrameConsumer::kSuccess;
+}
+
+bool VideoItemRenderer::prepareCpuFrame(QRhiResourceUpdateBatch* updates)
+{
+    const QSize size{m_frame.width, m_frame.height};
+    if (m_frame.format != PixelFormat::Yuv420p && m_frame.format != PixelFormat::Nv12
+        && m_frame.format != PixelFormat::Bgra32)
     {
         VideoFrame converted{};
         const mymedia::base::Status status{m_converter.convert(m_frame, PixelFormat::Yuv420p, converted)};
@@ -355,18 +366,21 @@ bool VideoItemRenderer::prepareFrame(QRhiResourceUpdateBatch* updates)
         m_frame = std::move(converted);
     }
     const bool nv12{m_frame.format == PixelFormat::Nv12};
-    if (!m_pipeline || m_imported || m_textures.front()->pixelSize() != size || nv12 != (m_textures.back() == nullptr))
+    const bool bgra{m_frame.format == PixelFormat::Bgra32};
+    if (!m_pipeline || m_imported || m_textures.front()->pixelSize() != size
+        || bgra != (m_textures.front()->format() == QRhiTexture::BGRA8)
+        || (!bgra && nv12 != (m_textures.back() == nullptr)))
     {
-        if (!createPipeline(size, nv12))
+        if (!createPipeline(size, m_frame.format))
         {
             qWarning() << "Could not initialize video pipeline for" << size;
             return false;
         }
     }
-    const int planes{nv12 ? kSemiPlanarCount : kPlanarCount};
+    const int planes{bgra ? kPackedCount : nv12 ? kSemiPlanarCount : kPlanarCount};
     for (int plane{0}; plane < planes; ++plane)
     {
-        if (!uploadPlane(updates, m_textures[plane].get(), m_frame, plane))
+        if (!uploadPlane(updates, m_textures[plane].get(), m_frame, plane, m_packedPlanes[plane]))
         {
             qWarning() << "Invalid video plane" << plane;
             return false;
@@ -378,19 +392,71 @@ bool VideoItemRenderer::prepareFrame(QRhiResourceUpdateBatch* updates)
 
 void VideoItemRenderer::render(QRhiCommandBuffer* cb)
 {
+    const QElapsedTimer renderTimer{startRenderTimer()};
     const QSize size{renderTarget()->pixelSize()};
     QRhiResourceUpdateBatch* updates{rhi()->nextResourceUpdateBatch()};
-    const bool draw{m_vertices && (m_snapshot || m_frame.valid()) && prepareFrame(updates)};
+    m_consumer.discardInactive();
+    GpuVideoFrame& gpu{m_frame.gpuFrame};
+    const bool consume{gpu.valid()};
+    if (!consume && gpu.slotLease)
+        gpu = {}; // An invalidated publication was never acquired.
+    bool draw{m_pipeline && !m_dirty};
+    int32_t result{SharedFrameConsumer::kSuccess};
+    if (m_dirty && m_slot)
+    {
+        result = prepareGpuFrame();
+        draw = result == SharedFrameConsumer::kSuccess;
+    }
+    else if (consume)
+    {
+        // A shared publication without its snapshot slot must still report a
+        // failure so the producer can degrade to the next output path.
+        result = SharedFrameConsumer::kFailure;
+        draw = false;
+    }
+    else if (m_dirty && m_vertices && m_frame.valid())
+        draw = prepareCpuFrame(updates);
     if (draw)
     {
         VideoUniforms uniforms{};
-        VideoGeometry::buildColorRows(m_frame.width, m_frame.height, uniforms);
+        const bool p010{m_imported && m_imported->format() == SharedPixelFormat::P010};
+        VideoGeometry::buildColorRows(m_frame.width, m_frame.height, uniforms,
+            p010 ? ColorSpace::Bt709 : m_frame.colorSpace, p010 ? ColorRange::Limited : m_frame.colorRange);
         uniforms.rect = VideoGeometry::letterboxNdc(size.width(), size.height(), m_frame.width, m_frame.height);
         updates->updateDynamicBuffer(m_uniforms.get(), 0, sizeof(uniforms), &uniforms);
     }
-    cb->beginPass(renderTarget(), Qt::black, {1.0F, 0}, updates);
+    QRhiCommandBuffer::BeginPassFlags flags{};
+    if (consume && draw)
+        flags |= QRhiCommandBuffer::ExternalContent;
+    cb->beginPass(renderTarget(), Qt::black, {1.0F, 0}, updates, flags);
+    if (consume)
+    {
+        if (draw)
+        {
+            const QElapsedTimer captureTimer{startRenderTimer()};
+            // beginExternal flushes the queued pass setup; endExternal restores
+            // the render target and RHI cache before the draw is recorded.
+            cb->beginExternal();
+            result = m_consumer.copy(gpu.slotIndex, *m_imported);
+            cb->endExternal();
+            VideoItem::recordTiming(VideoItem::TimingKind::SnapshotCapture, captureTimer);
+        }
+        draw = result == SharedFrameConsumer::kSuccess;
+        if (draw && m_slot)
+        {
+            std::lock_guard lock{m_slot->m_mutex};
+            m_slot->m_texture = m_imported;
+            m_slot->m_colorSpace = m_frame.colorSpace;
+            m_slot->m_colorRange = m_frame.colorRange;
+        }
+        else
+            m_consumer.reset();
+        gpu.slotLease->finishConsumption(result);
+        gpu = {};
+    }
     if (draw)
     {
+        m_dirty = false;
         cb->setGraphicsPipeline(m_pipeline.get());
         cb->setViewport(QRhiViewport{0, 0, float(size.width()), float(size.height())});
         cb->setShaderResources(m_bindings.get());
@@ -399,8 +465,12 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
         cb->draw(kVertexCount);
     }
     cb->endPass();
-    if (draw)
-        emit frameDrawn(m_revision, m_imported != nullptr);
+    const quint64 rendered{draw ? m_renderedFrames->fetch_add(1U, std::memory_order_relaxed) + 1U : 0U};
+    if (m_notifyLease || (draw && (m_notifyGpuState || rendered % kRenderedSignalStride == 0U)))
+        emit renderStateChanged(m_revision, draw && m_imported != nullptr, rendered, m_notifyLease);
+    m_notifyLease = false;
+    m_notifyGpuState = false;
+    VideoItem::recordTiming(VideoItem::TimingKind::Render, renderTimer);
 }
 
 VideoItem::VideoItem(QQuickItem* parent) : QQuickRhiItem{parent}
@@ -422,19 +492,40 @@ void VideoItem::onVideoFrame(VideoFrame frame)
 {
     if (!frame.valid())
         return;
+    bool notifyGpuState{};
     {
         std::lock_guard lock{m_mutex};
-        if (!m_paneActive || m_paused)
+        // An empty paused delegate may receive one seek landing frame.
+        if (!m_paneActive || (m_paused && (m_slot || m_pendingFrame.valid())))
             return;
-        if (!frame.gpuFrame.valid())
+        if (frame.gpuFrame.valid())
         {
-            m_snapshot.reset();
-            m_gpuZeroCopyActive = false;
+            if (!m_slot)
+                m_slot = std::make_shared<SnapshotSlot>();
+            notifyGpuState = !m_pendingFrame.gpuFrame.slotLease;
+        }
+        else
+        {
+            m_slot.reset();
+            notifyGpuState = std::exchange(m_gpuZeroCopyActive, false)
+                || m_pendingFrame.gpuFrame.slotLease != nullptr;
         }
         std::swap(frame, m_pendingFrame);
         ++m_revision;
     }
-    if (!m_updateScheduled.exchange(true))
+    if (notifyGpuState)
+    {
+        if (QThread::currentThread() == thread())
+            emit gpuStateChanged();
+        else
+            QMetaObject::invokeMethod(this, &VideoItem::gpuStateChanged, Qt::QueuedConnection);
+    }
+    if (QThread::currentThread() == thread())
+    {
+        m_updateScheduled.store(false, std::memory_order_release);
+        publishFrame();
+    }
+    else if (!m_updateScheduled.exchange(true))
         QMetaObject::invokeMethod(this, &VideoItem::publishFrame, Qt::QueuedConnection);
 }
 
@@ -453,18 +544,6 @@ void VideoItem::submitGpuFrame(const GpuVideoFrame& frame)
     onVideoFrame(std::move(next));
 }
 
-void VideoItem::captureSnapshotLocked(bool reuse)
-{
-    GpuVideoFrame& gpu{m_pendingFrame.gpuFrame};
-    if (window())
-    {
-        const std::shared_ptr<Snapshot> copy{Snapshot::capture(gpu, reuse ? m_snapshot : nullptr)};
-        if (copy)
-            m_snapshot = copy;
-    }
-    gpu = {};
-}
-
 void VideoItem::setPaneActive(bool active)
 {
     {
@@ -478,14 +557,103 @@ void VideoItem::setPaneActive(bool active)
 
 void VideoItem::setPausedSnapshot(bool paused)
 {
+    bool dropped{};
     {
         std::lock_guard lock{m_mutex};
-        m_paused = paused;
-        if (!paused || !m_pendingFrame.gpuFrame.valid())
+        if (m_paused == paused)
             return;
-        captureSnapshotLocked(false);
+        m_paused = paused;
+        if (paused && m_pendingFrame.gpuFrame.slotLease)
+        {
+            const PausedFrame cached{completedSnapshot(m_slot)};
+            if (cached.slot)
+            {
+                // Only a completed private copy can supersede the pending publication.
+                m_pendingFrame = cached.frame;
+                dropped = true;
+            }
+        }
         ++m_revision;
     }
+    if (dropped)
+        emit gpuStateChanged();
+    publishFrame();
+}
+
+VideoItem::PausedFrame VideoItem::completedSnapshot(const std::shared_ptr<SnapshotSlot>& slot)
+{
+    if (!slot)
+        return {};
+    std::lock_guard lock{slot->m_mutex};
+    if (!slot->m_texture)
+        return {};
+    VideoFrame frame{};
+    frame.width = slot->m_texture->size().width();
+    frame.height = slot->m_texture->size().height();
+    frame.colorSpace = slot->m_colorSpace;
+    frame.colorRange = slot->m_colorRange;
+    return {frame, slot};
+}
+
+VideoItem::PausedFrame VideoItem::pausedFrame() const
+{
+    std::lock_guard lock{m_mutex};
+    if (!m_paused)
+        return {};
+    if (m_slot)
+        return completedSnapshot(m_slot);
+    if (!m_pendingFrame.valid() || m_pendingFrame.gpuFrame.slotLease)
+        return {};
+    return {m_pendingFrame, {}};
+}
+
+void VideoItem::restorePausedFrame(const PausedFrame& saved)
+{
+    const PausedFrame ready{saved.slot ? completedSnapshot(saved.slot) : saved};
+    if (!ready.slot && (!ready.frame.valid() || ready.frame.gpuFrame.slotLease))
+        return;
+    {
+        std::lock_guard lock{m_mutex};
+        if (!m_paused || !m_paneActive || m_pendingFrame.gpuFrame.slotLease)
+            return;
+        m_pendingFrame = ready.frame;
+        m_slot = ready.slot;
+        ++m_revision;
+    }
+    publishFrame();
+}
+
+VideoItem::PendingCapture VideoItem::takePendingCapture()
+{
+    PendingCapture capture{};
+    {
+        std::lock_guard lock{m_mutex};
+        if (!m_paused || !m_slot)
+            return {};
+        // If synchronize already ran, only the slot follows the in-flight render.
+        capture = {std::exchange(m_pendingFrame, {}), std::exchange(m_slot, {})};
+        ++m_revision;
+    }
+    if (capture.publication.gpuFrame.slotLease)
+        emit gpuStateChanged();
+    publishFrame();
+    return capture;
+}
+
+void VideoItem::resumeCapture(PendingCapture& capture)
+{
+    if (!capture.publication.gpuFrame.valid())
+        return;
+    {
+        std::lock_guard lock{m_mutex};
+        if (!m_paused || !m_paneActive)
+            return;
+        m_pendingFrame = std::move(capture.publication);
+        m_slot = std::move(capture.slot);
+        capture = {};
+        ++m_revision;
+    }
+    emit gpuStateChanged();
     publishFrame();
 }
 
@@ -497,7 +665,6 @@ void VideoItem::publishFrame()
         std::lock_guard lock{m_mutex};
         size = {m_pendingFrame.width, m_pendingFrame.height};
     }
-    emit gpuStateChanged();
     if (size != m_frameSize)
     {
         const bool hadFrame{hasFrame()};
@@ -512,13 +679,16 @@ void VideoItem::publishFrame()
 void VideoItem::clear()
 {
     VideoFrame previous{};
+    bool gpuStateWasActive{};
     {
         std::lock_guard lock{m_mutex};
         std::swap(previous, m_pendingFrame);
-        m_snapshot.reset();
-        m_gpuZeroCopyActive = false;
+        m_slot.reset();
+        gpuStateWasActive = std::exchange(m_gpuZeroCopyActive, false) || previous.gpuFrame.slotLease != nullptr;
         ++m_revision;
     }
+    if (gpuStateWasActive)
+        emit gpuStateChanged();
     publishFrame();
 }
 
@@ -540,7 +710,7 @@ int VideoItem::frameHeight() const
 }
 quint64 VideoItem::renderedFrames() const
 {
-    return m_renderedFrames;
+    return m_renderedFrames->load(std::memory_order_relaxed);
 }
 
 bool VideoItem::gpuZeroCopyActive() const
@@ -552,7 +722,45 @@ bool VideoItem::gpuZeroCopyActive() const
 bool VideoItem::hasGpuLease() const
 {
     std::lock_guard lock{m_mutex};
-    return m_pendingFrame.gpuFrame.lease != nullptr;
+    return m_pendingFrame.gpuFrame.slotLease != nullptr;
+}
+
+void VideoItem::resetRenderTelemetry(bool enable)
+{
+    RenderTimingStore& store{renderTimingStore()};
+    std::lock_guard lock{store.m_mutex};
+    store.m_telemetry = {};
+    RenderTimingStore::m_enabled.store(enable, std::memory_order_release);
+}
+
+VideoItem::RenderTelemetry VideoItem::renderTelemetry()
+{
+    RenderTimingStore& store{renderTimingStore()};
+    std::lock_guard lock{store.m_mutex};
+    return store.m_telemetry;
+}
+
+void VideoItem::recordTiming(TimingKind kind, const QElapsedTimer& timer)
+{
+    if (!timer.isValid())
+        return;
+    const std::int64_t elapsedUs{timer.nsecsElapsed() / kNanosecondsPerMicrosecond};
+    RenderTimingStore& store{renderTimingStore()};
+    std::lock_guard lock{store.m_mutex};
+    if (!RenderTimingStore::m_enabled.load(std::memory_order_relaxed))
+        return;
+    switch (kind)
+    {
+    case TimingKind::Synchronize:
+        appendTiming(store.m_telemetry.synchronizeUs, elapsedUs);
+        break;
+    case TimingKind::SnapshotCapture:
+        appendTiming(store.m_telemetry.snapshotCaptureUs, elapsedUs);
+        break;
+    case TimingKind::Render:
+        appendTiming(store.m_telemetry.renderUs, elapsedUs);
+        break;
+    }
 }
 
 #include "video_item.moc"

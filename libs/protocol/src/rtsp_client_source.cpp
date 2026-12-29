@@ -1,4 +1,7 @@
 #include <mymedia/protocol/rtsp_client_source.h>
+#include <array>
+#include <algorithm>
+#include <string_view>
 #include "client_internal.h"
 
 namespace mymedia::protocol
@@ -19,6 +22,9 @@ constexpr unsigned kChannelPair{2};
 constexpr unsigned kMaxChannel{255};
 constexpr uint32_t kDefaultTimeoutSec{60};
 constexpr uint32_t kHalfSecondMs{500};
+constexpr std::chrono::milliseconds kMinimumKeepAlive{1};
+constexpr View kScheme{"rtsp://"};
+constexpr View kSchemeRelative{"//"};
 constexpr View kVersion{"RTSP/1.0"};
 enum class Step
 {
@@ -43,8 +49,7 @@ public:
     Status start() override
     {
         const ParsedUrl& url{m_transport.url()};
-        m_origin = "rtsp://" + authority(url);
-        m_uri = m_origin + target(url);
+        m_uri = "rtsp://" + authority(url) + target(url);
         return request("OPTIONS", m_uri);
     }
     Status feed(const uint8_t* data, std::size_t size) override
@@ -122,14 +127,37 @@ public:
     }
     Status keepAlive() override
     {
-        m_transport.keepAliveAfter(m_interval);
+        if (m_expectedSequence)
+            return Status::Error(ErrorCode::OpenFailed, "Missing RTSP keep-alive response");
+        scheduleKeepAlive();
         return request("OPTIONS", m_uri);
     }
 
 private:
+    bool sameOrigin(const std::string& value) const
+    {
+        ParsedUrl parsed{};
+        if (!parseProtocolUrl(value, parsed).ok() || !parsed.userInfo.empty())
+            return false;
+        const ParsedUrl& original{m_transport.url()};
+        return parsed.scheme == original.scheme && lower(parsed.host) == lower(original.host)
+            && parsed.port == original.port;
+    }
+
+    void scheduleKeepAlive()
+    {
+        const std::chrono::milliseconds serverHalf{int64_t{m_serverTimeoutSec} * kHalfSecondMs};
+        const std::chrono::milliseconds readTimeout{m_transport.readTimeoutMs()};
+        const std::chrono::milliseconds interval{readTimeout.count() ? std::min(serverHalf, readTimeout / 2) : serverHalf};
+        m_transport.keepAliveAfter(std::max(interval, kMinimumKeepAlive));
+    }
+
     Status request(const std::string& method, const std::string& uri, const std::string& extra = {})
     {
-        std::string text{method + " " + uri + " RTSP/1.0\r\nCSeq: " + std::to_string(++m_sequence) + "\r\n"};
+        if (!sameOrigin(uri))
+            return invalid("Unsafe RTSP URI");
+        m_expectedSequence = ++m_sequence;
+        std::string text{method + " " + uri + " RTSP/1.0\r\nCSeq: " + std::to_string(m_expectedSequence) + "\r\n"};
         if (!m_session.empty())
             text += "Session: " + m_session + "\r\n";
         text += basicAuthorization(m_transport.url());
@@ -140,14 +168,48 @@ private:
     {
         if (control.empty() || control == "*")
             return m_uri;
-        if (control.substr(0, 7) == "rtsp://")
+        control = control.substr(0, control.find('#'));
+        if (lower(control.substr(0, kScheme.size())) == kScheme)
             return std::string{control};
+        if (control.substr(0, kSchemeRelative.size()) == kSchemeRelative)
+            return "rtsp:" + std::string{control};
+        if (control.find(':') < control.find_first_of("/?"))
+            return {};
+
+        // Relative RTSP track names extend the presentation path. Keep the
+        // session query after the path unless the control supplies its own.
+        View base{m_base.empty() ? m_uri : m_base};
+        base = base.substr(0, base.find('#'));
+        const View path{base.substr(0, base.find('?'))};
+        const std::size_t query{control.find('?')};
+        const View suffix{query == View::npos ? base.substr(path.size()) : control.substr(query)};
+        control = control.substr(0, query);
+        if (control.empty())
+            return std::string{path}.append(suffix);
+
+        const std::size_t root{std::min(path.size(), path.find('/', kScheme.size()))};
+        std::string result{control.front() == '/' ? path.substr(0, root) : path};
         if (control.front() == '/')
-            return m_origin + std::string{control};
-        std::string base{m_base.empty() ? m_origin + m_transport.url().path : m_base};
-        if (base.back() != '/')
-            base += '/';
-        return base + std::string{control};
+            control.remove_prefix(1);
+        else if (result.size() > root && result.back() == '/')
+            result.pop_back();
+        for (;;)
+        {
+            const bool last{control.find('/') == View::npos};
+            const View segment{take(control, '/')};
+            if (segment == ".." && result.size() > root)
+                result.resize(result.rfind('/'));
+            if (segment != "." && segment != "..")
+            {
+                result += '/';
+                result += segment;
+            }
+            else if (last)
+                result += '/';
+            if (last)
+                break;
+        }
+        return result.append(suffix);
     }
     Status describe(View headers, View body)
     {
@@ -156,11 +218,13 @@ private:
         if (!status.ok())
             return status;
         m_base = headerValue(headers, "content-base");
+        if (!m_base.empty() && !sameOrigin(m_base))
+            return invalid("Cross-origin RTSP Content-Base");
         if (!sdp.control.empty() && sdp.control != "*")
             m_uri = resolve(sdp.control);
+        if (!sameOrigin(m_uri))
+            return invalid("Unsafe RTSP control URI");
         m_info = sdp.mediaInfo;
-        if (m_info.hasVideo() || m_info.hasAudio())
-            m_transport.config(m_info);
         std::stable_sort(sdp.tracks.begin(), sdp.tracks.end(), [](const RtspTrackInfo& a, const RtspTrackInfo& b) {
             return a.mediaType == engine::MediaType::Video && b.mediaType == engine::MediaType::Audio;
         });
@@ -168,6 +232,8 @@ private:
         {
             Track track{};
             track.m_uri = resolve(info.control);
+            if (!sameOrigin(track.m_uri))
+                return invalid("Unsafe RTSP track control URI");
             track.m_channel = static_cast<unsigned>(m_tracks.size()) * kChannelPair;
             StreamParserCallbacks callbacks{m_transport.callbacks()};
             if (!info.isMp2t)
@@ -183,6 +249,8 @@ private:
             track.m_parser = std::make_unique<RtpDepacketizer>(info, std::move(callbacks), m_transport.limit());
             m_tracks.push_back(std::move(track));
         }
+        if (m_info.hasVideo() || m_info.hasAudio())
+            m_transport.config(m_info);
         m_step = Step::Setup;
         return setup();
     }
@@ -211,10 +279,17 @@ private:
         }
         if (!successResponse(first, kVersion))
             return Status::Error(ErrorCode::OpenFailed, "RTSP request rejected");
+        const View responseSequence{headerValue(headers, "cseq")};
+        unsigned responseNumber{};
+        if (!m_expectedSequence || !parseInteger(responseSequence, responseNumber) || responseNumber != m_expectedSequence)
+            return invalid("Unexpected RTSP CSeq");
+        m_expectedSequence = 0;
         View session{headerValue(headers, "session")};
         if (!session.empty())
         {
             m_session = trim(take(session, ';'));
+            if (!validControlField(m_session))
+                return invalid("Invalid RTSP session");
             while (!session.empty())
             {
                 View option{trim(take(session, ';'))};
@@ -222,7 +297,7 @@ private:
                 {
                     uint32_t seconds{};
                     if (parseInteger(trim(option), seconds) && seconds)
-                        m_interval = std::chrono::milliseconds{int64_t{seconds} * kHalfSecondMs};
+                        m_serverTimeoutSec = seconds;
                 }
             }
         }
@@ -236,23 +311,35 @@ private:
         case Step::Setup:
         {
             View transport{headerValue(headers, "transport")};
+            if (lower(trim(take(transport, ';'))) != "rtp/avp/tcp" || transport.find(',') != View::npos)
+                return invalid("RTSP server did not negotiate RTP/AVP/TCP");
+            unsigned rtpChannel{};
+            unsigned rtcpChannel{};
+            bool foundChannels{};
             while (!transport.empty())
             {
                 View option{trim(take(transport, ';'))};
                 if (lower(take(option, '=')) == "interleaved")
                 {
-                    unsigned channel{};
-                    if (!parseInteger(take(option, '-'), channel) || channel > kMaxChannel)
+                    unsigned channelEnd{};
+                    if (foundChannels || !parseInteger(take(option, '-'), rtpChannel) || !parseInteger(option, channelEnd)
+                        || rtpChannel > kMaxChannel || channelEnd > kMaxChannel || channelEnd != rtpChannel + 1U)
                         return invalid("Invalid RTP channel");
-                    m_tracks[m_index].m_channel = channel;
+                    rtcpChannel = channelEnd;
+                    foundChannels = true;
                 }
             }
+            if (!foundChannels || m_usedChannels[rtpChannel] || m_usedChannels[rtcpChannel])
+                return invalid("RTSP interleaved channels are missing or duplicated");
+            m_usedChannels[rtpChannel] = true;
+            m_usedChannels[rtcpChannel] = true;
+            m_tracks[m_index].m_channel = rtpChannel;
             ++m_index;
             return setup();
         }
         case Step::Play:
             m_step = Step::Streaming;
-            m_transport.keepAliveAfter(m_interval);
+            scheduleKeepAlive();
             break;
         case Step::Streaming:
             break;
@@ -262,11 +349,13 @@ private:
 
     engine::MediaInfo m_info{};
     Step m_step{Step::Options};
-    std::string m_origin{}, m_base{}, m_uri{}, m_input{}, m_session{};
+    std::string m_base{}, m_uri{}, m_input{}, m_session{};
     std::size_t m_search{}, m_index{};
     uint32_t m_sequence{};
     std::vector<Track> m_tracks{};
-    std::chrono::milliseconds m_interval{kDefaultTimeoutSec * kHalfSecondMs};
+    uint32_t m_serverTimeoutSec{kDefaultTimeoutSec};
+    std::array<bool, kMaxChannel + 1U> m_usedChannels{};
+    uint32_t m_expectedSequence{};
 };
 } // namespace
 std::unique_ptr<WireProtocol> rtspProtocol(Transport& transport)

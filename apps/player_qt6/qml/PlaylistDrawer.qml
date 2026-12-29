@@ -10,6 +10,8 @@ FocusScope {
     required property bool drawerOpen
     readonly property bool editing: pathField.activeFocus
     signal closeRequested()
+    signal addFilesRequested()
+    signal addPathRequested(string path)
 
     width: Theme.drawerWidth
     enabled: drawer.drawerOpen
@@ -29,7 +31,7 @@ FocusScope {
     function addPath(): void {
         const path = pathField.text.trim()
         if (path.length > 0) {
-            drawer.controller.playlistModel.addFile(path)
+            drawer.addPathRequested(path)
             pathField.clear()
         }
     }
@@ -88,6 +90,12 @@ FocusScope {
                 }
             }
             Item { Layout.fillWidth: true }
+            CinemaButton {
+                objectName: "btnPlaylistAddFiles"
+                icon.source: Theme.iconUrl("folder")
+                tooltipText: qsTr("Add files to playlist")
+                onClicked: drawer.addFilesRequested()
+            }
             CinemaButton {
                 icon.source: Theme.iconUrl("close")
                 tooltipText: qsTr("Close playlist")

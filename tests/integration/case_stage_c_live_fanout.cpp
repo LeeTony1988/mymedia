@@ -1,3 +1,4 @@
+#include "scoped_test_file.h"
 #include "stage_c_media.h"
 #include "libs/engine/stage_c_test_helpers.h"
 #include <mymedia/protocol/http_flv_client_source.h>
@@ -24,6 +25,7 @@
 
 namespace mymedia::tests
 {
+#ifdef _WIN32
 namespace
 {
 class RejectingSink final : public engine::IMediaPacketSink
@@ -40,16 +42,6 @@ public:
     base::Status m_error{};
     std::atomic<std::size_t> m_errors{};
 };
-
-std::string makeFlvPath()
-{
-#ifdef MYMEDIA_TEST_TEMP_DIR
-    const std::filesystem::path root{MYMEDIA_TEST_TEMP_DIR};
-#else
-    const std::filesystem::path root{std::filesystem::temp_directory_path()};
-#endif
-    return (root / "stage-c-live-fanout-source.flv").string();
-}
 
 bool generateFlv(const std::string& path)
 {
@@ -89,14 +81,13 @@ bool pollSession(const std::shared_ptr<engine::PlaybackSession>& session, std::c
 
 TEST(StageCLiveFanoutTest, HttpFlvLoopbackEndToEndSingleFlight16And64FanoutWithRealDecode)
 {
-    const std::string clipPath{makeFlvPath()};
+    const ScopedTestFile clipFile{"stage-c-live-fanout-source.flv"};
+    const std::string& clipPath{clipFile.path()};
     ASSERT_TRUE(generateFlv(clipPath));
     std::ifstream input{clipPath, std::ios::binary};
     ASSERT_TRUE(input.good());
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-    std::error_code error{};
     input.close();
-    std::filesystem::remove(clipPath, error);
     ASSERT_GT(bytes.size(), 100U);
     HttpFlvLoopbackServer server{bytes, std::chrono::seconds{10}};
     ASSERT_TRUE(server.start());
@@ -184,15 +175,62 @@ TEST(StageCLiveFanoutTest, HttpFlvLoopbackEndToEndSingleFlight16And64FanoutWithR
     server.stop();
 }
 
+TEST(StageCLiveFanoutTest, RtmpStopInterruptsAllIncompleteHandshakesAndAllowsRestart)
+{
+    constexpr std::size_t kClients{3};
+    constexpr std::chrono::milliseconds kShutdownLimit{500};
+    struct ClientRuntime
+    {
+        WSADATA m_data{};
+        bool m_started{WSAStartup(MAKEWORD(2, 2), &m_data) == 0};
+        ~ClientRuntime()
+        {
+            if (m_started)
+                WSACleanup();
+        }
+    } clientRuntime{};
+    ASSERT_TRUE(clientRuntime.m_started);
+    RtmpLoopbackServer server{{}};
+    ASSERT_TRUE(server.start());
+    struct Client
+    {
+        SOCKET m_socket{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+        ~Client()
+        {
+            if (m_socket != INVALID_SOCKET)
+                ::closesocket(m_socket);
+        }
+    };
+    std::array<Client, kClients> clients{};
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(server.port());
+    for (const Client& client : clients)
+    {
+        ASSERT_NE(client.m_socket, INVALID_SOCKET);
+        ASSERT_EQ(::connect(client.m_socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)), 0);
+    }
+    const stage_c::Clock::time_point deadline{stage_c::Clock::now() + stage_c::kWaitLimit};
+    while (server.acceptedConnections() < kClients && stage_c::Clock::now() < deadline)
+        std::this_thread::sleep_for(stage_c::kPollDelay);
+    ASSERT_EQ(server.acceptedConnections(), kClients);
+    const stage_c::Clock::time_point start{stage_c::Clock::now()};
+    server.stop();
+    EXPECT_LT(stage_c::Clock::now() - start, kShutdownLimit);
+    server.stop();
+    ASSERT_TRUE(server.start());
+    EXPECT_EQ(server.acceptedConnections(), 0U);
+}
+
 TEST(StageCLiveFanoutTest, RtmpAndRtspLoopbackClientsDeliverRealDecodableVideoPackets)
 {
-    const std::string clipPath{makeFlvPath()};
+    const ScopedTestFile clipFile{"stage-c-live-fanout-source.flv"};
+    const std::string& clipPath{clipFile.path()};
     ASSERT_TRUE(generateFlv(clipPath));
     std::ifstream input{clipPath, std::ios::binary};
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-    std::error_code error{};
     input.close();
-    std::filesystem::remove(clipPath, error);
     RtmpLoopbackServer rtmp{bytes};
     ASSERT_TRUE(rtmp.start());
     auto pool{std::make_shared<protocol::IoContextPool>(2)};
@@ -296,7 +334,8 @@ TEST(StageCLiveFanoutTest, RtspInBandSpsReconnectSuppressesDegradedConfigAndPres
     ASSERT_NE(preview, nullptr);
     ASSERT_TRUE(preview->openWithSource(hub.subscribe()).ok());
     ASSERT_TRUE(preview->start().ok());
-    const std::string output{stage_c::pathFor("-in-band.mp4")};
+    const ScopedTestFile outputFile{"in-band.mp4"};
+    const std::string& output{outputFile.path()};
     engine::StreamRecorder recorder{};
     ASSERT_TRUE(recorder.start(hub, output).ok());
     const auto waitFor{[](const auto& ready) {
@@ -369,18 +408,16 @@ TEST(StageCLiveFanoutTest, RtspInBandSpsReconnectSuppressesDegradedConfigAndPres
               << " writtenAfter=" << recorder.stats().writtenPackets
               << " replayedBothGops=" << (firstGop && secondGop) << '\n';
     replay->close();
-    EXPECT_TRUE(std::filesystem::remove(output));
 }
 
 TEST(StageCLiveFanoutTest, DisconnectReconnectAndSlowRecorderIsolationZeroStall)
 {
-    const std::string clipPath{makeFlvPath()};
+    const ScopedTestFile clipFile{"stage-c-live-fanout-source.flv"};
+    const std::string& clipPath{clipFile.path()};
     ASSERT_TRUE(generateFlv(clipPath));
     std::ifstream input{clipPath, std::ios::binary};
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-    std::error_code error{};
     input.close();
-    std::filesystem::remove(clipPath, error);
     HttpFlvLoopbackServer flaky{bytes, std::chrono::milliseconds{300}};
     ASSERT_TRUE(flaky.start());
     protocol::ReconnectPolicy policy{};
@@ -421,8 +458,8 @@ TEST(StageCLiveFanoutTest, DisconnectReconnectAndSlowRecorderIsolationZeroStall)
     const std::shared_ptr<engine::PlaybackSession> session{runtime.createSession()};
     ASSERT_TRUE(session->openWithSource(source).ok());
     ASSERT_TRUE(session->start().ok());
-    const std::string recordingPath{makeFlvPath() + ".recorded.flv"};
-    std::filesystem::remove(recordingPath, error);
+    const ScopedTestFile recordingFile{"recorded.flv"};
+    const std::string& recordingPath{recordingFile.path()};
     std::shared_ptr<engine::StreamRecorder> recorder{};
     const base::Status recordingStatus{manager.startLiveRecording(url, recordingPath, recorder)};
     ASSERT_TRUE(recordingStatus.ok()) << recordingStatus.message;
@@ -460,7 +497,6 @@ TEST(StageCLiveFanoutTest, DisconnectReconnectAndSlowRecorderIsolationZeroStall)
     source.reset();
     runtime.shutdown();
     flaky.stop();
-    std::filesystem::remove(recordingPath, error);
 }
 
 TEST(StageCLiveFanoutTest, SetAudioAudibleBeforeAsyncLiveConfigActivatesAudioWhenConfigArrives)
@@ -569,4 +605,10 @@ TEST(StageCLiveFanoutTest, HttpFlvGracefulChunkedEosDeliversOnEndOfStreamWithout
     EXPECT_FALSE(stats.connected);
     client.detachSink();
 }
+#else
+TEST(StageCLiveFanoutTest, RequiresWindowsWinsock)
+{
+    GTEST_SKIP() << "Stage C loopback requires Windows Winsock";
+}
+#endif
 } // namespace mymedia::tests

@@ -98,11 +98,11 @@ Popup {
             SegmentBar {
                 Layout.fillWidth: true
                 Layout.margins: Theme.space1
-                labels: ["Protocol", "FFmpeg"]
-                selectedIndex: popup.controller.streamBackend === "protocol" ? 0 : 1
+                labels: [qsTr("Protocol"), qsTr("FFmpeg")]
+                selectedIndex: popup.controller.streamBackend === popup.controller.protocolKey ? 0 : 1
                 disabledIndex: popup.controller.protocolBackendAvailable ? -1 : 0
                 onChosen: function(index: int): void {
-                    popup.controller.streamBackend = index === 0 ? "protocol" : "ffmpeg"
+                    popup.controller.streamBackend = index === 0 ? popup.controller.protocolKey : popup.controller.ffmpegKey
                 }
             }
             CinemaMenuItem {

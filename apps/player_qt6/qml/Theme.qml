@@ -90,7 +90,8 @@ QtObject {
     readonly property int wideLayout: 32
     readonly property int wideColumns: 8
     readonly property int percentage: 100
-    readonly property int maxConsoleGain: 2
+    readonly property string playingState: "Playing"
+    readonly property string pausedState: "Paused"
     readonly property int mixAll: 1
     readonly property int focusOnly: 0
     readonly property int consoleDivider: 2

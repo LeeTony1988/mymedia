@@ -28,7 +28,7 @@
       "cacheVariables": {
         "CMAKE_CXX_COMPILER": "g++",
         "MYMEDIA_BUILD_SHARED": "ON",
-                "MYMEDIA_BUILD_QT6_PLAYER": "ON",
+        "MYMEDIA_BUILD_QT6_PLAYER": "ON",
         "MYMEDIA_BUILD_PROTOCOL": "OFF",
         "MYMEDIA_BUILD_TESTS": "ON"
       },
@@ -59,7 +59,7 @@
       "cacheVariables": {
         "CMAKE_CXX_COMPILER": "cl.exe",
         "MYMEDIA_BUILD_SHARED": "ON",
-                "MYMEDIA_BUILD_QT6_PLAYER": "ON",
+        "MYMEDIA_BUILD_QT6_PLAYER": "ON",
         "MYMEDIA_BUILD_PROTOCOL": "OFF",
         "MYMEDIA_BUILD_TESTS": "ON"
       },
@@ -77,7 +77,7 @@
       "cacheVariables": {
         "CMAKE_CXX_COMPILER": "g++",
         "MYMEDIA_BUILD_SHARED": "ON",
-                "MYMEDIA_BUILD_TESTS": "ON"
+        "MYMEDIA_BUILD_TESTS": "ON"
       },
       "condition": {
         "type": "equals",
@@ -156,6 +156,14 @@
       }
     },
     {
+      "name": "mingw64-static-release",
+      "configurePreset": "mingw64-static",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
       "name": "mingw64-release",
       "configurePreset": "mingw64",
       "configuration": "Release",
@@ -180,9 +188,25 @@
       }
     },
     {
+      "name": "msvc-x64-release",
+      "configurePreset": "msvc-x64",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
       "name": "linux-gcc-debug",
       "configurePreset": "linux-gcc",
       "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-gcc-release",
+      "configurePreset": "linux-gcc",
+      "configuration": "Release",
       "output": {
         "outputOnFailure": true
       }

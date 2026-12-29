@@ -2,6 +2,7 @@
 
 #include <clocale>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -46,7 +47,7 @@ bool hasExplicitGtestFilter(int argc, char* argv[])
 
 std::string extractConfigPathArg(int& argc, char* argv[])
 {
-    std::string configPath;
+    std::string configPath{};
     int writeIdx{1};
     for (int i{1}; i < argc; ++i)
     {
@@ -70,7 +71,7 @@ std::string extractConfigPathArg(int& argc, char* argv[])
 
 std::string loadFilterFromConfig(const std::string& filePath)
 {
-    std::ifstream ifs(filePath);
+    std::ifstream ifs{filePath};
     if (!ifs.is_open())
     {
         throw std::runtime_error("Failed to open test cases config: " + filePath);
@@ -172,7 +173,8 @@ int main(int argc, char* argv[])
             const std::string filter{loadFilterFromConfig(configPath)};
             if (filter.empty())
             {
-                std::cerr << "[mymedia_tests] Warning: no active test patterns in " << configPath << std::endl;
+                std::cerr << "[mymedia_tests] Error: no active test patterns in " << configPath << std::endl;
+                return EXIT_FAILURE;
             }
             else
             {
@@ -183,9 +185,17 @@ int main(int argc, char* argv[])
         catch (const std::exception& e)
         {
             std::cerr << "[mymedia_tests] " << e.what() << std::endl;
-            return 1;
+            return EXIT_FAILURE;
         }
     }
 
-    return RUN_ALL_TESTS();
+    const int result{RUN_ALL_TESTS()};
+    const int runnableTestCount{testing::UnitTest::GetInstance()->test_to_run_count()};
+    if (runnableTestCount == 0)
+    {
+        std::cerr << "[mymedia_tests] Error: gtest filter selected zero runnable tests" << std::endl;
+        return EXIT_FAILURE;
+    }
+
+    return result;
 }

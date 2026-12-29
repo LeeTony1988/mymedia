@@ -60,22 +60,23 @@ EngineRuntimeConfig budget(uint32_t slotsAvailable)
 
 void attachHost(HostD3D11Device& host, EngineRuntime& runtime)
 {
-    ASSERT_TRUE(host.initialize());
     std::cout << "[B1] adapter=" << host.adapterName().toStdString() << std::endl;
-    runtime.configureHostD3D11Device(host.device(), host.context());
+    runtime.configureDecodeAdapterLuid(host.adapterLuid());
 }
 
 void checkHardware(const Session& route)
 {
     const HwDecodeTelemetry hw{route->hwDecodeTelemetry()};
     EXPECT_EQ(hw.state, HwDecodeState::HwActive) << hw.fallbackReason;
-    EXPECT_EQ(hw.actualMode, GpuInteropMode::AutoZeroCopy);
+    EXPECT_EQ(hw.actualMode, GpuInteropMode::GpuCopy);
     EXPECT_GT(hw.hwFramesDecoded, 0U);
 }
 
 TEST(HwDecodeBudgetTest, HwBudgetCapsActiveSessionsAndFallsBackCleanlyToSw)
 {
     HostD3D11Device host{};
+    if (!host.initialize())
+        GTEST_SKIP() << "D3D11 device unavailable";
     EngineRuntime runtime{budget(kTwoSlots)};
     ASSERT_NO_FATAL_FAILURE(attachHost(host, runtime));
     std::array<Session, kFourRoutes> routes{};
@@ -146,6 +147,8 @@ TEST(HwDecodeBudgetTest, HwBudgetCapsActiveSessionsAndFallsBackCleanlyToSw)
 TEST(HwDecodeBudgetTest, HiddenPaneReleasesHwSlotAndFallbackRouteUpgradesOnNextIdr)
 {
     HostD3D11Device host{};
+    if (!host.initialize())
+        GTEST_SKIP() << "D3D11 device unavailable";
     EngineRuntime runtime{budget(kSingleSlot)};
     ASSERT_NO_FATAL_FAILURE(attachHost(host, runtime));
     std::array<Session, kTwoRoutes> routes{};
@@ -203,6 +206,8 @@ TEST(HwDecodeBudgetTest, HiddenPaneReleasesHwSlotAndFallbackRouteUpgradesOnNextI
 TEST(HwDecodeBudgetTest, FocusPriorityChangeDoesNotTearDownExistingHwContext)
 {
     HostD3D11Device host{};
+    if (!host.initialize())
+        GTEST_SKIP() << "D3D11 device unavailable";
     EngineRuntime runtime{budget(kSingleSlot)};
     ASSERT_NO_FATAL_FAILURE(attachHost(host, runtime));
     std::array<Session, kSingleSlot> routes{};

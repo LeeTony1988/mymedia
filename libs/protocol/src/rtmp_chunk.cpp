@@ -5,6 +5,8 @@ namespace mymedia::protocol
 {
 namespace
 {
+constexpr uint8_t kSetChunkSize{1};
+constexpr uint32_t kReservedChunkBit{0x80000000U};
 constexpr uint32_t kExtendedTime{0xffffff};
 constexpr uint32_t kMinCsid{2};
 constexpr uint32_t kCsidBase{64};
@@ -143,6 +145,14 @@ struct RtmpChunkAssembler::Impl
         return {};
     }
 
+    Status setInChunkSize(uint32_t size)
+    {
+        if (!size || (size & kReservedChunkBit) || size > kMaxRtmpChunkSize)
+            return invalid("Invalid RTMP chunk size");
+        m_chunkSize = size;
+        return {};
+    }
+
     Status feed(const uint8_t* data, std::size_t size)
     {
         while (size)
@@ -177,6 +187,15 @@ struct RtmpChunkAssembler::Impl
                 RtmpMessage message{std::move(ch.m_message)};
                 // Keep the previous header for compressed messages, release the body.
                 ch.m_message = {message.csid, message.timestamp, message.messageTypeId, message.messageStreamId, {}};
+                // Apply framing changes before parsing any more bytes in this feed.
+                if (message.messageTypeId == kSetChunkSize)
+                {
+                    if (message.payload.size() != sizeof(uint32_t))
+                        return invalid("Invalid RTMP chunk size length");
+                    const Status status{setInChunkSize(read32(message.payload.data()))};
+                    if (!status.ok())
+                        return status;
+                }
                 if (m_callback)
                     m_callback(std::move(message));
             }
@@ -210,9 +229,9 @@ void RtmpChunkAssembler::reset()
 {
     *m_impl = Impl{std::move(m_impl->m_callback), m_impl->m_limit};
 }
-void RtmpChunkAssembler::setInChunkSize(uint32_t size)
+Status RtmpChunkAssembler::setInChunkSize(uint32_t size)
 {
-    m_impl->m_chunkSize = std::clamp(size, 1U, kMaxRtmpChunkSize);
+    return m_impl->setInChunkSize(size);
 }
 Status RtmpChunkAssembler::encodeChunkedMessage(const RtmpMessage& message, uint32_t size, Bytes& out)
 {
