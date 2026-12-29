@@ -121,11 +121,8 @@ inline PixelFormat pixelFormat(AVPixelFormat format)
     }
 }
 
-inline VideoFrame wrapVideo(const AVFramePtr& frame, double pts, double duration)
+inline void copyVideoColorMetadata(const AVFramePtr& frame, VideoFrame& out)
 {
-    VideoFrame out{};
-    out.width = frame->width;
-    out.height = frame->height;
     switch (frame->colorspace)
     {
     case AVCOL_SPC_BT470BG:
@@ -146,6 +143,14 @@ inline VideoFrame wrapVideo(const AVFramePtr& frame, double pts, double duration
         out.colorRange = ColorRange::Full;
     else if (frame->color_range == AVCOL_RANGE_MPEG)
         out.colorRange = ColorRange::Limited;
+}
+
+inline VideoFrame wrapVideo(const AVFramePtr& frame, double pts, double duration)
+{
+    VideoFrame out{};
+    out.width = frame->width;
+    out.height = frame->height;
+    copyVideoColorMetadata(frame, out);
     out.nativeFormat = frame->format;
     out.format = pixelFormat(static_cast<AVPixelFormat>(frame->format));
     for (std::size_t i{0}; i < out.data.size(); ++i)

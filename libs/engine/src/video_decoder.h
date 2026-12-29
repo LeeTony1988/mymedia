@@ -2,8 +2,9 @@
 #define MYMEDIA_ENGINE_VIDEO_DECODER_H
 
 #include <mymedia/engine/video_frame.h>
-#include "d3d11_shared_frame_ring.h"
 #include "codec.h"
+#include "hw_device_context.h"
+#include <optional>
 
 namespace mymedia::engine
 {
@@ -17,8 +18,8 @@ public:
     // The session owns the budget reservation independently of the codec lifetime.
     base::Status open(CodecInput input, double fps = 0.0, int threadCount = 0,
                       HwDeviceContextPtr hwDevice = {}, HwDecodePreference preference = HwDecodePreference::Disabled,
-                      GpuInteropMode interop = GpuInteropMode::GpuCopy, std::optional<uint64_t> adapterLuid = {},
-                      bool enableSharedP010 = true);
+                      GpuInteropMode interop = GpuInteropMode::ZeroCopyD3D11, std::optional<uint64_t> adapterLuid = {},
+                      bool enableZeroCopyP010 = true);
     base::Status reopenSoftware(CodecInput input, int threadCount);
     int threadCount() const noexcept;
     void setDecodeTier(DecodeTier tier);
@@ -27,8 +28,6 @@ public:
     base::Status decodePacket(const AVPacket* packet, VideoFrame& out);
     // Success with an empty frame means more input is needed. EndOfFile denotes a fully drained decoder.
     base::Status receiveFrame(VideoFrame& out);
-    void invalidateSharedFrames() noexcept { m_ring.invalidate(); }
-    void sampleSync(HwDecodeTelemetry& result) const noexcept { m_ring.sample(result); }
     void flush();
     void close();
     bool hardwareActive() const noexcept;
@@ -38,12 +37,13 @@ private:
     static AVPixelFormat getHardwareFormat(AVCodecContext* context, const AVPixelFormat* formats);
     Status configureHardwareFrames(AVCodecContext* context);
     Status receiveNative(VideoFrame& out);
+    Status publishNativeFrame(AVFramePtr frame, double pts, double duration, VideoFrame& out);
+    Status requestSoftwareFallback(bool deviceRemoved);
     Codec m_codec{};
     HwDeviceContextPtr m_hwDevice{};
     AVBufferRefPtr m_hwFrames{};
-    GpuInteropMode m_interop{GpuInteropMode::GpuCopy};
-    D3D11SharedFrameRing m_ring{};
-    bool m_enableSharedP010{true};
+    GpuInteropMode m_interop{GpuInteropMode::ZeroCopyD3D11};
+    bool m_enableZeroCopyP010{true};
     HwDecodeTelemetry m_telemetry{};
     double m_frameDuration{0};
 };

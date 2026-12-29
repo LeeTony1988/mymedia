@@ -284,6 +284,7 @@ void EngineRuntime::shutdown() noexcept
         state->m_closeDispatcher.shutdown(remaining());
         state->m_threads->shutdownGroup(ThreadRole::Control, remaining());
         state->m_threads->shutdownAll(remaining());
+        state->m_hwDevice->releaseDevice();
     }};
     // A queued close may itself be waiting for this callback to return.
     // Drain it before retiring the workers, keeping the services alive.
@@ -292,13 +293,15 @@ void EngineRuntime::shutdown() noexcept
     finish();
 }
 
-void EngineRuntime::configureDecodeAdapterLuid(uint64_t adapterLuid) noexcept
+void EngineRuntime::configureHostD3D11Device(void* device, void* context, uint64_t adapterLuid) noexcept
 {
     EngineRuntimeInternal& runtime{*m_impl->m_state};
     std::lock_guard lock{runtime.m_mutex};
-    if (runtime.m_shutdown)
+    if (runtime.m_shutdown || !device || !context)
         return;
-    runtime.m_config.adapterLuid = adapterLuid;
+    runtime.m_hwDevice->configureHostDevice(device, context, adapterLuid);
+    if (runtime.m_hwDevice->hasHostDevice())
+        runtime.m_config.adapterLuid = runtime.m_hwDevice->deviceLuid();
 }
 
 AudioRouter* EngineRuntime::audioRouter() noexcept

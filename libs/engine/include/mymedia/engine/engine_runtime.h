@@ -28,8 +28,8 @@ struct EngineRuntimeConfig
     uint64_t softMemoryBudgetBytes{1800ULL * 1024ULL * 1024ULL};
     uint64_t hardMemoryBudgetBytes{2500ULL * 1024ULL * 1024ULL};
     std::optional<uint64_t> adapterLuid{};
-    bool enableSharedTextures{true};
-    bool enableSharedP010{true};
+    bool enableZeroCopy{true};
+    bool enableZeroCopyP010{true};
 };
 
 enum class MemoryPressureLevel
@@ -75,7 +75,7 @@ public:
     std::shared_ptr<StreamRecorder> createRecorder(StreamRecorderOptions options = {});
     void configureMaxStreams(std::size_t maxStreams) noexcept;
     bool submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFlag, std::function<void()> work);
-    void configureDecodeAdapterLuid(uint64_t adapterLuid) noexcept;
+    void configureHostD3D11Device(void* device, void* context, uint64_t adapterLuid) noexcept;
     AudioRouter* audioRouter() noexcept;
     base::Status attachAudioDevice(IAudioDevice* device);
     void detachAudioDevice() noexcept;

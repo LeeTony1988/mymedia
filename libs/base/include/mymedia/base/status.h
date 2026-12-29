@@ -18,7 +18,8 @@ enum class ErrorCode
     Aborted,
     NotSupported,
     InternalError,
-    ResourceExhausted
+    ResourceExhausted,
+    HardwareDecodeUnavailable
 };
 
 struct Status

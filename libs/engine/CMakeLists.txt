@@ -12,7 +12,6 @@ add_library(mymedia_engine_internal STATIC
     src/thread_manager.cpp
     src/demux_elastic_group.cpp
     src/hw_device_context.cpp
-    src/d3d11_shared_frame_ring.cpp
     src/live_stream_hub.cpp
     src/ffmpeg_file_source.cpp)
 set_target_properties(mymedia_engine_internal PROPERTIES POSITION_INDEPENDENT_CODE ON)

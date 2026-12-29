@@ -85,10 +85,14 @@ public:
     static void recordReadback(std::chrono::steady_clock::duration elapsed);
 
     static std::optional<uint64_t> adapterLuid(void* device) noexcept;
+    void configureHostDevice(void* device, void* context, uint64_t adapterLuid) noexcept;
+    void releaseDevice() noexcept;
+    bool hasHostDevice() const noexcept;
+    bool isDeviceRemoved() const noexcept;
     double lockWaitP95Ms() const noexcept;
     double lockHoldP95Ms() const noexcept;
-    void retainSlotLease() noexcept { ++m_outstandingLeases; }
-    void releaseSlotLease() noexcept { --m_outstandingLeases; }
+    void retainFrameLease() noexcept { ++m_outstandingLeases; }
+    void releaseFrameLease() noexcept { --m_outstandingLeases; }
     AVBufferRefPtr createDevice(std::optional<uint64_t> target, Status& status);
 
 private:
@@ -109,6 +113,10 @@ private:
     uint64_t m_deviceLuid{};
     std::optional<uint64_t> m_cachedTarget{};
     AVBufferRefPtr m_standaloneDevice{};
+    void* m_hostDevice{};
+    void* m_hostContext{};
+    bool m_externalDevice{false};
+    mutable bool m_deviceRemoved{false};
 };
 
 using HwDeviceContextPtr = std::shared_ptr<HwDeviceContext>;
