@@ -88,6 +88,15 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
     std::atomic<std::size_t> m_activeSessions{};
     std::atomic<std::size_t> m_visiblePlayingSessions{0U};
     std::atomic<bool> m_budgetBroadcastPending{};
+    struct ProtocolIoStopper
+    {
+        uint64_t m_token{};
+        std::size_t m_workers{};
+        std::function<void()> m_stop{};
+    };
+    static constexpr uint64_t kInitialProtocolIoStopperToken{1U};
+    uint64_t m_nextProtocolIoStopper{kInitialProtocolIoStopperToken};
+    std::vector<ProtocolIoStopper> m_protocolIoStoppers{};
     std::vector<std::shared_ptr<PlaybackSession>> sessionSnapshot();
     void applyMemoryPressure(MemoryPressureLevel pressure);
     void scheduleBudgetUpdate() noexcept;

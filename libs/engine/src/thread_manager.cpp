@@ -500,10 +500,12 @@ bool ThreadManager::configureFixed(ThreadRole role, FixedGroupConfig config)
         return false;
     std::lock_guard lock{m_state->m_mutex};
     State::Group& group{m_state->m_groups[indexOf(role)]};
-    if (group.m_live || group.m_stopping || m_state->m_stopping)
+    if (group.m_stopping || m_state->m_stopping || (group.m_live && role != ThreadRole::ProtocolIo))
         return false;
-    group.m_max = config.workers;
-    group.m_priority = config.priority;
+    // A stopped reactor leaves idle fixed workers available for the next run.
+    group.m_max = role == ThreadRole::ProtocolIo ? std::max(group.m_max, config.workers) : config.workers;
+    if (!group.m_live)
+        group.m_priority = config.priority;
     if (!config.lazy)
         m_state->grow(role, group.m_max);
     return config.lazy || group.m_live == group.m_max;

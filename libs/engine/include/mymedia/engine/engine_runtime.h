@@ -75,6 +75,13 @@ public:
     std::shared_ptr<StreamRecorder> createRecorder(StreamRecorderOptions options = {});
     void configureMaxStreams(std::size_t maxStreams) noexcept;
     bool submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFlag, std::function<void()> work);
+    bool submitProtocolIoTask(std::function<void()> task) noexcept;
+    bool configureProtocolIoWorkers(std::size_t count) noexcept;
+    bool isProtocolIoWorkerThread() const noexcept;
+    // Each registered reactor runs long-lived tasks. Account for concurrent
+    // pools when sizing the fixed group. A zero token means registration failed.
+    uint64_t registerProtocolIoStopper(std::function<void()> stopper, std::size_t workers = 0U) noexcept;
+    void unregisterProtocolIoStopper(uint64_t token) noexcept;
     void retireVideoBuffer(std::shared_ptr<void> buffer) noexcept;
     uint32_t outstandingLeases() const noexcept;
     void configureHostD3D11Device(void* device, void* context, uint64_t adapterLuid) noexcept;

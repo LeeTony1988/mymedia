@@ -9,6 +9,8 @@ namespace
 {
 constexpr int kDefaultStreamIndex{-1};
 constexpr double kTimestampLimitUs{-static_cast<double>(std::numeric_limits<int64_t>::min())};
+constexpr const char* kLocalFileProtocolWhitelist{"file"};
+constexpr const char* kNetworkProtocolWhitelist{"file,http,https,tcp,tls,rtmp,rtmps,rtsp,rtsps,udp,rtp,crypto"};
 } // namespace
 
 void Demuxer::close()
@@ -68,7 +70,7 @@ Status Demuxer::open(const std::string& url, const DemuxerOpenOptions& options)
         ctx->interrupt_callback.opaque = m_interruptContext.get();
     }
 
-    const char* whitelist{options.allowNetworkProtocols ? "file,http,https,tcp,tls,rtmp,rtsp,udp,rtp,crypto" : "file"};
+    const char* whitelist{options.allowNetworkProtocols ? kNetworkProtocolWhitelist : kLocalFileProtocolWhitelist};
     int ret{av_dict_set(&formatOptions, "protocol_whitelist", whitelist, 0)};
     if (ret >= 0 && options.allowNetworkProtocols && options.rwTimeoutUs > 0)
     {

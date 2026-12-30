@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <mutex>
 #include <vector>
 #include "engine_runtime_internal.h"
@@ -228,6 +229,78 @@ bool EngineRuntime::submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFla
     return state->m_demuxGroup.submitOpen(std::move(cancelFlag), std::move(work));
 }
 
+bool EngineRuntime::configureProtocolIoWorkers(std::size_t count) noexcept
+try
+{
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    std::lock_guard lock{state.m_mutex};
+    if (!count || state.m_shutdown)
+        return false;
+    std::size_t registered{};
+    for (const EngineRuntimeInternal::ProtocolIoStopper& entry : state.m_protocolIoStoppers)
+    {
+        if (entry.m_workers > std::numeric_limits<std::size_t>::max() - registered)
+            return false;
+        registered += entry.m_workers;
+    }
+    return state.m_threads->configureFixed(ThreadRole::ProtocolIo, {std::max(count, registered)});
+}
+catch (...)
+{
+    return false;
+}
+
+bool EngineRuntime::submitProtocolIoTask(std::function<void()> task) noexcept
+try
+{
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    std::lock_guard lock{state.m_mutex};
+    return !state.m_shutdown && state.m_threads->submit(ThreadRole::ProtocolIo, std::move(task));
+}
+catch (...)
+{
+    return false;
+}
+
+bool EngineRuntime::isProtocolIoWorkerThread() const noexcept
+{
+    return m_impl && m_impl->m_state && ThreadManager::currentRole() == ThreadRole::ProtocolIo
+        && m_impl->m_state->m_threads->ownsCurrentThread();
+}
+
+uint64_t EngineRuntime::registerProtocolIoStopper(std::function<void()> stopper, std::size_t workers) noexcept
+try
+{
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    std::lock_guard lock{state.m_mutex};
+    if (!stopper || state.m_shutdown || !state.m_nextProtocolIoStopper)
+        return 0U;
+    const uint64_t token{state.m_nextProtocolIoStopper++};
+    state.m_protocolIoStoppers.push_back({token, workers, std::move(stopper)});
+    return token;
+}
+catch (...)
+{
+    return 0U;
+}
+
+void EngineRuntime::unregisterProtocolIoStopper(uint64_t token) noexcept
+{
+    if (!token)
+        return;
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    std::function<void()> retired{};
+    std::lock_guard lock{state.m_mutex};
+    auto& stoppers{state.m_protocolIoStoppers};
+    const auto found{std::find_if(stoppers.begin(), stoppers.end(),
+        [token](const EngineRuntimeInternal::ProtocolIoStopper& item) { return item.m_token == token; })};
+    if (found != stoppers.end())
+    {
+        retired = std::move(found->m_stop);
+        stoppers.erase(found);
+    }
+}
+
 void EngineRuntime::retireVideoBuffer(std::shared_ptr<void> buffer) noexcept
 {
     if (!buffer)
@@ -316,6 +389,23 @@ void EngineRuntime::shutdown() noexcept
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
         }};
         state->m_demuxGroup.shutdown(remaining());
+        std::vector<EngineRuntimeInternal::ProtocolIoStopper> stoppers{};
+        {
+            std::lock_guard lock{state->m_mutex};
+            stoppers.swap(state->m_protocolIoStoppers);
+        }
+        for (const EngineRuntimeInternal::ProtocolIoStopper& entry : stoppers)
+        {
+            try
+            {
+                entry.m_stop();
+            }
+            catch (...)
+            {
+                std::fputs("Protocol I/O stop callback failed\n", stderr);
+            }
+        }
+        state->m_threads->shutdownGroup(ThreadRole::ProtocolIo, remaining());
         state->m_decodeScheduler.shutdown(remaining());
         state->m_legacyAudio.shutdown(remaining());
         if (state->m_audioRouter)
