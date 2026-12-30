@@ -5,6 +5,7 @@ import MyMedia.Player
 
 Window {
     id: root
+    objectName: "mainWindow"
     required property MultiPaneController controller
     required property I18nManager i18n
     property bool streamOpen: false
@@ -105,6 +106,7 @@ Window {
 
     TitleBar {
         id: titleBar
+        objectName: "titleBar"
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
@@ -121,6 +123,7 @@ Window {
     }
     MultiPaneStage {
         id: stage
+        objectName: "multiPaneStage"
         anchors.top: root.fullscreen ? parent.top : titleBar.bottom
         anchors.bottom: parent.bottom
         anchors.left: parent.left
@@ -149,6 +152,7 @@ Window {
     }
     ControlBar {
         id: bar
+        objectName: "controlBar"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom

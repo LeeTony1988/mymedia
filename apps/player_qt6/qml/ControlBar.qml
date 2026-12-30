@@ -163,6 +163,7 @@ FocusScope {
                 }
             }
             BarButton {
+                objectName: "btnStop"
                 icon.source: Theme.iconUrl("stop")
                 tooltipText: qsTr("Stop")
                 enabled: bar.controller.hasMedia || bar.controller.opening
@@ -188,6 +189,7 @@ FocusScope {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.space1
             BarButton {
+                objectName: "btnMute"
                 icon.source: Theme.iconUrl(bar.controller.muted || bar.controller.volume === 0
                                           ? "mute" : bar.controller.volume < Theme.lowVolume ? "low" : "high")
                 tooltipText: bar.controller.muted ? qsTr("Unmute") : qsTr("Mute")

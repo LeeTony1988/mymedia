@@ -82,6 +82,7 @@ Popup {
             }
             CinemaMenuItem {
                 id: concurrency
+                objectName: "concurrencyEntry"
                 Layout.fillWidth: true
                 nextEntry: language
                 text: qsTr("Concurrency console")

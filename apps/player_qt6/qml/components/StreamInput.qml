@@ -19,6 +19,7 @@ Column {
 
     CinemaTextField {
         id: field
+        objectName: "streamUrlField"
         width: editor.width
         placeholderText: editor.hint
         onTextEdited: editor.selectedUrl = ""

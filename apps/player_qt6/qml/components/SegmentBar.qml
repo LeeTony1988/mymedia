@@ -13,6 +13,7 @@ Row {
         model: row.labels
         delegate: CinemaButton {
             id: option
+            objectName: "segment_" + option.index
             required property int index
             required property string modelData
             width: (row.width - row.spacing * (row.labels.length - 1)) / row.labels.length

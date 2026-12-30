@@ -95,6 +95,7 @@ FocusScope {
         }
         TitleButton {
             id: tools
+            objectName: "btnTools"
             tooltipText: qsTr("Tools")
             activeHighlight: bar.toolsOpen
             onClicked: bar.toolsRequested(tools.mapToItem(bar, tools.width, 0).x)

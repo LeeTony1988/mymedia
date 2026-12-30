@@ -99,6 +99,7 @@ Popup {
             }
             Entry {
                 id: closePane
+                objectName: "menuClosePane"
                 Layout.fillWidth: true
                 nextEntry: consoleEntry
                 text: qsTr("Close current pane")

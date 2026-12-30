@@ -31,6 +31,7 @@ Item {
         model: root.controller.layoutCount
         delegate: Rectangle {
             id: pane
+            objectName: "pane_" + pane.index
             required property int index
             readonly property PaneObject dataSource: root.controller.pane(pane.index)
             readonly property bool enlarged: root.zoom === pane.index
@@ -98,7 +99,8 @@ Item {
                     active: pane.single && !pane.statusVisible && !pane.dataSource.hasMedia
                     anchors.centerIn: parent
                     sourceComponent: WelcomeCard {
-                        scale: Math.max(0, Math.min(1, (centerArea.width - Theme.space4) / width, centerArea.height / height))
+                        scale: Math.max(0, Math.min(1, (centerArea.width - Theme.space4) / Math.max(1, width),
+                                                       centerArea.height / Math.max(1, height)))
                         onOpenRequested: root.openRequested()
                     }
                 }
@@ -106,7 +108,8 @@ Item {
                     active: pane.single && !pane.statusVisible && pane.dataSource.hasAudio && !pane.dataSource.hasVideo
                     anchors.centerIn: parent
                     sourceComponent: AudioCard {
-                        scale: Math.max(0, Math.min(1, (centerArea.width - Theme.space4) / width, centerArea.height / height))
+                        scale: Math.max(0, Math.min(1, (centerArea.width - Theme.space4) / Math.max(1, width),
+                                                       centerArea.height / Math.max(1, height)))
                         title: pane.dataSource.title
                         playing: pane.dataSource.playing
                         hudVisible: hud.visible

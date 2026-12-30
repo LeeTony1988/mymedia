@@ -6,6 +6,7 @@ import MyMedia.Player
 
 Popup {
     id: panel
+    objectName: "concurrencyConsole"
     required property MultiPaneController controller
     readonly property bool containsFocus: panel.contentItem.activeFocus
     readonly property PaneObject current: panel.controller.focusedPaneObject
@@ -105,6 +106,7 @@ Popup {
                     }
                 }
                 SegmentBar {
+                    objectName: "consoleLayoutBar"
                     Layout.fillWidth: true
                     labels: Theme.layoutLabels
                     selectedIndex: Theme.layouts.indexOf(panel.controller.layoutCount)
@@ -120,11 +122,13 @@ Popup {
                 RowLayout {
                     Layout.fillWidth: true
                     Action {
+                        objectName: "btnOpenFocusedStream"
                         text: qsTr("Open focused pane")
                         enabled: stream.valid
                         onClicked: panel.controller.openFocused(stream.address)
                     }
                     Action {
+                        objectName: "btnFillGridStream"
                         text: qsTr("Fill current grid")
                         enabled: stream.valid
                         onClicked: panel.controller.fillCurrentGrid(stream.address)
@@ -147,9 +151,9 @@ Popup {
                 Caption { text: qsTr("Batch controls") }
                 RowLayout {
                     Layout.fillWidth: true
-                    Action { text: qsTr("Play all"); onClicked: panel.controller.playAllPanes() }
-                    Action { text: qsTr("Pause all"); onClicked: panel.controller.pauseAllPanes() }
-                    Action { text: qsTr("Stop all"); onClicked: panel.controller.stopAllPanes() }
+                    Action { objectName: "btnPlayAll"; text: qsTr("Play all"); onClicked: panel.controller.playAllPanes() }
+                    Action { objectName: "btnPauseAll"; text: qsTr("Pause all"); onClicked: panel.controller.pauseAllPanes() }
+                    Action { objectName: "btnStopAll"; text: qsTr("Stop all"); onClicked: panel.controller.stopAllPanes() }
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -157,11 +161,12 @@ Popup {
                         text: qsTr("Clear hidden (%1)").arg(panel.controller.hiddenActiveCount)
                         onClicked: panel.controller.clearHiddenPanes()
                     }
-                    Action { text: qsTr("Close all"); dangerStyle: true; onClicked: panel.controller.closeAllPanes() }
+                    Action { objectName: "btnCloseAll"; text: qsTr("Close all"); dangerStyle: true; onClicked: panel.controller.closeAllPanes() }
                 }
                 CinemaMenuSeparator { Layout.fillWidth: true }
                 Caption { text: qsTr("Audio and stream backend") }
                 SegmentBar {
+                    objectName: "consoleMixModeBar"
                     Layout.fillWidth: true
                     labels: [qsTr("Focus only"), qsTr("Mix all")]
                     selectedIndex: panel.controller.audioMixMode
@@ -195,12 +200,14 @@ Popup {
                         onMoved: panel.controller.setPaneGain(panel.controller.focusPane, gain.value)
                     }
                     Action {
+                        objectName: "btnGainBoost"
                         text: qsTr("Boost (+6 dB)")
                         activeHighlight: panel.current.gainBoost
                         onClicked: panel.controller.setPaneGainBoost(panel.controller.focusPane, !panel.current.gainBoost)
                     }
                 }
                 SegmentBar {
+                    objectName: "consoleBackendBar"
                     Layout.fillWidth: true
                     labels: [qsTr("Protocol"), qsTr("FFmpeg")]
                     selectedIndex: panel.controller.streamBackend === panel.controller.protocolKey ? 0 : 1
@@ -243,4 +250,3 @@ Popup {
         }
     }
 }
-
