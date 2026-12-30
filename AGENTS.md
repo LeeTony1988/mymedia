@@ -13,6 +13,12 @@
 - 每个模块的单元测试源文件均采用 `case_<模块名>.cpp` 的方式命名（使用 GoogleTest）
 - 主单元测试采用全仓单可执行目标 `mymedia_tests`（入口为 `tests/main.cpp`），运行时默认直接读取 `tests/cases_config.txt` 设置 GoogleTest filter（支持 `//` 和 `#` 注释，修改过滤配置无需重新编译）
 - 命令行显式传入 `--gtest_filter` 时优先级高于 `tests/cases_config.txt`；CTest 默认传入 `--gtest_filter=*` 执行全量回归测试
+- Windows 下运行 `mymedia_tests.exe`（尤其是真实桌面 D3D11 / Qt Quick 用例）**禁止在裸 shell 中直接启动可执行文件**（缺少 CTest 注入的 Qt 插件与第三方 DLL `PATH` 会触发 `0xC0000602` fail-fast 或依赖加载失败），统一使用 `scripts/run_desktop_tests.ps1` 或 `ctest`：
+  - 真实桌面 D3D11 定向测试：`pwsh -File scripts/run_desktop_tests.ps1 -Filter "D3D11ZeroCopyTest.*"`
+  - 开启 D3D11 Debug Layer + InfoQueue 诊断：`pwsh -File scripts/run_desktop_tests.ps1 -Filter "D3D11ZeroCopyTest.DesktopContinuousPlaybackSeekCapturesDebugLayerDiagnostics" -D3D11Debug`
+  - 离屏快速单测：`pwsh -File scripts/run_desktop_tests.ps1 -Platform offscreen -Backend null -Filter "EpochFenceTest.*"`
+  - 运行完整 Qt UI 门禁套件：`pwsh -File scripts/run_desktop_tests.ps1 -UiSuite`（等价于 `ctest --test-dir build/mingw64-laptop -C Debug -L ui --output-on-failure`）
+  - 如使用非默认构建目录或 Release 配置，可附加 `-BuildDir <path> -Config Release`；其余参数会透传给 `mymedia_tests.exe`（或 `ctest`）
 
 # git
 - commit 信息使用中文，且需要符合 commit 规范
