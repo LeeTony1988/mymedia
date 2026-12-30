@@ -2,20 +2,102 @@
 #include "stage_c_media.h"
 #include <mymedia/protocol/stream_parsers.h>
 
-#ifdef _WIN32
 #include <algorithm>
 #include <array>
-#include <cstdio>
-#include <cstring>
+#include <charconv>
 #include <limits>
 #include <string>
-#include <tlhelp32.h>
+#include <string_view>
 #include <system_error>
+#ifdef _WIN32
+#include <tlhelp32.h>
+#else
+#include <cerrno>
+#include <fstream>
+#include <sys/select.h>
+#include <sys/time.h>
+#endif
 
 namespace mymedia::tests
 {
+namespace
+{
+constexpr std::chrono::milliseconds kSendTimeout{200};
+constexpr long kZeroTimeoutSec{0L};
+constexpr std::size_t kMaxTransferBytes{std::numeric_limits<int>::max()};
+constexpr int kHexRadix{16};
+constexpr std::size_t kBitsPerHexDigit{4U};
+constexpr std::size_t kChunkSizeDigits{std::numeric_limits<std::size_t>::digits / kBitsPerHexDigit};
+#ifdef _WIN32
+using SocketLength = int;
+using TransferResult = int;
+constexpr int kShutdownBoth{SD_BOTH};
+constexpr int kSendFlags{0};
+#else
+using SocketLength = socklen_t;
+using TransferResult = ssize_t;
+constexpr int kShutdownBoth{SHUT_RDWR};
+constexpr int kSendFlags{MSG_NOSIGNAL};
+constexpr std::string_view kThreadsField{"Threads:"};
+#endif
+
+void closeSocket(SOCKET socket) noexcept
+{
+#ifdef _WIN32
+    ::closesocket(socket);
+#else
+    ::close(socket);
+#endif
+}
+
+bool retryRead() noexcept
+{
+#ifdef _WIN32
+    const int code{::WSAGetLastError()};
+    return code == WSAEINTR || code == WSAEWOULDBLOCK;
+#else
+    return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+bool setSendTimeout(SOCKET socket)
+{
+#ifdef _WIN32
+    constexpr DWORD kTimeoutMs{static_cast<DWORD>(kSendTimeout.count())};
+    return ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&kTimeoutMs), sizeof(kTimeoutMs)) == 0;
+#else
+    constexpr timeval kTimeout{kZeroTimeoutSec, std::chrono::duration_cast<std::chrono::microseconds>(kSendTimeout).count()};
+    return ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &kTimeout, sizeof(kTimeout)) == 0;
+#endif
+}
+
+bool sendAll(SOCKET socket, const uint8_t* data, std::size_t size)
+{
+    while (size)
+    {
+        const int bytes{static_cast<int>(std::min(size, kMaxTransferBytes))};
+        const TransferResult count{::send(socket, reinterpret_cast<const char*>(data), bytes, kSendFlags)};
+#ifndef _WIN32
+        if (count < 0 && errno == EINTR)
+            continue;
+#endif
+        if (count <= 0)
+            return false;
+        data += count;
+        size -= static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+bool sendText(SOCKET socket, std::string_view text)
+{
+    return sendAll(socket, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+}
+} // namespace
+
 std::size_t processThreadCount() noexcept
 {
+#ifdef _WIN32
     const HANDLE snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)};
     if (snapshot == INVALID_HANDLE_VALUE)
         return 0;
@@ -33,6 +115,21 @@ std::size_t processThreadCount() noexcept
     }
     CloseHandle(snapshot);
     return count;
+#else
+    std::ifstream input{"/proc/self/status"};
+    std::string field{};
+    while (input >> field)
+    {
+        if (field == kThreadsField)
+        {
+            std::size_t count{};
+            input >> count;
+            return count;
+        }
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    return 0;
+#endif
 }
 
 bool LoopbackServer::startServer(Handler handler)
@@ -49,21 +146,23 @@ bool LoopbackServer::startServer(Handler handler)
         }
     } rollback{*this};
 
+#ifdef _WIN32
     constexpr WORD kWinsockVersion{MAKEWORD(2, 2)};
     WSADATA data{};
     if (WSAStartup(kWinsockVersion, &data) != 0)
         return false;
     m_wsaStarted = true;
+#endif
     m_listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (m_listener == INVALID_SOCKET)
+    if (m_listener == kInvalidSocket)
         return false;
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int length{sizeof(address)};
-    if (::bind(m_listener, reinterpret_cast<const sockaddr*>(&address), length) == SOCKET_ERROR
-        || ::listen(m_listener, SOMAXCONN) == SOCKET_ERROR
-        || ::getsockname(m_listener, reinterpret_cast<sockaddr*>(&address), &length) == SOCKET_ERROR)
+    SocketLength length{sizeof(address)};
+    if (::bind(m_listener, reinterpret_cast<const sockaddr*>(&address), length) != 0
+        || ::listen(m_listener, SOMAXCONN) != 0
+        || ::getsockname(m_listener, reinterpret_cast<sockaddr*>(&address), &length) != 0)
         return false;
     m_port = ntohs(address.sin_port);
     m_accepted = 0;
@@ -85,19 +184,16 @@ void LoopbackServer::acceptLoop(const Handler& handler)
     while (m_running)
     {
         const SOCKET client{::accept(m_listener, nullptr, nullptr)};
-        if (client == INVALID_SOCKET)
-            break;
-        std::lock_guard lock{m_clientsMutex};
-        if (!m_running)
+        if (client == kInvalidSocket)
         {
-            ::closesocket(client);
+            if (retryRead())
+                continue;
             break;
         }
-        constexpr DWORD kSendTimeoutMs{200};
-        if (::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&kSendTimeoutMs),
-                         sizeof(kSendTimeoutMs)) == SOCKET_ERROR)
+        std::lock_guard lock{m_clientsMutex};
+        if (!m_running || !setSendTimeout(client))
         {
-            ::closesocket(client);
+            closeSocket(client);
             break;
         }
         try
@@ -108,9 +204,9 @@ void LoopbackServer::acceptLoop(const Handler& handler)
             connection.m_worker = std::thread{[this, &connection, client, handler] {
                 handler(client);
                 std::lock_guard clientLock{m_clientsMutex};
-                ::shutdown(client, SD_BOTH);
-                ::closesocket(client);
-                connection.m_socket = INVALID_SOCKET;
+                ::shutdown(client, kShutdownBoth);
+                closeSocket(client);
+                connection.m_socket = kInvalidSocket;
             }};
             ++m_accepted;
         }
@@ -118,7 +214,7 @@ void LoopbackServer::acceptLoop(const Handler& handler)
         {
             if (!m_clients.empty() && m_clients.back().m_socket == client)
                 m_clients.pop_back();
-            ::closesocket(client);
+            closeSocket(client);
             break;
         }
     }
@@ -127,32 +223,34 @@ void LoopbackServer::acceptLoop(const Handler& handler)
 void LoopbackServer::stopServer() noexcept
 {
     m_running = false;
-    if (m_listener != INVALID_SOCKET)
+    if (m_listener != kInvalidSocket)
     {
-        ::shutdown(m_listener, SD_BOTH);
-        ::closesocket(m_listener);
+        ::shutdown(m_listener, kShutdownBoth);
+        closeSocket(m_listener);
     }
     {
         // Wake blocked reads/writes. Each worker owns the only close, so an
         // already recycled handle can never be closed from another thread.
         std::lock_guard lock{m_clientsMutex};
         for (const Connection& connection : m_clients)
-            if (connection.m_socket != INVALID_SOCKET)
-                ::shutdown(connection.m_socket, SD_BOTH);
+            if (connection.m_socket != kInvalidSocket)
+                ::shutdown(connection.m_socket, kShutdownBoth);
     }
     if (m_acceptThread.joinable())
         m_acceptThread.join();
-    m_listener = INVALID_SOCKET;
+    m_listener = kInvalidSocket;
     for (Connection& connection : m_clients)
         if (connection.m_worker.joinable())
             connection.m_worker.join();
     m_clients.clear();
     m_port = 0;
+#ifdef _WIN32
     if (m_wsaStarted)
     {
         WSACleanup();
         m_wsaStarted = false;
     }
+#endif
 }
 
 bool HttpFlvLoopbackServer::start()
@@ -166,6 +264,10 @@ void HttpFlvLoopbackServer::serve(SOCKET client)
 {
     constexpr std::chrono::milliseconds kStopPoll{10};
     constexpr std::size_t kSendBytes{1024};
+    while (m_running && m_mediaHeld)
+        std::this_thread::sleep_for(stage_c::kPollDelay);
+    if (!m_running)
+        return;
     if (m_ending == Ending::Silent)
     {
         const auto deadline{std::chrono::steady_clock::now() + m_connectionLifetime};
@@ -174,27 +276,24 @@ void HttpFlvLoopbackServer::serve(SOCKET client)
         return;
     }
     constexpr char kResponse[]{"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n"};
-    ::send(client, kResponse, static_cast<int>(std::strlen(kResponse)), 0);
-    const std::string chunkHeader{[](std::size_t size) {
-        char buffer[32]{};
-        std::snprintf(buffer, sizeof(buffer), "%zx\r\n", size);
-        return std::string{buffer};
-    }(m_payload.size())};
-    ::send(client, chunkHeader.data(), static_cast<int>(chunkHeader.size()), 0);
+    std::array<char, kChunkSizeDigits> buffer{};
+    const std::to_chars_result result{std::to_chars(buffer.data(), buffer.data() + buffer.size(), m_payload.size(), kHexRadix)};
+    if (result.ec != std::errc{} || !sendText(client, kResponse)
+        || !sendText(client, std::string{buffer.data(), result.ptr} + "\r\n"))
+        return;
     std::size_t offset{};
     while (offset < m_payload.size() && m_running)
     {
-        const int count{::send(client, reinterpret_cast<const char*>(m_payload.data() + offset),
-                               static_cast<int>(std::min<std::size_t>(kSendBytes, m_payload.size() - offset)), 0)};
-        if (count <= 0)
-            break;
-        offset += static_cast<std::size_t>(count);
+        const std::size_t count{std::min(kSendBytes, m_payload.size() - offset)};
+        if (!sendAll(client, m_payload.data() + offset, count))
+            return;
+        offset += count;
         constexpr std::chrono::milliseconds kLiveSendDelay{10};
         if (m_ending == Ending::Disconnect)
             std::this_thread::sleep_for(kLiveSendDelay);
     }
-    const std::string chunkEnd{m_ending == Ending::FinalChunk ? "\r\n0\r\n\r\n" : "\r\n"};
-    ::send(client, chunkEnd.data(), static_cast<int>(chunkEnd.size()), 0);
+    if (!m_running || !sendText(client, m_ending == Ending::FinalChunk ? "\r\n0\r\n\r\n" : "\r\n"))
+        return;
     const auto deadline{std::chrono::steady_clock::now() + m_connectionLifetime};
     while (m_running && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(kStopPoll);
@@ -252,34 +351,41 @@ std::string base64(const std::vector<uint8_t>& bytes)
     return result;
 }
 
-bool sendAll(SOCKET socket, const uint8_t* data, std::size_t size)
-{
-    while (size)
-    {
-        const int count{::send(socket, reinterpret_cast<const char*>(data), static_cast<int>(size), 0)};
-        if (count <= 0)
-            return false;
-        data += count;
-        size -= static_cast<std::size_t>(count);
-    }
-    return true;
-}
-
 // Winsock shutdown alone may leave a blocking recv pending on a silent peer.
 // There is a single reader per socket, so recv follows readiness without racing another reader.
 int receiveWhileRunning(SOCKET socket, char* data, std::size_t size, const std::atomic<bool>& running)
 {
     constexpr long kPollMicroseconds{20000};
+    const int bytes{static_cast<int>(std::min(size, kMaxTransferBytes))};
+#ifndef _WIN32
+    if (socket < 0 || socket >= FD_SETSIZE)
+        return 0;
+#endif
     while (running)
     {
         fd_set readable{};
         FD_SET(socket, &readable);
-        timeval timeout{0, kPollMicroseconds};
+        timeval timeout{kZeroTimeoutSec, kPollMicroseconds};
+#ifdef _WIN32
         const int ready{::select(0, &readable, nullptr, nullptr, &timeout)};
-        if (ready == SOCKET_ERROR || !running)
+#else
+        const int ready{::select(socket + 1, &readable, nullptr, nullptr, &timeout)};
+#endif
+        if (ready < 0)
+        {
+            if (retryRead())
+                continue;
+            break;
+        }
+        if (!running)
             break;
         if (ready > 0)
-            return ::recv(socket, data, static_cast<int>(size), 0);
+        {
+            const TransferResult received{::recv(socket, data, bytes, 0)};
+            if (received < 0 && retryRead())
+                continue;
+            return static_cast<int>(received);
+        }
     }
     return 0;
 }
@@ -295,11 +401,6 @@ bool receiveAll(SOCKET socket, uint8_t* data, std::size_t size, const std::atomi
         size -= static_cast<std::size_t>(count);
     }
     return true;
-}
-
-bool sendText(SOCKET socket, const std::string& text)
-{
-    return sendAll(socket, reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 
 constexpr uint8_t kAvcVideoTag{9};
@@ -583,16 +684,4 @@ void RtspLoopbackServer::serve(SOCKET client)
         }
     }
 }
-}
-#else
-namespace mymedia::tests
-{
-std::size_t processThreadCount() noexcept { return 0; }
-bool HttpFlvLoopbackServer::start() { return false; }
-void HttpFlvLoopbackServer::stop() noexcept {}
-bool RtmpLoopbackServer::start() { return false; }
-void RtmpLoopbackServer::stop() noexcept {}
-bool RtspLoopbackServer::start() { return false; }
-void RtspLoopbackServer::stop() noexcept {}
-}
-#endif
+} // namespace mymedia::tests

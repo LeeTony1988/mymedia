@@ -3,14 +3,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <list>
 #include <mutex>
-#include <utility>
-#include <thread>
-#include <vector>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -18,10 +19,22 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 namespace mymedia::tests
 {
+#ifdef _WIN32
+inline constexpr SOCKET kInvalidSocket{INVALID_SOCKET};
+#else
+using SOCKET = int;
+inline constexpr SOCKET kInvalidSocket{-1};
+#endif
+
 std::size_t processThreadCount() noexcept;
 
 class LoopbackServer
@@ -29,30 +42,28 @@ class LoopbackServer
 protected:
     uint16_t port() const noexcept { return m_port; }
     std::size_t acceptedConnections() const noexcept { return m_accepted.load(); }
-#ifdef _WIN32
     using Handler = std::function<void(SOCKET)>;
     bool startServer(Handler handler);
     void stopServer() noexcept;
     ~LoopbackServer() { stopServer(); }
 
     std::atomic<bool> m_running{};
-#endif
 
 private:
-#ifdef _WIN32
     struct Connection
     {
-        SOCKET m_socket{INVALID_SOCKET};
+        SOCKET m_socket{kInvalidSocket};
         std::thread m_worker{};
     };
 
     void acceptLoop(const Handler& handler);
+#ifdef _WIN32
     bool m_wsaStarted{};
-    SOCKET m_listener{INVALID_SOCKET};
+#endif
+    SOCKET m_listener{kInvalidSocket};
     std::thread m_acceptThread{};
     std::mutex m_clientsMutex{};
     std::list<Connection> m_clients{};
-#endif
     std::atomic<std::size_t> m_accepted{};
     uint16_t m_port{};
 };
@@ -66,15 +77,17 @@ public:
         : m_payload{std::move(payload)}, m_connectionLifetime{connectionLifetime}, m_ending{ending} {}
     ~HttpFlvLoopbackServer() { stop(); }
 
+    // Hold the first response until all subscribers have started.
+    void holdMedia() noexcept { m_mediaHeld = true; }
+    void allowMedia() noexcept { m_mediaHeld = false; }
     bool start();
     void stop() noexcept;
     using LoopbackServer::port;
     using LoopbackServer::acceptedConnections;
 
 private:
-#ifdef _WIN32
     void serve(SOCKET client);
-#endif
+    std::atomic<bool> m_mediaHeld{};
     std::vector<uint8_t> m_payload{};
     std::chrono::milliseconds m_connectionLifetime{};
     Ending m_ending;
@@ -91,9 +104,7 @@ public:
     using LoopbackServer::acceptedConnections;
 
 private:
-#ifdef _WIN32
     void serve(SOCKET client, const std::vector<uint8_t>& flv);
-#endif
     std::vector<uint8_t> m_flv{};
 };
 
@@ -119,9 +130,7 @@ public:
     void disconnectFirst() noexcept { m_disconnectFirst = true; }
 
 private:
-#ifdef _WIN32
     void serve(SOCKET client);
-#endif
     std::vector<uint8_t> m_flv{};
     Parameters m_parameters{};
     mutable std::mutex m_uriMutex{};

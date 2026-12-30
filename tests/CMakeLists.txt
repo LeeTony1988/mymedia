@@ -43,6 +43,7 @@ set(_stage_c_sources
 if(MYMEDIA_BUILD_PROTOCOL)
     list(APPEND _stage_c_sources
         libs/protocol/case_protocol_parsers.cpp
+        libs/protocol/case_protocol_phase6.cpp
         integration/stage_c_loopback_servers.cpp
         integration/case_stage_c_live_fanout.cpp)
 endif()
@@ -120,6 +121,9 @@ set_source_files_properties(${_test_sources_with_definitions}
     PROPERTIES COMPILE_DEFINITIONS
     "MYMEDIA_FFMPEG_EXECUTABLE=\"${MYMEDIA_FFMPEG_EXECUTABLE}\";MYMEDIA_TEST_TEMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 if(MYMEDIA_BUILD_PROTOCOL)
+    # Only the loopback Digest verifier needs libavutil's independent MD5 implementation.
+    set_property(SOURCE libs/protocol/case_protocol_phase6.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:FFMPEG::avutil,INTERFACE_INCLUDE_DIRECTORIES>")
     set_property(SOURCE libs/engine/case_source_manager.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS MYMEDIA_TEST_PROTOCOL=1)
     set_property(SOURCE libs/engine/case_live_stream_hub.cpp APPEND PROPERTY

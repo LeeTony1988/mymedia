@@ -22,12 +22,19 @@
 #include <memory>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace mymedia::tests
 {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__unix__)
 namespace
 {
+constexpr std::size_t kFanoutSoftwareWorkers{4U};
+constexpr std::size_t kFanoutIoWorkers{2U};
+constexpr std::size_t kFanoutThreadLimit{28U};
+
 class RejectingSink final : public engine::IMediaPacketSink
 {
 public:
@@ -90,18 +97,21 @@ TEST(StageCLiveFanoutTest, HttpFlvLoopbackEndToEndSingleFlight16And64FanoutWithR
     input.close();
     ASSERT_GT(bytes.size(), 100U);
     HttpFlvLoopbackServer server{bytes, std::chrono::seconds{10}};
+    // Deliver the first configuration only after the entire grid is playing.
+    // This lets every decoder use the same 64-route thread budget.
+    server.holdMedia();
     ASSERT_TRUE(server.start());
     const std::string url{"http://127.0.0.1:" + std::to_string(server.port()) + "/live/ch1.flv?token=secret123"};
     const std::size_t baselineThreads{processThreadCount()};
 
-    auto pool{std::make_shared<protocol::IoContextPool>(2)};
+    engine::EngineRuntimeConfig runtimeConfig{};
+    runtimeConfig.hwDecodePreference = engine::HwDecodePreference::Disabled;
+    runtimeConfig.swDecodeWorkers = kFanoutSoftwareWorkers;
+    auto runtime{std::make_shared<engine::EngineRuntime>(runtimeConfig)};
+    auto pool{std::make_shared<protocol::IoContextPool>(kFanoutIoWorkers, runtime)};
     ASSERT_TRUE(pool->start().ok());
     auto factory{std::make_shared<protocol::ProtocolSourceFactory>(pool)};
     engine::SourceManager sourceManager{factory};
-    engine::EngineRuntimeConfig runtimeConfig{};
-    runtimeConfig.hwDecodePreference = engine::HwDecodePreference::Disabled;
-    runtimeConfig.swDecodeWorkers = 4;
-    engine::EngineRuntime runtime{runtimeConfig};
     constexpr std::size_t kFanout{64};
     std::vector<std::shared_ptr<engine::IMediaSource>> sources{};
     std::vector<std::shared_ptr<engine::PlaybackSession>> sessions{};
@@ -112,16 +122,19 @@ TEST(StageCLiveFanoutTest, HttpFlvLoopbackEndToEndSingleFlight16And64FanoutWithR
         std::shared_ptr<engine::IMediaSource> source{};
         ASSERT_TRUE(sourceManager.acquireSource(url, source).ok());
         ASSERT_NE(source, nullptr);
-        const std::shared_ptr<engine::PlaybackSession> session{runtime.createSession()};
+        const std::shared_ptr<engine::PlaybackSession> session{runtime->createSession()};
         ASSERT_NE(session, nullptr);
         session->setPriority(index == 0 ? engine::DecodePriority::High : engine::DecodePriority::Low);
         session->setDecodeTierPolicy(index == 0 ? engine::DecodeTierPolicy::LockFull
                                                 : engine::DecodeTierPolicy::LockKeyFrameOnly);
         ASSERT_TRUE(session->openWithSource(source).ok());
-        ASSERT_TRUE(session->start().ok());
         sources.push_back(std::move(source));
         sessions.push_back(session);
     }
+    for (const std::shared_ptr<engine::PlaybackSession>& session : sessions)
+        ASSERT_TRUE(session->start().ok());
+    ASSERT_EQ(runtime->visibleSessionCount(), kFanout);
+    server.allowMedia();
 
     uint64_t focusFrames{};
     std::vector<uint64_t> frameCounts(kFanout);
@@ -159,8 +172,8 @@ TEST(StageCLiveFanoutTest, HttpFlvLoopbackEndToEndSingleFlight16And64FanoutWithR
               << " peakThreads=" << peakThreads << " threadDelta=" << (peakThreads - baselineThreads) << '\n';
     EXPECT_EQ(server.acceptedConnections(), 1U);
     EXPECT_EQ(fanoutStats.totalUpstreamOpens, 1U);
-    EXPECT_EQ(pool->threadCount(), 2U);
-    EXPECT_LE(peakThreads, 28U);
+    EXPECT_EQ(pool->threadCount(), kFanoutIoWorkers);
+    EXPECT_LE(peakThreads, kFanoutThreadLimit);
     EXPECT_GE(focusDecodedFrames, 15U);
     EXPECT_EQ(advanced, kFanout);
 
@@ -170,8 +183,12 @@ TEST(StageCLiveFanoutTest, HttpFlvLoopbackEndToEndSingleFlight16And64FanoutWithR
     sources.clear();
     EXPECT_EQ(sourceManager.stats().activeLiveHubs, 0U);
     EXPECT_EQ(sourceManager.stats().activeLiveSubscribers, 0U);
-    runtime.shutdown();
-    pool->stop();
+    runtime->shutdown();
+    EXPECT_FALSE(pool->isRunning());
+    const engine::EngineRuntimeStats stopped{runtime->stats()};
+    EXPECT_EQ(stopped.activeThreads, 0U);
+    EXPECT_EQ(stopped.idleThreads, 0U);
+    EXPECT_EQ(stopped.reclaimingThreads, 0U);
     server.stop();
 }
 
@@ -179,6 +196,7 @@ TEST(StageCLiveFanoutTest, RtmpStopInterruptsAllIncompleteHandshakesAndAllowsRes
 {
     constexpr std::size_t kClients{3};
     constexpr std::chrono::milliseconds kShutdownLimit{500};
+#ifdef _WIN32
     struct ClientRuntime
     {
         WSADATA m_data{};
@@ -190,6 +208,7 @@ TEST(StageCLiveFanoutTest, RtmpStopInterruptsAllIncompleteHandshakesAndAllowsRes
         }
     } clientRuntime{};
     ASSERT_TRUE(clientRuntime.m_started);
+#endif
     RtmpLoopbackServer server{{}};
     ASSERT_TRUE(server.start());
     struct Client
@@ -197,8 +216,13 @@ TEST(StageCLiveFanoutTest, RtmpStopInterruptsAllIncompleteHandshakesAndAllowsRes
         SOCKET m_socket{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
         ~Client()
         {
-            if (m_socket != INVALID_SOCKET)
-                ::closesocket(m_socket);
+            if (m_socket == kInvalidSocket)
+                return;
+#ifdef _WIN32
+            ::closesocket(m_socket);
+#else
+            ::close(m_socket);
+#endif
         }
     };
     std::array<Client, kClients> clients{};
@@ -208,7 +232,7 @@ TEST(StageCLiveFanoutTest, RtmpStopInterruptsAllIncompleteHandshakesAndAllowsRes
     address.sin_port = htons(server.port());
     for (const Client& client : clients)
     {
-        ASSERT_NE(client.m_socket, INVALID_SOCKET);
+        ASSERT_NE(client.m_socket, kInvalidSocket);
         ASSERT_EQ(::connect(client.m_socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)), 0);
     }
     const stage_c::Clock::time_point deadline{stage_c::Clock::now() + stage_c::kWaitLimit};
@@ -606,9 +630,9 @@ TEST(StageCLiveFanoutTest, HttpFlvGracefulChunkedEosDeliversOnEndOfStreamWithout
     client.detachSink();
 }
 #else
-TEST(StageCLiveFanoutTest, RequiresWindowsWinsock)
+TEST(StageCLiveFanoutTest, RequiresLoopbackSockets)
 {
-    GTEST_SKIP() << "Stage C loopback requires Windows Winsock";
+    GTEST_SKIP() << "Stage C loopback requires Winsock or POSIX sockets";
 }
 #endif
 } // namespace mymedia::tests
