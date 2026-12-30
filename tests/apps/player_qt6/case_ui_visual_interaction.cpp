@@ -1,0 +1,1353 @@
+#if MYMEDIA_TEST_PROTOCOL
+#include "integration/stage_c_loopback_servers.h"
+#include "integration/stage_c_media.h"
+#endif
+#include "d3d11_adapter.h"
+#include "host_d3d11.h"
+#include "hw_device_context.h"
+#include "i18n_manager.h"
+#include "integration/stage_b_audio.h"
+#include "integration/stage_b_media.h"
+#include "multi_pane_controller.h"
+#include "system_fonts.h"
+#include "video_geometry.h"
+#include "vsync_scheduler.h"
+
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QMimeData>
+#include <QEventLoop>
+#include <QGuiApplication>
+#include <QImage>
+#include <QList>
+#include <QProcess>
+#include <QQmlApplicationEngine>
+#include <QQmlExtensionPlugin>
+#include <QQuickWindow>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTimer>
+#include <gtest/gtest.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+Q_IMPORT_QML_PLUGIN(MyMediaPlayerPlugin)
+namespace
+{
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using Milliseconds = std::chrono::milliseconds;
+using mymedia::engine::PlaybackSessionStats;
+
+constexpr int kFirst{0};
+constexpr int kSecond{1};
+constexpr int kThird{2};
+constexpr int kFourth{3};
+constexpr int kNoZoom{-1};
+constexpr int kSingle{1};
+constexpr int kQuad{4};
+constexpr int kNine{9};
+constexpr int kSixteen{16};
+constexpr std::array kLayouts{kSingle, kQuad, kNine, kSixteen};
+constexpr int kWindowTimeoutMs{5000};
+constexpr Milliseconds kPlaybackTimeout{8s};
+constexpr Milliseconds kPoll{5ms};
+constexpr Milliseconds kHeartbeat{10ms};
+constexpr double kMaxStallMs{50.0};
+constexpr double kP99DelayMs{25.0};
+constexpr double kHalf{0.5};
+constexpr double kSeekSec{4.5};
+constexpr double kSeekToleranceSec{0.1};
+constexpr double kGainTolerance{0.015};
+constexpr int kNonBlackChannel{60};
+constexpr quint64 kFramesToVerify{6};
+constexpr double kMinTickSwapRatio{0.85};
+constexpr double kMaxTickSwapRatio{1.15};
+constexpr double kMinMixedTickSwapRatio{0.25};
+// Continuous 60 Hz playback should keep p99 swap gaps within four frames.
+constexpr double kMaxP99SwapGapMs{66.0};
+// Minimize/restore excludes the intentional suspension interval from pacing.
+constexpr double kMaxSuspendedP99SwapGapMs{100.0};
+constexpr int kMinPrimary{210};
+constexpr int kMaxSecondary{55};
+
+void pump(Milliseconds duration)
+{
+    QEventLoop loop{};
+    QTimer::singleShot(duration, Qt::PreciseTimer, &loop, &QEventLoop::quit);
+    loop.exec();
+}
+
+template<class Predicate>
+bool waitUntil(Predicate ready, Milliseconds timeout = kPlaybackTimeout)
+{
+    const Clock::time_point deadline{Clock::now() + timeout};
+    while (!ready())
+    {
+        if (Clock::now() >= deadline)
+            return false;
+        pump(kPoll);
+    }
+    return true;
+}
+
+double elapsedMs(Clock::time_point start, Clock::time_point end)
+{
+    return std::chrono::duration<double, std::milli>{end - start}.count();
+}
+
+double p99(std::vector<double> samples)
+{
+    constexpr double kQuantile{0.99};
+    if (samples.empty())
+        return 0.0;
+    std::sort(samples.begin(), samples.end());
+    return samples[static_cast<std::size_t>(std::ceil(samples.size() * kQuantile)) - 1];
+}
+
+class EventLoopStallWatchdog
+{
+    struct Heartbeat
+    {
+        Clock::time_point m_sent{};
+        std::string m_phase{};
+    };
+
+    struct State
+    {
+        std::mutex m_mutex{};
+        std::condition_variable m_wake{};
+        bool m_stop{};
+        std::string m_phase{};
+        std::deque<Heartbeat> m_pending{};
+        std::vector<double> m_delays{};
+        double m_maxStallMs{};
+        std::string m_worstPhase{};
+        std::optional<Clock::time_point> m_pauseStart{};
+        Clock::duration m_excluded{};
+
+        Clock::time_point activeNow() const
+        {
+            return m_pauseStart.value_or(Clock::now()) - m_excluded;
+        }
+
+        double sampleOldest()
+        {
+            const Heartbeat& oldest{m_pending.front()};
+            const double delay{elapsedMs(oldest.m_sent, activeNow())};
+            if (delay > m_maxStallMs)
+            {
+                m_maxStallMs = delay;
+                m_worstPhase = oldest.m_phase;
+            }
+            return delay;
+        }
+    };
+
+public:
+    class ScopedPause
+    {
+    public:
+        explicit ScopedPause(EventLoopStallWatchdog& owner) : m_state{*owner.m_state}
+        {
+            std::lock_guard lock{m_state.m_mutex};
+            m_state.m_pauseStart = Clock::now();
+        }
+
+        ~ScopedPause()
+        {
+            const Clock::time_point end{Clock::now()};
+            std::lock_guard lock{m_state.m_mutex};
+            m_state.m_excluded += end - *m_state.m_pauseStart;
+            m_state.m_pauseStart.reset();
+        }
+
+    private:
+        State& m_state;
+        Q_DISABLE_COPY_MOVE(ScopedPause)
+    };
+
+    void setPhase(std::string_view phase)
+    {
+        std::unique_lock lock{m_state->m_mutex};
+        m_state->m_phase = phase;
+        if (m_worker.joinable())
+            return;
+
+        // Wait for the first post so even the first synchronous click is covered.
+        m_worker = std::thread{[state = m_state, app = qGuiApp] {
+            // Qt's precise timer avoids rounding 10 ms up to a Windows timer tick.
+            QEventLoop loop{};
+            QTimer timer{};
+            bool reported{};
+            const auto post{[&] {
+                std::unique_lock guard{state->m_mutex};
+                if (state->m_stop)
+                {
+                    loop.quit();
+                    return;
+                }
+                if (state->m_pauseStart)
+                    return;
+                if (!state->m_pending.empty() && state->sampleOldest() > kMaxStallMs && !reported)
+                {
+                    reported = true;
+                    std::cerr << "[ui] heartbeat still pending phase=" << state->m_worstPhase
+                              << " elapsedMs=" << state->m_maxStallMs << std::endl;
+                }
+                state->m_pending.push_back({state->activeNow(), state->m_phase});
+                QMetaObject::invokeMethod(app, [state] {
+                    std::lock_guard callbackLock{state->m_mutex};
+                    state->m_delays.push_back(state->sampleOldest());
+                    state->m_pending.pop_front();
+                }, Qt::QueuedConnection);
+                state->m_wake.notify_one();
+            }};
+            QObject::connect(&timer, &QTimer::timeout, &loop, post);
+            timer.setTimerType(Qt::PreciseTimer);
+            timer.start(kHeartbeat);
+            post();
+            loop.exec();
+        }};
+        m_state->m_wake.wait(lock, [&] { return !m_state->m_pending.empty(); });
+    }
+
+    void finish()
+    {
+        if (!m_worker.joinable())
+            return;
+        {
+            std::lock_guard lock{m_state->m_mutex};
+            m_state->m_stop = true;
+            if (!m_state->m_pending.empty())
+                m_state->sampleOldest();
+        }
+        QCoreApplication::sendPostedEvents(qGuiApp, QEvent::MetaCall);
+        m_worker.join();
+        const double delay{p99(m_state->m_delays)};
+        std::cout << "[ui] maxStallMs=" << m_state->m_maxStallMs << " worstPhase=" << m_state->m_worstPhase
+                  << " p99DelayMs=" << delay << " samples=" << m_state->m_delays.size() << std::endl;
+        EXPECT_TRUE(m_state->m_pending.empty());
+        EXPECT_FALSE(m_state->m_delays.empty());
+        EXPECT_LE(m_state->m_maxStallMs, kMaxStallMs) << m_state->m_worstPhase;
+        EXPECT_LE(delay, kP99DelayMs);
+    }
+
+    ~EventLoopStallWatchdog() { finish(); }
+
+private:
+    std::shared_ptr<State> m_state{std::make_shared<State>()};
+    std::thread m_worker{};
+};
+
+class SwapPacingMonitor
+{
+    struct State
+    {
+        std::mutex m_mutex{};
+        Clock::time_point m_last{};
+        std::size_t m_count{};
+        std::vector<double> m_gaps{};
+        bool m_paused{};
+        bool m_skipGap{};
+    };
+
+public:
+    class ScopedPause
+    {
+    public:
+        explicit ScopedPause(SwapPacingMonitor& owner) : m_state{*owner.m_state}
+        {
+            std::lock_guard lock{m_state.m_mutex};
+            m_state.m_paused = true;
+        }
+
+        ~ScopedPause()
+        {
+            std::lock_guard lock{m_state.m_mutex};
+            m_state.m_paused = false;
+            m_state.m_skipGap = true;
+        }
+
+    private:
+        State& m_state;
+        Q_DISABLE_COPY_MOVE(ScopedPause)
+    };
+
+    void start(QQuickWindow* window, bool continuousPlayback = true,
+        double maxP99SwapGapMs = kMaxP99SwapGapMs)
+    {
+        m_continuousPlayback = continuousPlayback;
+        m_maxP99SwapGapMs = maxP99SwapGapMs;
+        VsyncScheduler::resetTelemetry();
+        m_connection = QObject::connect(window, &QQuickWindow::frameSwapped, window, [state = m_state] {
+            const Clock::time_point now{Clock::now()};
+            std::lock_guard lock{state->m_mutex};
+            if (state->m_paused)
+            {
+                ++state->m_count;
+                state->m_skipGap = true;
+                return;
+            }
+            const bool hadLast{state->m_count > 0};
+            ++state->m_count;
+            if (!hadLast || state->m_skipGap)
+            {
+                state->m_last = now;
+                state->m_skipGap = false;
+                return;
+            }
+            state->m_gaps.push_back(elapsedMs(state->m_last, now));
+            state->m_last = now;
+        }, Qt::DirectConnection);
+    }
+
+    std::size_t swapCount() const
+    {
+        std::lock_guard lock{m_state->m_mutex};
+        return m_state->m_count;
+    }
+
+    void finish()
+    {
+        if (!m_connection)
+            return;
+        QObject::disconnect(m_connection);
+        const VsyncScheduler::Telemetry data{VsyncScheduler::telemetry()};
+        VsyncScheduler::resetTelemetry(false);
+        std::lock_guard lock{m_state->m_mutex};
+        const std::vector<double>& gaps{m_state->m_gaps};
+        const double swapP99{p99(gaps)};
+        const double ratio{data.swapCount
+            ? static_cast<double>(data.tickCount) / static_cast<double>(data.swapCount) : 0.0};
+        EXPECT_FALSE(gaps.empty());
+        EXPECT_GT(data.tickCount, 0U);
+        EXPECT_GT(data.swapCount, 0U);
+        EXPECT_LE(swapP99, m_maxP99SwapGapMs) << "p99SwapGapMs=" << swapP99;
+        if (m_continuousPlayback)
+        {
+            EXPECT_GE(ratio, kMinTickSwapRatio) << "tick/swap=" << ratio;
+            EXPECT_LE(ratio, kMaxTickSwapRatio) << "tick/swap=" << ratio;
+        }
+        else
+        {
+            EXPECT_GE(ratio, kMinMixedTickSwapRatio) << "tick/swap=" << ratio;
+            EXPECT_LE(ratio, kMaxTickSwapRatio) << "tick/swap=" << ratio;
+        }
+        std::cout << "[ui] swapCount=" << m_state->m_count
+                  << " maxSwapGapMs=" << (gaps.empty() ? 0.0 : *std::max_element(gaps.begin(), gaps.end()))
+                  << " p99SwapGapMs=" << swapP99
+                  << " ticks=" << data.tickCount << " swaps=" << data.swapCount
+                  << " tick/swap=" << ratio
+                  << std::endl;
+    }
+
+private:
+    QMetaObject::Connection m_connection{};
+    std::shared_ptr<State> m_state{std::make_shared<State>()};
+    bool m_continuousPlayback{true};
+    double m_maxP99SwapGapMs{kMaxP99SwapGapMs};
+};
+
+QQuickItem* findItem(QQuickItem* root, const QString& name)
+{
+    if (!root)
+        return nullptr;
+    for (QQuickItem* child : root->childItems())
+    {
+        if (child->objectName() == name)
+            return child;
+        if (QQuickItem* match{findItem(child, name)})
+            return match;
+    }
+    return nullptr;
+}
+
+QRect pixelBounds(const QImage& image, QQuickItem* item)
+{
+    const qreal dpr{item->window()->effectiveDevicePixelRatio()};
+    const QRectF bounds{item->mapToScene(QPointF{}) * dpr, item->size() * dpr};
+    return bounds.toRect().intersected(image.rect());
+}
+
+QRect videoBounds(const QImage& image, VideoItem* item)
+{
+    const QRect pixels{pixelBounds(image, item)};
+    const QSize video{item->frameWidth(), item->frameHeight()};
+    return VideoGeometry::letterbox(pixels.size(), video).translated(pixels.topLeft()).toRect().intersected(pixels);
+}
+
+QColor sampleColor(const QImage& image, const QRect& bounds, bool wide = false)
+{
+    // Stay clear of the centered pause badge, the transport bar and pane borders.
+    constexpr double kInset{0.15};
+    constexpr double kNarrowExtent{0.20};
+    constexpr double kWideExtent{0.70};
+    const double extent{wide ? kWideExtent : kNarrowExtent};
+    constexpr int kSteps{12};
+    int red{}, green{}, blue{};
+    for (int y{}; y < kSteps; ++y)
+    {
+        for (int x{}; x < kSteps; ++x)
+        {
+            const QPoint offset{int(bounds.width() * (kInset + x * extent / kSteps)),
+                                int(bounds.height() * (kInset + y * extent / kSteps))};
+            const QColor pixel{image.pixelColor(bounds.topLeft() + offset)};
+            red += pixel.red();
+            green += pixel.green();
+            blue += pixel.blue();
+        }
+    }
+    constexpr int kSamples{kSteps * kSteps};
+    return {red / kSamples, green / kSamples, blue / kSamples};
+}
+
+int greenEdgePixels(const QImage& image, const QRect& video)
+{
+    constexpr int kBottomRows{2};
+    constexpr int kGreenThreshold{80};
+    constexpr int kGreenDominance{40};
+    int count{};
+    for (int row{}; row < kBottomRows; ++row)
+    {
+        for (int x{video.left()}; x <= video.right(); ++x)
+        {
+            const QColor pixel{image.pixelColor(x, video.bottom() - row)};
+            if (pixel.green() > kGreenThreshold && pixel.green() > pixel.red() + kGreenDominance
+                && pixel.green() > pixel.blue() + kGreenDominance)
+                ++count;
+        }
+    }
+    return count;
+}
+
+class UiVisualInteractionTest : public testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        constexpr int kArgumentCount{1};
+        static int argc{kArgumentCount};
+        static char name[]{"mymedia_qt6_ui_visual_tests"};
+        static char* argv[]{name, nullptr};
+        SystemFonts::preparePlatform();
+        m_app = std::make_unique<QGuiApplication>(argc, argv);
+        ASSERT_EQ(QGuiApplication::platformName(), QStringLiteral("windows"));
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
+        QGuiApplication::setQuitOnLastWindowClosed(false);
+    }
+
+    static void TearDownTestSuite()
+    {
+        m_app.reset();
+    }
+
+    void SetUp() override
+    {
+        ASSERT_TRUE(m_directory.isValid());
+        if (!m_captureDir.isEmpty())
+            ASSERT_TRUE(QDir{}.mkpath(m_captureDir));
+    }
+
+    void showMain(int layout)
+    {
+        // Extra height leaves the bottom of the letterboxed video above the transport bar.
+        constexpr QSize kWindowSize{832, 720};
+        ASSERT_NO_FATAL_FAILURE(m_audio.initialize());
+        ASSERT_TRUE(m_host.initialize());
+        m_engine = std::make_unique<QQmlApplicationEngine>();
+        m_i18n = std::make_unique<I18nManager>(m_engine.get());
+        m_controller = std::make_unique<MultiPaneController>(&m_store, m_i18n.get(), &m_host);
+        m_controller->setLayoutCount(layout);
+        m_engine->setInitialProperties({{"visible", false}, {"controller", QVariant::fromValue(m_controller.get())},
+                                        {"i18n", QVariant::fromValue(m_i18n.get())}});
+        m_engine->loadFromModule("MyMedia.Player", "Main");
+        ASSERT_FALSE(m_engine->rootObjects().isEmpty());
+        m_window = qobject_cast<QQuickWindow*>(m_engine->rootObjects().first());
+        ASSERT_NE(m_window, nullptr);
+        ASSERT_EQ(m_window->objectName(), QStringLiteral("mainWindow"));
+        ASSERT_TRUE(m_host.configureWindow(m_window));
+        m_controller->attachWindow(m_window);
+        m_window->resize(kWindowSize);
+        m_window->show();
+        m_window->requestActivate();
+        ASSERT_TRUE(QTest::qWaitForWindowExposed(m_window, kWindowTimeoutMs));
+        ASSERT_EQ(m_window->rendererInterface()->graphicsApi(), QSGRendererInterface::Direct3D11);
+        ASSERT_NE(item("titleBar"), nullptr);
+        ASSERT_NE(item("multiPaneStage"), nullptr);
+        ASSERT_NE(item("controlBar"), nullptr);
+        ASSERT_NO_FATAL_FAILURE(nextSwap());
+        VideoItem::resetRenderTelemetry(true);
+        mymedia::engine::HwDeviceContext::resetLockTelemetry(true);
+        std::cout << "[ui] adapter=" << m_host.adapterName().toStdString()
+                  << " dpr=" << m_window->effectiveDevicePixelRatio() << std::endl;
+    }
+
+    void TearDown() override
+    {
+        m_watchdog.finish();
+        m_pacing.finish();
+        if (!m_controller)
+            return;
+        const HRESULT deviceStatus{static_cast<ID3D11Device*>(m_host.nativeDevice())->GetDeviceRemovedReason()};
+        std::cout << "[ui] d3dDeviceStatus=0x" << std::hex << deviceStatus << std::dec << std::endl;
+        EXPECT_EQ(deviceStatus, S_OK);
+        const VideoItem::RenderTelemetry timing{VideoItem::renderTelemetry()};
+        const mymedia::engine::HwDeviceContext::LockTelemetry locks{mymedia::engine::HwDeviceContext::lockTelemetry()};
+        const auto maximumUs{[](const std::vector<std::int64_t>& samples) {
+            return samples.empty() ? std::int64_t{} : *std::max_element(samples.begin(), samples.end());
+        }};
+        std::cout << "[ui] renderTiming synchronizeUs=" << maximumUs(timing.synchronizeUs)
+                  << " snapshotCaptureUs=" << maximumUs(timing.snapshotCaptureUs)
+                  << " renderUs=" << maximumUs(timing.renderUs)
+                  << " d3dLockWaitUs=" << maximumUs(locks.waitUs)
+                  << " d3dLockHoldUs=" << maximumUs(locks.holdUs) << std::endl;
+        VideoItem::resetRenderTelemetry(false);
+        mymedia::engine::HwDeviceContext::resetLockTelemetry(false);
+        m_controller->shutdown();
+        m_engine.reset();
+        std::cout << "[ui] shutdown outstandingLeases=" << m_controller->outstandingLeases() << std::endl;
+        EXPECT_EQ(m_controller->outstandingLeases(), 0U);
+        m_controller.reset();
+        // PNG encoding is test-only I/O. Keep it out of the monitored UI loop.
+        for (const auto& [path, image] : m_captures)
+            EXPECT_TRUE(image.save(path)) << path.toStdString();
+    }
+
+    void generateClip(const QString& path, bool twoColors = false)
+    {
+        constexpr int kSegmentSec{3};
+        constexpr int kGridDurationSec{20};
+        constexpr QSize kGridSize{640, 360};
+        constexpr int kEncodeTimeoutMs{30000};
+        const QSize size{twoColors ? QSize{stage_b::kWidth, stage_b::kHeight} : kGridSize};
+        const QString format{QStringLiteral("size=%1x%2:rate=%3").arg(size.width()).arg(size.height()).arg(stage_b::kFps)};
+        const QString source{twoColors
+            ? QStringLiteral("color=c=red:%1:d=%2[r];color=c=blue:%1:d=%2[b];[r][b]concat=n=2:v=1:a=0")
+                  .arg(format).arg(kSegmentSec)
+            : QStringLiteral("testsrc2=%1:duration=%2").arg(format).arg(kGridDurationSec)};
+        QProcess encoder{};
+        encoder.start(QStringLiteral(MYMEDIA_FFMPEG_EXECUTABLE),
+            {"-nostdin", "-v", "error", "-f", "lavfi", "-i", source, "-f", "lavfi", "-i",
+             QStringLiteral("sine=frequency=%1:sample_rate=%2").arg(stage_b::kToneHz).arg(mymedia::engine::kDefaultAudioSampleRate),
+             "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-bf", "0",
+             "-colorspace", "smpte170m",
+             "-g", QString::number(stage_b::kGopFrames), "-c:a", "aac", path});
+        ASSERT_TRUE(encoder.waitForFinished(kEncodeTimeoutMs)) << encoder.errorString().toStdString();
+        ASSERT_EQ(encoder.exitStatus(), QProcess::NormalExit);
+        ASSERT_EQ(encoder.exitCode(), EXIT_SUCCESS) << encoder.readAllStandardError().toStdString();
+    }
+
+    QQuickItem* item(const QString& name) const
+    {
+        return findItem(m_window->contentItem(), name);
+    }
+
+    QQuickItem* pane(int index) const
+    {
+        return item(QStringLiteral("pane_%1").arg(index));
+    }
+
+    VideoItem* video(int index) const
+    {
+        return qobject_cast<VideoItem*>(findItem(pane(index), "videoItem"));
+    }
+
+    QImage captureWindow(QQuickWindow* window, const QString& stepName)
+    {
+        const Clock::time_point start{Clock::now()};
+        QImage image{};
+        {
+            // Exclude only the test's synchronous readback. In-flight heartbeats
+            // keep all time accrued before and after the grab.
+            const EventLoopStallWatchdog::ScopedPause pause{m_watchdog};
+            image = window->grabWindow();
+        }
+        std::cout << "[ui] grab " << stepName.toStdString() << " ms=" << elapsedMs(start, Clock::now()) << std::endl;
+        EXPECT_FALSE(image.isNull()) << stepName.toStdString();
+        if (!m_captureDir.isEmpty())
+            m_captures.emplace_back(QDir{m_captureDir}.filePath(stepName + ".png"), image);
+        QCoreApplication::processEvents();
+        return image;
+    }
+
+    void nextSwap()
+    {
+        bool swapped{};
+        QObject receiver{};
+        QObject::connect(m_window, &QQuickWindow::frameSwapped, &receiver, [&] { swapped = true; },
+                         Qt::QueuedConnection);
+        m_window->update();
+        ASSERT_TRUE(waitUntil([&] { return swapped; }, Milliseconds{kWindowTimeoutMs}));
+    }
+
+    void click(const QString& name, QQuickItem* parent = nullptr)
+    {
+        SCOPED_TRACE(name.toStdString());
+        QQuickItem* target{};
+        ASSERT_TRUE(waitUntil([&] {
+            target = parent ? findItem(parent, name) : item(name);
+            return target && target->isEnabled() && target->isVisible() && !target->size().isEmpty();
+        }));
+        const QPoint point{target->mapToScene(target->boundingRect().center()).toPoint()};
+        ASSERT_TRUE(m_window->contentItem()->boundingRect().contains(point));
+        QSignalSpy clicks{target, SIGNAL(clicked())};
+        QTest::mouseMove(m_window, point);
+        QTest::mouseClick(m_window, Qt::LeftButton, Qt::NoModifier, point);
+        ASSERT_EQ(clicks.count(), 1) << point.x() << ',' << point.y();
+    }
+
+    void clickMenuItem(const QString& name)
+    {
+        SCOPED_TRACE(name.toStdString());
+        QQuickItem* target{};
+        ASSERT_TRUE(waitUntil([&] {
+            target = item(name);
+            return target && target->isEnabled() && target->isVisible() && !target->size().isEmpty();
+        }));
+        const QPoint point{target->mapToScene(target->boundingRect().center()).toPoint()};
+        ASSERT_TRUE(m_window->contentItem()->boundingRect().contains(point));
+        QTest::mouseMove(m_window, point);
+        QTest::mouseClick(m_window, Qt::LeftButton, Qt::NoModifier, point);
+    }
+
+    QObject* openedStageMenu() const
+    {
+        const QList<QObject*> menus{m_window->findChildren<QObject*>(QStringLiteral("stageContextMenu"))};
+        for (QObject* menu : menus)
+            if (menu->property("opened").toBool())
+                return menu;
+        return nullptr;
+    }
+
+    void closePaneFromContextMenu(int index)
+    {
+        m_watchdog.setPhase("context_menu_open");
+        QQuickItem* target{pane(index)};
+        ASSERT_NE(target, nullptr);
+        ASSERT_TRUE(target->isVisible());
+        const QPoint center{target->mapToScene(target->boundingRect().center()).toPoint()};
+        ASSERT_TRUE(m_window->contentItem()->boundingRect().contains(center));
+        QTest::mouseMove(m_window, center);
+        QTest::mouseClick(m_window, Qt::RightButton, Qt::NoModifier, center);
+        ASSERT_TRUE(waitUntil([&] {
+            return m_controller->focusPane() == index && openedStageMenu() != nullptr
+                && item("menuClosePane") != nullptr;
+        }));
+        ASSERT_NO_FATAL_FAILURE(nextSwap());
+        m_watchdog.setPhase("context_menu_close_click");
+        ASSERT_NO_FATAL_FAILURE(clickMenuItem("menuClosePane"));
+        ASSERT_TRUE(waitUntil([&] {
+            return openedStageMenu() == nullptr && !m_window->property("contextOpen").toBool()
+                && item("menuClosePane") == nullptr;
+        }));
+    }
+
+    void typeStreamUrl(const QString& url)
+    {
+        m_watchdog.setPhase("stream_url_enter");
+        QQuickItem* field{};
+        ASSERT_TRUE(waitUntil([&] {
+            field = item("streamUrlField");
+            return field && field->isVisible() && field->isEnabled() && !field->size().isEmpty();
+        }));
+        const QPoint center{field->mapToScene(field->boundingRect().center()).toPoint()};
+        ASSERT_TRUE(m_window->contentItem()->boundingRect().contains(center));
+        QTest::mouseClick(m_window, Qt::LeftButton, Qt::NoModifier, center);
+        ASSERT_TRUE(waitUntil([&] { return field->hasActiveFocus(); }));
+        for (const QChar character : url)
+            QTest::keyClick(m_window, character.toLatin1());
+        ASSERT_TRUE(waitUntil([&] { return field->property("text").toString() == url; }))
+            << field->property("text").toString().toStdString();
+        QQuickItem* openFocused{item("btnOpenFocusedStream")};
+        ASSERT_NE(openFocused, nullptr);
+        EXPECT_TRUE(openFocused->isEnabled());
+        ASSERT_NE(item("btnFillGridStream"), nullptr);
+    }
+
+    void openConsole()
+    {
+        ASSERT_NO_FATAL_FAILURE(click("btnTools"));
+        ASSERT_TRUE(waitUntil([&] {
+            QObject* popup{m_window->findChild<QObject*>("toolsPopup")};
+            return popup && popup->property("opened").toBool();
+        }));
+        ASSERT_NO_FATAL_FAILURE(click("concurrencyEntry"));
+        ASSERT_NO_FATAL_FAILURE(waitForConsole());
+    }
+
+    void waitForConsole()
+    {
+        ASSERT_TRUE(waitUntil([&] {
+            QObject* popup{m_window->property("consoleInstance").value<QObject*>()};
+            return popup && popup->objectName() == "concurrencyConsole" && popup->property("opened").toBool()
+                && item("consoleLayoutBar");
+        }));
+        ASSERT_TRUE(waitUntil([&] { return !m_window->property("popupActive").toBool(); }));
+        // Popup.opened can precede the Row positioner's first polish pass.
+        ASSERT_TRUE(waitUntil([&] {
+            QQuickItem* bar{item("consoleLayoutBar")};
+            QQuickItem* last{findItem(bar, "segment_3")};
+            return last && last->width() > 0.0 && last->x() >= bar->width() * kHalf;
+        }));
+        ASSERT_NO_FATAL_FAILURE(nextSwap());
+    }
+
+    void hideConsole()
+    {
+        QTest::keyClick(m_window, Qt::Key_Escape);
+        ASSERT_TRUE(waitUntil([&] { return !m_window->property("consoleOpen").toBool() && !item("consoleLayoutBar"); }));
+        ASSERT_NO_FATAL_FAILURE(nextSwap());
+    }
+
+    void switchLayout(int layout)
+    {
+        const std::string phase{"layout_" + std::to_string(m_controller->layoutCount()) + "_to_" + std::to_string(layout)};
+        m_watchdog.setPhase(phase);
+        if (!m_window->property("consoleOpen").toBool())
+        {
+            QTest::keyClick(m_window, Qt::Key_M, Qt::ControlModifier | Qt::ShiftModifier);
+            ASSERT_NO_FATAL_FAILURE(waitForConsole());
+        }
+        QQuickItem* bar{item("consoleLayoutBar")};
+        ASSERT_NE(bar, nullptr);
+        const auto segment{std::find(kLayouts.begin(), kLayouts.end(), layout)};
+        ASSERT_NE(segment, kLayouts.end());
+        ASSERT_NO_FATAL_FAILURE(click(QStringLiteral("segment_%1").arg(segment - kLayouts.begin()), bar));
+        ASSERT_EQ(m_controller->layoutCount(), layout);
+        ASSERT_NO_FATAL_FAILURE(hideConsole());
+    }
+
+    bool playing(int index) const
+    {
+        VideoItem* view{video(index)};
+        return m_controller->pane(index)->playing() && view && view->isVisible()
+            && view->hasFrame() && view->renderedFrames() > 0;
+    }
+
+    void checkGrid(const QString& step, int streams)
+    {
+        SCOPED_TRACE(step.toStdString());
+        const int zoom{m_controller->zoomedPane()};
+        const int start{zoom == kNoZoom ? kFirst : zoom};
+        const int end{zoom == kNoZoom ? streams : zoom + kSingle};
+        ASSERT_TRUE(waitUntil([&] {
+            for (int i{start}; i < end; ++i)
+                if (!playing(i))
+                    return false;
+            return true;
+        })) << m_controller->errorMessage().toStdString() << " active=" << m_controller->runtimeActiveSessions();
+        // A retained frame alone does not prove that the resized delegates
+        // resumed presenting. Require fresh frames from every active pane.
+        std::array<quint64, kSixteen> baseline{};
+        for (int i{start}; i < end; ++i)
+            baseline[i] = video(i)->renderedFrames();
+        ASSERT_TRUE(waitUntil([&] {
+            for (int i{start}; i < end; ++i)
+            {
+                VideoItem* view{video(i)};
+                if (!view || view->renderedFrames() < baseline[i] + kFramesToVerify)
+                    return false;
+            }
+            return true;
+        }));
+        ASSERT_NO_FATAL_FAILURE(nextSwap());
+        const QImage image{captureWindow(m_window, step)};
+        ASSERT_FALSE(image.isNull());
+        std::cout << "[ui] step=" << step.toStdString() << " paneRGB=";
+        for (int i{start}; i < end; ++i)
+        {
+            VideoItem* view{video(i)};
+            ASSERT_NE(view, nullptr);
+            const QRect bounds{videoBounds(image, view)};
+            ASSERT_FALSE(bounds.isEmpty()) << i;
+            const QColor color{sampleColor(image, bounds, true)};
+            std::cout << color.name().toStdString() << ' ';
+            EXPECT_GT(color.value(), kNonBlackChannel) << i;
+        }
+        std::cout << std::endl;
+    }
+
+    void closeAll(const QString& step)
+    {
+        m_watchdog.setPhase("close_all_click");
+        ASSERT_NO_FATAL_FAILURE(click("btnCloseAll"));
+        ASSERT_TRUE(waitUntil([&] {
+            return !m_controller->runtimeActiveSessions() && !m_controller->outstandingLeases();
+        })) << "active=" << m_controller->runtimeActiveSessions() << " leases=" << m_controller->outstandingLeases();
+        ASSERT_NO_FATAL_FAILURE(hideConsole());
+        ASSERT_TRUE(m_window->isExposed());
+        ASSERT_TRUE(m_window->isSceneGraphInitialized());
+        ASSERT_EQ(static_cast<ID3D11Device*>(m_host.nativeDevice())->GetDeviceRemovedReason(), S_OK);
+        const QImage image{captureWindow(m_window, step)};
+        ASSERT_FALSE(image.isNull());
+        for (int i{}; i < m_controller->layoutCount(); ++i)
+        {
+            ASSERT_NE(pane(i), nullptr);
+            ASSERT_NE(video(i), nullptr);
+            EXPECT_FALSE(video(i)->hasFrame());
+            EXPECT_FALSE(m_controller->pane(i)->hasMedia());
+            const QRect bounds{pixelBounds(image, pane(i))};
+            ASSERT_FALSE(bounds.isEmpty());
+            const QColor color{sampleColor(image, bounds)};
+            EXPECT_EQ(color.rgb(), m_window->color().rgb()) << i << ' ' << color.name().toStdString();
+            std::cout << "[ui] closed pane=" << i << " RGB=" << color.name().toStdString() << std::endl;
+        }
+        EXPECT_EQ(m_controller->runtimeActiveSessions(), 0);
+        EXPECT_EQ(m_controller->outstandingLeases(), 0U);
+        std::cout << "[ui] activeSessionCount=" << m_controller->runtimeActiveSessions()
+                  << " outstandingLeases=" << m_controller->outstandingLeases() << std::endl;
+    }
+
+    inline static std::unique_ptr<QGuiApplication> m_app{};
+    QTemporaryDir m_directory{QStringLiteral(MYMEDIA_TEST_TEMP_DIR "/ui-XXXXXX")};
+    const QString m_clip{m_directory.filePath("clip.mp4")};
+    const QString m_captureDir{qEnvironmentVariable("MYMEDIA_UI_TEST_CAPTURE_DIR")};
+    std::vector<std::pair<QString, QImage>> m_captures{};
+    stage_b::DummyAudio m_audio{};
+    HostD3D11Device m_host{};
+    AppConfigStore m_store{m_directory.path()};
+    std::unique_ptr<I18nManager> m_i18n{};
+    std::unique_ptr<MultiPaneController> m_controller{};
+    std::unique_ptr<QQmlApplicationEngine> m_engine{};
+    QQuickWindow* m_window{};
+    EventLoopStallWatchdog m_watchdog{};
+    SwapPacingMonitor m_pacing{};
+};
+
+void dragSlider(QQuickItem* slider, double target, QQuickItem* linked = nullptr)
+{
+    constexpr int kSteps{12};
+    constexpr Milliseconds kStepTime{12ms};
+    ASSERT_NE(slider, nullptr);
+    ASSERT_TRUE(slider->isVisible() && slider->isEnabled());
+    QQuickWindow* window{slider->window()};
+    const double from{slider->property("from").toDouble()};
+    const double to{slider->property("to").toDouble()};
+    const double travel{slider->property("travel").toDouble()};
+    ASSERT_GT(to, from);
+    ASSERT_GT(travel, 0.0);
+    const double start{slider->property("thumbCenter").toDouble()};
+    const double inset{(slider->width() - travel) * kHalf};
+    const double end{inset + (target - from) / (to - from) * travel};
+    const auto point{[&](double x) {
+        return slider->mapToScene(QPointF{x, slider->height() * kHalf}).toPoint();
+    }};
+    QTest::mouseMove(window, point(start));
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, point(start));
+    EXPECT_TRUE(slider->property("pressed").toBool());
+    double previous{slider->property("value").toDouble()};
+    for (int step{1}; step <= kSteps; ++step)
+    {
+        QTest::mouseMove(window, point(start + (end - start) * step / kSteps));
+        pump(kStepTime);
+        const double value{slider->property("value").toDouble()};
+        EXPECT_GE(value, from);
+        EXPECT_LE(value, to);
+        EXPECT_GE((value - previous) * (end - start), 0.0) << step;
+        if (linked)
+            EXPECT_NEAR(value, linked->property("value").toDouble(), kGainTolerance) << step;
+        previous = value;
+    }
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, point(end));
+    EXPECT_FALSE(slider->property("pressed").toBool());
+    // QTest sends integer logical coordinates. On a narrow gain slider half
+    // a pixel can represent several percent of its range.
+    const double releaseX{slider->mapFromScene(point(end)).x()};
+    const double expected{from + (releaseX - inset) * (to - from) / travel};
+    EXPECT_NEAR(slider->property("value").toDouble(), expected, linked ? kGainTolerance : kSeekToleranceSec);
+}
+
+void checkPrimary(const QImage& image, VideoItem* view, bool red)
+{
+    const QRect bounds{videoBounds(image, view)};
+    ASSERT_FALSE(bounds.isEmpty());
+    const QColor color{sampleColor(image, bounds)};
+    const int green{greenEdgePixels(image, bounds)};
+    std::cout << "[ui] " << (red ? "red" : "blue") << " RGB=" << color.name().toStdString()
+              << " greenEdgePixels=" << green << " bottomRow=" << bounds.bottom() << std::endl;
+    EXPECT_GT(red ? color.red() : color.blue(), kMinPrimary);
+    EXPECT_LT(red ? color.blue() : color.red(), kMaxSecondary);
+    EXPECT_LT(color.green(), kMaxSecondary);
+    EXPECT_EQ(green, 0);
+}
+
+TEST_F(UiVisualInteractionTest, RealMainQmlPlaybackControlsAndPausedSeekVisualCheck)
+{
+    constexpr Milliseconds kPlayingSample{600ms};
+    constexpr Milliseconds kObserveSeek{400ms};
+    constexpr double kIdealRatio{1.0};
+    constexpr double kRatioTolerance{0.1};
+    constexpr double kVolumeTarget{0.35};
+    constexpr double kGainTarget{0.75};
+    ASSERT_NO_FATAL_FAILURE(generateClip(m_clip, true));
+    ASSERT_NO_FATAL_FAILURE(showMain(kSingle));
+    ASSERT_TRUE(m_controller->openPane(kFirst, m_clip));
+    ASSERT_TRUE(waitUntil([&] { return playing(kFirst) && m_controller->seekable() && m_controller->hasAudio(); }));
+    VideoItem* view{video(kFirst)};
+    ASSERT_EQ(view->frameWidth(), stage_b::kWidth);
+    ASSERT_EQ(view->frameHeight(), stage_b::kHeight);
+    // This case intentionally pauses for seek and console drag phases.
+    m_pacing.start(m_window, false, kMaxSuspendedP99SwapGapMs);
+    m_watchdog.setPhase("playing_sample");
+    pump(kPlayingSample);
+    const VsyncScheduler::Telemetry playback{VsyncScheduler::telemetry()};
+    ASSERT_GT(playback.swapCount, 0U);
+    const double ratio{static_cast<double>(playback.tickCount) / playback.swapCount};
+    EXPECT_NEAR(ratio, kIdealRatio, kRatioTolerance);
+    const std::optional<mymedia::engine::HwDecodeTelemetry> hw{m_controller->paneHardwareTelemetry(kFirst)};
+    ASSERT_TRUE(hw);
+    std::cout << "[ui] playing tick/swap=" << ratio << " zeroCopyFrames=" << hw->zeroCopyFrames
+              << " cpuReadbackFrames=" << hw->cpuReadbackFrames << std::endl;
+    EXPECT_GT(hw->zeroCopyFrames, 0U);
+    EXPECT_EQ(hw->cpuReadbackFrames, 0U);
+    ASSERT_NO_FATAL_FAILURE(checkPrimary(captureWindow(m_window, "playing_red"), view, true));
+    const SwapPacingMonitor::ScopedPause pausedPacing{m_pacing};
+
+    m_watchdog.setPhase("play_pause_click");
+    ASSERT_NO_FATAL_FAILURE(click("btnPlay"));
+    ASSERT_TRUE(waitUntil([&] { return m_controller->paused() && !m_controller->outstandingLeases(); }));
+    std::cout << "[ui] paused outstandingLeases=" << m_controller->outstandingLeases() << std::endl;
+    m_watchdog.setPhase("space_resume");
+    ASSERT_TRUE(m_window->property("stageKeys").toBool());
+    const quint64 pausedFrames{view->renderedFrames()};
+    QTest::keyClick(m_window, Qt::Key_Space);
+    ASSERT_TRUE(waitUntil([&] { return m_controller->playing() && view->renderedFrames() > pausedFrames; }));
+    m_watchdog.setPhase("space_pause");
+    QTest::keyClick(m_window, Qt::Key_Space);
+    ASSERT_TRUE(waitUntil([&] { return m_controller->paused() && !m_controller->outstandingLeases(); }));
+    ASSERT_NO_FATAL_FAILURE(checkPrimary(captureWindow(m_window, "paused_red"), view, true));
+
+    m_watchdog.setPhase("paused_seek_drag");
+    QQuickItem* progress{item("progressSlider")};
+    ASSERT_NE(progress, nullptr);
+    const quint64 beforeSeek{view->renderedFrames()};
+    ASSERT_NO_FATAL_FAILURE(dragSlider(progress, kSeekSec));
+    double minimum{progress->property("value").toDouble()};
+    QObject observer{};
+    QObject::connect(m_controller->pane(kFirst), &PaneObject::positionChanged, &observer, [&] {
+        minimum = std::min({minimum, m_controller->positionSec(), progress->property("value").toDouble()});
+    });
+    const Clock::time_point released{Clock::now()};
+    ASSERT_TRUE(waitUntil([&] {
+        minimum = std::min(minimum, progress->property("value").toDouble());
+        return Clock::now() - released >= kObserveSeek && view->renderedFrames() > beforeSeek
+            && view->pausedFrame().slot && !m_controller->outstandingLeases();
+    }));
+    EXPECT_TRUE(m_controller->paused());
+    EXPECT_NEAR(minimum, kSeekSec, kSeekToleranceSec);
+    EXPECT_NEAR(progress->property("value").toDouble(), kSeekSec, kSeekToleranceSec);
+    EXPECT_NEAR(m_controller->positionSec(), kSeekSec, kSeekToleranceSec);
+    std::cout << "[ui] seek=" << m_controller->positionSec() << " minimum=" << minimum
+              << " outstandingLeases=" << m_controller->outstandingLeases() << std::endl;
+    ASSERT_NO_FATAL_FAILURE(checkPrimary(captureWindow(m_window, "paused_seek_blue"), view, false));
+    const std::optional<mymedia::engine::HwDecodeTelemetry> landed{m_controller->paneHardwareTelemetry(kFirst)};
+    ASSERT_TRUE(landed);
+    EXPECT_GT(landed->zeroCopyFrames, hw->zeroCopyFrames);
+    EXPECT_EQ(landed->cpuReadbackFrames, 0U);
+
+    m_watchdog.setPhase("tools_console_click");
+    ASSERT_NO_FATAL_FAILURE(openConsole());
+    QQuickItem* volume{item("volumeSlider")};
+    QQuickItem* gain{item("consoleGain")};
+    for (QQuickItem* slider : {volume, gain})
+    {
+        ASSERT_NE(slider, nullptr);
+        EXPECT_DOUBLE_EQ(slider->property("from").toDouble(), 0.0);
+        EXPECT_DOUBLE_EQ(slider->property("to").toDouble(), 1.0);
+    }
+    m_watchdog.setPhase("volume_drag");
+    ASSERT_NO_FATAL_FAILURE(dragSlider(volume, kVolumeTarget, gain));
+    EXPECT_NEAR(m_controller->volume(), kVolumeTarget, kGainTolerance);
+    m_watchdog.setPhase("gain_drag");
+    ASSERT_NO_FATAL_FAILURE(dragSlider(gain, kGainTarget, volume));
+    const double raw{m_controller->volume()};
+    EXPECT_GT(raw, kVolumeTarget);
+    m_watchdog.setPhase("gain_boost_click");
+    for (bool boost : {true, false})
+    {
+        ASSERT_NO_FATAL_FAILURE(click("btnGainBoost"));
+        ASSERT_NO_FATAL_FAILURE(nextSwap());
+        EXPECT_EQ(m_controller->pane(kFirst)->gainBoost(), boost);
+        EXPECT_DOUBLE_EQ(m_controller->volume(), raw);
+        EXPECT_NEAR(volume->property("value").toDouble(), raw, kGainTolerance);
+        EXPECT_NEAR(gain->property("value").toDouble(), raw, kGainTolerance);
+        std::cout << "[ui] boost=" << boost << " gain=" << gain->property("value").toDouble()
+                  << " volume=" << volume->property("value").toDouble() << std::endl;
+        if (boost)
+            captureWindow(m_window, "gain_boost");
+    }
+    EXPECT_TRUE(m_controller->paused());
+    EXPECT_EQ(m_controller->outstandingLeases(), 0U);
+}
+
+TEST_F(UiVisualInteractionTest, RealMainQmlGridSwitchingZoomAndRapidCloseStressNoStall)
+{
+    constexpr std::array kSequence{kNine, kSixteen, kQuad, kSingle, kNine, kQuad};
+    constexpr int kSwitchCount{5};
+    constexpr Milliseconds kSwitchInterval{20ms};
+    const QString replacement{m_directory.filePath("alternate.mp4")};
+    ASSERT_NO_FATAL_FAILURE(generateClip(m_clip));
+    ASSERT_NO_FATAL_FAILURE(generateClip(replacement, true));
+    ASSERT_NO_FATAL_FAILURE(showMain(kQuad));
+    ASSERT_EQ(m_controller->fillCurrentGrid(m_clip), kQuad);
+    ASSERT_NO_FATAL_FAILURE(checkGrid("grid_initial", kQuad));
+    m_pacing.start(m_window);
+    m_watchdog.setPhase("open_console");
+    ASSERT_NO_FATAL_FAILURE(openConsole());
+    int opened{kQuad};
+    int step{};
+    for (int layout : kSequence)
+    {
+        ASSERT_NO_FATAL_FAILURE(switchLayout(layout));
+        for (; opened < layout; ++opened)
+            ASSERT_TRUE(m_controller->openPane(opened, m_clip));
+        ASSERT_NO_FATAL_FAILURE(checkGrid(QStringLiteral("grid_%1_layout_%2").arg(++step).arg(layout), layout));
+    }
+
+    for (const int zoom : {kSecond, kNoZoom})
+    {
+        m_watchdog.setPhase(zoom == kSecond ? "double_click_zoom" : "double_click_restore");
+        QQuickItem* target{pane(kSecond)};
+        ASSERT_NE(target, nullptr);
+        const QPoint center{target->mapToScene(target->boundingRect().center()).toPoint()};
+        QTest::mouseDClick(m_window, Qt::LeftButton, Qt::NoModifier, center);
+        ASSERT_TRUE(waitUntil([&] { return m_controller->zoomedPane() == zoom; }));
+        ASSERT_EQ(m_controller->focusPane(), kSecond);
+        ASSERT_NO_FATAL_FAILURE(checkGrid(zoom == kSecond ? "zoom" : "zoom_restored", kQuad));
+    }
+
+    m_watchdog.setPhase("open_batch_controls");
+    ASSERT_NO_FATAL_FAILURE(openConsole());
+    m_watchdog.setPhase("pause_all_click");
+    ASSERT_NO_FATAL_FAILURE(click("btnPauseAll"));
+    ASSERT_TRUE(waitUntil([&] {
+        for (int i{}; i < opened; ++i)
+            if (!m_controller->pane(i)->paused())
+                return false;
+        return !m_controller->outstandingLeases();
+    }));
+    m_watchdog.setPhase("play_all_click");
+    ASSERT_NO_FATAL_FAILURE(click("btnPlayAll"));
+    for (int i{}; i < opened; ++i)
+        EXPECT_TRUE(m_controller->pane(i)->playing()) << i;
+
+    QQuickItem* target{pane(kSecond)};
+    ASSERT_NE(target, nullptr);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    const QPointF center{target->mapToScene(target->boundingRect().center())};
+#else
+    const QPoint center{target->mapToScene(target->boundingRect().center()).toPoint()};
+#endif
+    m_watchdog.setPhase("rapid_source_drop");
+    bool alternate{true};
+    for (int i{}; i < kSwitchCount; ++i)
+    {
+        const QString& path{alternate ? replacement : m_clip};
+        QMimeData data{};
+        data.setUrls({QUrl::fromLocalFile(path)});
+        QDragEnterEvent enter{center, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier};
+        QCoreApplication::sendEvent(m_window, &enter);
+        ASSERT_TRUE(enter.isAccepted());
+        QDropEvent drop{center, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier};
+        QCoreApplication::sendEvent(m_window, &drop);
+        ASSERT_TRUE(drop.isAccepted());
+        EXPECT_EQ(m_controller->currentPath(), path);
+        alternate = !alternate;
+        pump(kSwitchInterval);
+    }
+
+    m_watchdog.setPhase("single_close_click");
+    ASSERT_NO_FATAL_FAILURE(hideConsole());
+    const int paneToClose{kFourth};
+    ASSERT_TRUE(m_controller->pane(paneToClose)->playing());
+    const int activeBeforeClose{m_controller->runtimeActiveSessions()};
+    ASSERT_GT(activeBeforeClose, 0);
+    ASSERT_NO_FATAL_FAILURE(closePaneFromContextMenu(paneToClose));
+    ASSERT_TRUE(waitUntil([&] {
+        return m_controller->runtimeActiveSessions() == activeBeforeClose - 1
+            && !video(paneToClose)->hasGpuLease();
+    })) << "active=" << m_controller->runtimeActiveSessions();
+    EXPECT_FALSE(m_controller->pane(paneToClose)->hasMedia());
+    ASSERT_NE(video(paneToClose), nullptr);
+    EXPECT_FALSE(video(paneToClose)->hasFrame());
+    EXPECT_FALSE(video(paneToClose)->isVisible());
+    EXPECT_TRUE(m_controller->pane(kSecond)->hasMedia());
+    std::array<quint64, kQuad> baseline{};
+    for (int i : {kFirst, kThird})
+        baseline[i] = video(i)->renderedFrames();
+    ASSERT_TRUE(waitUntil([&] {
+        for (int i : {kFirst, kThird})
+            if (video(i)->renderedFrames() < baseline[i] + kFramesToVerify)
+                return false;
+        return true;
+    }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    const QImage singleClosedImage{captureWindow(m_window, "grid_single_closed")};
+    ASSERT_FALSE(singleClosedImage.isNull());
+    const QColor closedPaneColor{sampleColor(singleClosedImage, pixelBounds(singleClosedImage, pane(paneToClose)))};
+    EXPECT_EQ(closedPaneColor.name().toStdString(), "#111113");
+    EXPECT_EQ(closedPaneColor.rgb(), m_window->color().rgb());
+    for (int i : {kFirst, kThird})
+    {
+        ASSERT_TRUE(playing(i)) << i;
+        VideoItem* view{video(i)};
+        ASSERT_NE(view, nullptr);
+        const QColor color{sampleColor(singleClosedImage, videoBounds(singleClosedImage, view), true)};
+        EXPECT_GT(color.value(), kNonBlackChannel) << i << ' ' << color.name().toStdString();
+    }
+    m_watchdog.setPhase("single_close_reopen_console");
+    ASSERT_NO_FATAL_FAILURE(openConsole());
+    ASSERT_NO_FATAL_FAILURE(closeAll("grid_closed"));
+}
+
+TEST_F(UiVisualInteractionTest, RealMainQmlMinimizeAndRestoreVisualAndAudioContinuity)
+{
+    constexpr double kWarmPositionSec{0.5};
+    constexpr Milliseconds kDrain{200ms};
+    constexpr Milliseconds kMinimized{600ms};
+    ASSERT_NO_FATAL_FAILURE(generateClip(m_clip));
+    ASSERT_NO_FATAL_FAILURE(showMain(kQuad));
+    ASSERT_EQ(m_controller->fillCurrentGrid(m_clip), kQuad);
+    ASSERT_NO_FATAL_FAILURE(checkGrid("before_minimize", kQuad));
+    ASSERT_TRUE(waitUntil([&] {
+        const std::optional<PlaybackSessionStats> stats{m_controller->paneSessionStats(kFirst)};
+        return stats && stats->decodedAudioFrames && m_controller->positionSec() >= kWarmPositionSec;
+    }));
+    const VsyncScheduler* scheduler{m_controller->findChild<VsyncScheduler*>()};
+    ASSERT_NE(scheduler, nullptr);
+    m_pacing.start(m_window, true, kMaxSuspendedP99SwapGapMs);
+    m_watchdog.setPhase("audio_before_minimize");
+    const qulonglong underruns{m_controller->audioUnderrunCount()};
+    const std::optional<PlaybackSessionStats> warm{m_controller->paneSessionStats(kFirst)};
+    ASSERT_TRUE(warm);
+    ASSERT_TRUE(waitUntil([&] {
+        const std::optional<PlaybackSessionStats> current{m_controller->paneSessionStats(kFirst)};
+        return current && current->decodedAudioFrames > warm->decodedAudioFrames && m_pacing.swapCount() > 0;
+    }));
+    {
+        // The suspension gap is intentional and excluded from swap pacing.
+        const SwapPacingMonitor::ScopedPause pacingPause{m_pacing};
+        m_watchdog.setPhase("minimize_window");
+        m_window->showMinimized();
+        ASSERT_TRUE(waitUntil([&] { return scheduler->isWindowSuspended() && m_window->visibility() == QWindow::Minimized; }));
+        pump(kDrain);
+        std::array<PlaybackSessionStats, kQuad> before{};
+        std::array<quint64, kQuad> rendered{};
+        for (int i{}; i < kQuad; ++i)
+        {
+            const std::optional<PlaybackSessionStats> stats{m_controller->paneSessionStats(i)};
+            ASSERT_TRUE(stats);
+            before[i] = *stats;
+            rendered[i] = video(i)->renderedFrames();
+        }
+        const std::size_t swaps{m_pacing.swapCount()};
+        m_watchdog.setPhase("minimized_audio");
+        pump(kMinimized);
+        EXPECT_TRUE(scheduler->isWindowSuspended());
+        EXPECT_EQ(m_pacing.swapCount(), swaps);
+        EXPECT_EQ(m_controller->audioUnderrunCount(), underruns);
+        for (int i{}; i < kQuad; ++i)
+        {
+            const std::optional<PlaybackSessionStats> stats{m_controller->paneSessionStats(i)};
+            ASSERT_TRUE(stats);
+            EXPECT_EQ(stats->decodedVideoFrames, before[i].decodedVideoFrames) << i;
+            EXPECT_EQ(stats->presentedVideoFrames, before[i].presentedVideoFrames) << i;
+            EXPECT_EQ(video(i)->renderedFrames(), rendered[i]) << i;
+            if (i == m_controller->focusPane())
+            {
+                EXPECT_GT(stats->decodedAudioFrames, before[i].decodedAudioFrames);
+                EXPECT_GT(stats->masterClockSec, before[i].masterClockSec);
+                std::cout << "[ui] minimized video=" << before[i].decodedVideoFrames << "->" << stats->decodedVideoFrames
+                          << " audio=" << before[i].decodedAudioFrames << "->" << stats->decodedAudioFrames
+                          << " swapDelta=" << m_pacing.swapCount() - swaps
+                          << " underrunDelta=" << m_controller->audioUnderrunCount() - underruns << std::endl;
+            }
+        }
+
+        m_watchdog.setPhase("restore_window");
+        const Clock::time_point start{Clock::now()};
+        m_window->showNormal();
+        std::cout << "[ui] showNormal ms=" << elapsedMs(start, Clock::now()) << std::endl;
+        ASSERT_TRUE(waitUntil([&] {
+            if (!m_window->isExposed() || scheduler->isWindowSuspended() || m_pacing.swapCount() <= swaps)
+                return false;
+            for (int i{}; i < kQuad; ++i)
+            {
+                const std::optional<PlaybackSessionStats> stats{m_controller->paneSessionStats(i)};
+                if (!stats || stats->decodedVideoFrames <= before[i].decodedVideoFrames
+                    || stats->presentedVideoFrames <= before[i].presentedVideoFrames
+                    || video(i)->renderedFrames() <= rendered[i])
+                    return false;
+            }
+            return true;
+        }));
+    }
+    m_watchdog.setPhase("restore_pixels");
+    ASSERT_NO_FATAL_FAILURE(checkGrid("after_restore", kQuad));
+    const quint64 restored{video(kFirst)->renderedFrames()};
+    pump(kMinimized);
+    EXPECT_GT(video(kFirst)->renderedFrames(), restored);
+    EXPECT_EQ(m_controller->audioUnderrunCount(), underruns);
+}
+
+#if MYMEDIA_TEST_PROTOCOL
+// Use the same test-only member access as case_multi_pane_controller.cpp. The
+// QML controller's public OSD text is localized and refreshed on a timer.
+struct ProtocolManagerMember
+{
+    friend auto protocolManager(ProtocolManagerMember);
+};
+
+template<auto Member>
+struct ObserveProtocolManager
+{
+    friend auto protocolManager(ProtocolManagerMember) { return Member; }
+};
+template struct ObserveProtocolManager<&MultiPaneController::m_protocolSourceManager>;
+
+TEST_F(UiVisualInteractionTest, RealMainQmlLiveHttpFlvProtocolPlaybackAndCloseNoStall)
+{
+    namespace stage_c = mymedia::tests::stage_c;
+    constexpr Milliseconds kLifetime{30s};
+    constexpr std::size_t kOneUpstream{1};
+    constexpr int kClosedPane{2};
+    constexpr std::size_t kRemainingSubscribers{kQuad - 1};
+    mymedia::tests::HttpFlvLoopbackServer server{stage_c::liveFlv(), kLifetime};
+    ASSERT_TRUE(server.start());
+    ASSERT_NO_FATAL_FAILURE(showMain(kQuad));
+    ASSERT_EQ(m_controller->streamBackend(), QStringLiteral("protocol"));
+    ASSERT_TRUE(m_controller->protocolBackendAvailable());
+    const mymedia::engine::SourceManager& manager{*((*m_controller).*protocolManager(ProtocolManagerMember{}))};
+    const QString url{QString::fromStdString(stage_c::liveUrl(server.port()))};
+    m_watchdog.setPhase("live_open");
+    ASSERT_NO_FATAL_FAILURE(openConsole());
+    ASSERT_NO_FATAL_FAILURE(typeStreamUrl(url));
+    m_watchdog.setPhase("live_fill_grid_click");
+    ASSERT_NO_FATAL_FAILURE(click("btnFillGridStream"));
+    ASSERT_NO_FATAL_FAILURE(hideConsole());
+    ASSERT_NO_FATAL_FAILURE(checkGrid("live_initial", kQuad));
+    m_pacing.start(m_window);
+    for (int i{}; i < kQuad; ++i)
+        EXPECT_TRUE(m_controller->pane(i)->isLive());
+    EXPECT_EQ(server.acceptedConnections(), kOneUpstream);
+    EXPECT_EQ(manager.stats().activeLiveHubs, kOneUpstream);
+    EXPECT_EQ(manager.stats().activeLiveSubscribers, static_cast<std::size_t>(kQuad));
+    m_watchdog.setPhase("live_console");
+    for (int layout : {kNine, kQuad})
+    {
+        ASSERT_NO_FATAL_FAILURE(switchLayout(layout));
+        ASSERT_NO_FATAL_FAILURE(checkGrid(QStringLiteral("live_layout_%1").arg(layout), kQuad));
+    }
+    m_watchdog.setPhase("live_single_close");
+    ASSERT_NO_FATAL_FAILURE(closePaneFromContextMenu(kClosedPane));
+    ASSERT_TRUE(waitUntil([&] {
+        return !m_controller->pane(kClosedPane)->hasMedia() && !m_controller->pane(kClosedPane)->playing()
+            && video(kClosedPane) && !video(kClosedPane)->hasFrame() && !video(kClosedPane)->isVisible()
+            && manager.stats().activeLiveSubscribers == kRemainingSubscribers
+            && m_controller->runtimeActiveSessions() == kQuad - 1 && !video(kClosedPane)->hasGpuLease();
+    })) << "subscribers=" << manager.stats().activeLiveSubscribers
+        << " active=" << m_controller->runtimeActiveSessions();
+    ASSERT_NE(video(kClosedPane), nullptr);
+    EXPECT_FALSE(video(kClosedPane)->hasFrame());
+    EXPECT_FALSE(video(kClosedPane)->isVisible());
+    std::array<quint64, kQuad> baseline{};
+    for (int i : {0, 1, 3})
+        baseline[i] = video(i)->renderedFrames();
+    ASSERT_TRUE(waitUntil([&] {
+        for (int i : {0, 1, 3})
+            if (!playing(i) || video(i)->renderedFrames() < baseline[i] + kFramesToVerify)
+                return false;
+        return true;
+    }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    const QImage closedImage{captureWindow(m_window, "live_single_closed")};
+    ASSERT_FALSE(closedImage.isNull());
+    const QColor closedColor{sampleColor(closedImage, pixelBounds(closedImage, pane(kClosedPane)))};
+    EXPECT_EQ(closedColor.name().toStdString(), "#111113");
+    EXPECT_EQ(closedColor.rgb(), m_window->color().rgb());
+    for (int i : {0, 1, 3})
+    {
+        ASSERT_TRUE(playing(i)) << i;
+        VideoItem* view{video(i)};
+        ASSERT_NE(view, nullptr);
+        const QColor color{sampleColor(closedImage, videoBounds(closedImage, view), true)};
+        EXPECT_GT(color.value(), kNonBlackChannel) << i << ' ' << color.name().toStdString();
+    }
+    EXPECT_EQ(manager.stats().activeLiveHubs, kOneUpstream);
+    EXPECT_EQ(server.acceptedConnections(), kOneUpstream);
+    m_watchdog.setPhase("live_batch_controls");
+    ASSERT_NO_FATAL_FAILURE(openConsole());
+    ASSERT_NO_FATAL_FAILURE(closeAll("live_closed"));
+    EXPECT_TRUE(waitUntil([&] { return manager.stats().activeLiveHubs == 0; }));
+    EXPECT_EQ(manager.stats().activeLiveHubs, 0U);
+    EXPECT_EQ(manager.stats().activeLiveSubscribers, 0U);
+    EXPECT_EQ(server.acceptedConnections(), kOneUpstream);
+    EXPECT_EQ(m_controller->runtimeActiveSessions(), 0);
+    EXPECT_EQ(m_controller->outstandingLeases(), 0U);
+    std::cout << "[ui] acceptedConnections=" << server.acceptedConnections()
+              << " activeLiveHubs=" << manager.stats().activeLiveHubs << std::endl;
+    m_watchdog.finish();
+}
+#endif
+
+TEST_F(UiVisualInteractionTest, RealPlayerExecutableLaunchLoadAndCleanExitSmoke)
+{
+    constexpr int kDurationMs{2500};
+    constexpr int kProcessTimeoutMs{15000};
+    ASSERT_NO_FATAL_FAILURE(generateClip(m_clip));
+    QProcess player{};
+    player.setProcessChannelMode(QProcess::SeparateChannels);
+    const Clock::time_point start{Clock::now()};
+    player.start(QStringLiteral(MYMEDIA_PLAYER_QT6_EXECUTABLE),
+        {"--layout", QString::number(kQuad), "--fill-all", "--max-duration-ms", QString::number(kDurationMs),
+         "--config-dir", m_directory.path(), m_clip});
+    ASSERT_TRUE(player.waitForStarted(kWindowTimeoutMs)) << player.errorString().toStdString();
+    const qint64 pid{player.processId()};
+    ASSERT_GT(pid, 0);
+    ASSERT_TRUE(player.waitForFinished(kProcessTimeoutMs)) << player.errorString().toStdString();
+    const double elapsed{elapsedMs(start, Clock::now())};
+    const QString standardOutput{QString::fromLocal8Bit(player.readAllStandardOutput())};
+    const QString standardError{QString::fromLocal8Bit(player.readAllStandardError())};
+    const std::string output{(standardOutput + standardError).toStdString()};
+    std::cout << "[ui] pid=" << pid << " elapsedMs=" << elapsed << " exitStatus=" << player.exitStatus()
+              << " exitCode=" << player.exitCode() << " running=" << (player.state() != QProcess::NotRunning)
+              << " stderrBytes=" << standardError.size() << std::endl;
+    EXPECT_EQ(player.exitStatus(), QProcess::NormalExit) << output;
+    EXPECT_EQ(player.exitCode(), EXIT_SUCCESS) << output;
+    EXPECT_EQ(player.state(), QProcess::NotRunning);
+    EXPECT_LT(elapsed, kProcessTimeoutMs);
+    EXPECT_TRUE(m_store.load().playlist.contains(m_clip)) << output;
+    const std::vector<QString> fatalPatterns{
+        QStringLiteral("could not load mymedia.player.main"),
+        QStringLiteral("qqmlapplicationengine failed to load component"),
+        QStringLiteral("dxgi_error_device_removed"),
+        QStringLiteral("dxgi_error_device_reset"),
+        QStringLiteral("device removed"),
+        QStringLiteral("device lost"),
+        QStringLiteral("d3d11 video device mismatch"),
+        QStringLiteral("missing d3d11 native handles"),
+        QStringLiteral("fatal error"),
+        QStringLiteral("access violation"),
+        QStringLiteral("unhandled exception"),
+        QStringLiteral("assertion failed"),
+    };
+    const QString loweredError{standardError.toLower()};
+    for (const QString& pattern : fatalPatterns)
+        EXPECT_FALSE(loweredError.contains(pattern)) << pattern.toStdString() << '\n' << standardError.toStdString();
+}
+} // namespace

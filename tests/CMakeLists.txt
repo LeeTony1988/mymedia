@@ -203,6 +203,47 @@ set_tests_properties(mymedia_tests PROPERTIES
     TIMEOUT 240
 )
 
+option(MYMEDIA_BUILD_QT6_UI_VISUAL_TESTS "Build the real Qt Quick visual UI interaction and stall tests" ON)
+if(MYMEDIA_BUILD_QT6_PLAYER AND MYMEDIA_BUILD_QT6_UI_VISUAL_TESTS AND WIN32)
+    add_executable(mymedia_qt6_ui_visual_tests apps/player_qt6/case_ui_visual_interaction.cpp)
+    add_dependencies(mymedia_qt6_ui_visual_tests mymedia_player_qt6)
+    target_compile_definitions(mymedia_qt6_ui_visual_tests PRIVATE
+        SDL_MAIN_HANDLED
+        MYMEDIA_FFMPEG_EXECUTABLE="${MYMEDIA_FFMPEG_EXECUTABLE}"
+        MYMEDIA_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        MYMEDIA_PLAYER_QT6_EXECUTABLE="$<TARGET_FILE:mymedia_player_qt6>")
+    target_include_directories(mymedia_qt6_ui_visual_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/apps/player_qt6"
+        "${PROJECT_SOURCE_DIR}/libs/engine/src" ${FFMPEG_INCLUDE_DIRS})
+    target_link_libraries(mymedia_qt6_ui_visual_tests PRIVATE
+        mymedia_player_qt6_core mymedia_player_qt6_plugin
+        mymedia::engine mymedia::audio_sdl mymedia::base SDL2::SDL2
+        Qt6::Test Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
+        Qt6::QuickDialogs2 Qt6::QuickLayouts Qt6::ShaderTools Qt6::Svg
+        GTest::gtest_main)
+
+    function(mymedia_add_qt6_ui_test name test_case)
+        add_test(NAME mymedia_qt6_ui_${name}
+            COMMAND mymedia_qt6_ui_visual_tests --gtest_filter=UiVisualInteractionTest.${test_case})
+        set_tests_properties(mymedia_qt6_ui_${name} PROPERTIES
+            LABELS "ui"
+            RUN_SERIAL TRUE
+            TIMEOUT 240
+            ENVIRONMENT_MODIFICATION "${_test_env_mods}"
+            ENVIRONMENT "QT_QPA_PLATFORM=windows;QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${_qt6_qml_import_path};SDL_AUDIODRIVER=dummy")
+    endfunction()
+    mymedia_add_qt6_ui_test(playback_and_paused_seek RealMainQmlPlaybackControlsAndPausedSeekVisualCheck)
+    mymedia_add_qt6_ui_test(grid_zoom_and_close_stress RealMainQmlGridSwitchingZoomAndRapidCloseStressNoStall)
+    mymedia_add_qt6_ui_test(minimize_and_restore RealMainQmlMinimizeAndRestoreVisualAndAudioContinuity)
+    if(MYMEDIA_BUILD_PROTOCOL)
+        target_sources(mymedia_qt6_ui_visual_tests PRIVATE integration/stage_c_loopback_servers.cpp)
+        target_compile_definitions(mymedia_qt6_ui_visual_tests PRIVATE MYMEDIA_TEST_PROTOCOL=1)
+        target_link_libraries(mymedia_qt6_ui_visual_tests PRIVATE mymedia::protocol ws2_32)
+        mymedia_add_qt6_ui_test(live_protocol_playback RealMainQmlLiveHttpFlvProtocolPlaybackAndCloseNoStall)
+    endif()
+    mymedia_add_qt6_ui_test(real_process_smoke RealPlayerExecutableLaunchLoadAndCleanExitSmoke)
+endif()
+
 # Real-window jank coverage is an independent target so the default offscreen
 # regression executable remains deterministic and fast.
 option(MYMEDIA_BUILD_QT6_JANK_TESTS "Build the real Qt Quick presentation jank harness" ON)
