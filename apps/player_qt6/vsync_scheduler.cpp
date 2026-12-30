@@ -9,7 +9,8 @@
 namespace
 {
 constexpr int kFallbackTickIntervalMs{33};
-constexpr int kNextEventLoopTurnMs{0};
+constexpr int kRestoreResumeFallbackMs{120};
+constexpr int kRestoreResumeRetryLimit{3};
 constexpr std::size_t kMaxTimingSamples{100000U};
 constexpr std::int64_t kNanosecondsPerMicrosecond{1000};
 
@@ -48,15 +49,32 @@ void VsyncScheduler::setWindow(QQuickWindow* window)
     if (m_window)
     {
         m_window->removeEventFilter(this);
+        disconnect(m_window.data(), &QQuickWindow::beforeFrameBegin, this, nullptr);
+        disconnect(m_window.data(), &QQuickWindow::afterFrameEnd, this, nullptr);
         disconnect(m_window.data(), &QQuickWindow::frameSwapped, this, nullptr);
         disconnect(m_window.data(), &QQuickWindow::visibilityChanged, this, nullptr);
         disconnect(m_window.data(), &QQuickWindow::visibleChanged, this, nullptr);
     }
     m_window = window;
+    m_frameState.reset();
     m_wasExposed = false;
+    cancelResumeAfterPresent();
     if (m_window)
     {
         m_window->installEventFilter(this);
+        if (QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11)
+        {
+            // Render callbacks may outlive a particular window attachment.
+            // Keep the handoff per window and never touch GUI state directly.
+            m_frameState = std::make_shared<std::atomic<FrameState>>(FrameState::Idle);
+            connect(window, &QQuickWindow::beforeFrameBegin, this, [state = m_frameState] {
+                state->store(FrameState::Rendering);
+            }, Qt::DirectConnection);
+            connect(window, &QQuickWindow::afterFrameEnd, this, [state = m_frameState, window] {
+                if (state->exchange(FrameState::Idle) == FrameState::UpdateRequested)
+                    QMetaObject::invokeMethod(window, &QWindow::requestUpdate, Qt::QueuedConnection);
+            }, Qt::DirectConnection);
+        }
         connect(m_window.data(), &QQuickWindow::frameSwapped, this, [this, window] {
             if (m_window.data() != window)
                 return;
@@ -66,6 +84,12 @@ void VsyncScheduler::setWindow(QQuickWindow* window)
                 std::lock_guard lock{store.m_mutex};
                 if (TelemetryStore::m_enabled.load(std::memory_order_relaxed))
                     ++store.m_telemetry.swapCount;
+            }
+            if (m_resumeAfterPresent && window->isExposed() && window->isVisible()
+                && window->visibility() != QWindow::Minimized)
+            {
+                cancelResumeAfterPresent();
+                setWindowSuspended(false);
             }
             tick();
         }, Qt::QueuedConnection);
@@ -77,14 +101,20 @@ void VsyncScheduler::setWindow(QQuickWindow* window)
 
 bool VsyncScheduler::eventFilter(QObject* watched, QEvent* event)
 {
+    // Qt's next polishAndSync would wait synchronously for the previous
+    // D3D11 frame, including device contention during decoder teardown.
+    // Coalesce repaint requests until that frame ends, keeping input live.
+    if (watched == m_window.data() && event->type() == QEvent::UpdateRequest && m_frameState)
+    {
+        FrameState expected{FrameState::Rendering};
+        if (m_frameState->compare_exchange_strong(expected, FrameState::UpdateRequested)
+            || expected == FrameState::UpdateRequested)
+            return true;
+    }
     // Windows may report normal visibility before the surface is exposed again.
     if (watched == m_window.data() && (event->type() == QEvent::Expose || event->type() == QEvent::Show
         || event->type() == QEvent::Hide || event->type() == QEvent::WindowStateChange))
-    {
         updateSuspended();
-        if (event->type() == QEvent::Expose || event->type() == QEvent::WindowStateChange)
-            QTimer::singleShot(kNextEventLoopTurnMs, this, [this] { updateSuspended(); });
-    }
     return QObject::eventFilter(watched, event);
 }
 
@@ -92,8 +122,66 @@ void VsyncScheduler::updateSuspended()
 {
     if (m_window && m_window->isExposed())
         m_wasExposed = true;
-    setWindowSuspended(m_window && (m_window->visibility() == QWindow::Minimized
-        || (m_wasExposed && (!m_window->isVisible() || !m_window->isExposed()))));
+    const bool suspended{m_window && (m_window->visibility() == QWindow::Minimized
+        || (m_wasExposed && (!m_window->isVisible() || !m_window->isExposed())))};
+    if (m_windowSuspended && !suspended && m_frameState && m_wasExposed)
+    {
+        // Qt blocks the GUI until the first exposed frame has been presented.
+        // Resume decoders on that swap, requesting it even for a static scene.
+        if (!m_resumeAfterPresent)
+        {
+            m_resumeAfterPresent = true;
+            m_restoreFallbackRetries = 0;
+        }
+        if (!m_restoreFallbackArmed)
+        {
+            m_restoreFallbackRetries = 0;
+            m_window->update();
+            armRestoreResumeFallback();
+        }
+        return;
+    }
+    cancelResumeAfterPresent();
+    setWindowSuspended(suspended);
+}
+
+void VsyncScheduler::armRestoreResumeFallback()
+{
+    m_restoreFallbackArmed = true;
+    const quint64 generation{++m_resumeGeneration};
+    QTimer::singleShot(kRestoreResumeFallbackMs, Qt::PreciseTimer, this, [this, generation] {
+        if (generation != m_resumeGeneration || !m_window)
+            return;
+        m_restoreFallbackArmed = false;
+        if (!m_resumeAfterPresent)
+            return;
+        if (m_window->visibility() == QWindow::Minimized)
+        {
+            cancelResumeAfterPresent();
+            return;
+        }
+        if (!m_window->isExposed())
+        {
+            if (m_restoreFallbackRetries >= kRestoreResumeRetryLimit)
+            {
+                cancelResumeAfterPresent();
+                return;
+            }
+            ++m_restoreFallbackRetries;
+            armRestoreResumeFallback();
+            return;
+        }
+        cancelResumeAfterPresent();
+        setWindowSuspended(false);
+    });
+}
+
+void VsyncScheduler::cancelResumeAfterPresent()
+{
+    m_resumeAfterPresent = false;
+    m_restoreFallbackArmed = false;
+    m_restoreFallbackRetries = 0;
+    ++m_resumeGeneration;
 }
 
 void VsyncScheduler::registerPane(int paneId, TickCallback callback)
@@ -195,6 +283,8 @@ void VsyncScheduler::dispatchTick(bool fallback)
 
 void VsyncScheduler::setWindowSuspended(bool suspended)
 {
+    if (suspended)
+        cancelResumeAfterPresent();
     if (m_windowSuspended == suspended)
         return;
     m_windowSuspended = suspended;

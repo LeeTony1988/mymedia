@@ -4,9 +4,11 @@
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -44,6 +46,7 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+    enum class FrameState { Idle, Rendering, UpdateRequested };
     struct Pane
     {
         TickCallback m_callback{};
@@ -51,14 +54,21 @@ private:
     };
     void updateSuspended();
     void updateFallback();
+    void armRestoreResumeFallback();
+    void cancelResumeAfterPresent();
     void dispatchTick(bool fallback);
     QPointer<QQuickWindow> m_window{};
+    std::shared_ptr<std::atomic<FrameState>> m_frameState{};
     QTimer m_fallbackTimer{};
     std::unordered_map<int, Pane> m_panes{};
     std::size_t m_activePanes{};
     bool m_tickPending{false};
     bool m_windowSuspended{false};
     bool m_wasExposed{false};
+    bool m_resumeAfterPresent{false};
+    bool m_restoreFallbackArmed{false};
+    int m_restoreFallbackRetries{};
+    quint64 m_resumeGeneration{};
 };
 
 #endif // MYMEDIA_PLAYER_QT6_VSYNC_SCHEDULER_H

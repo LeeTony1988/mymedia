@@ -256,6 +256,7 @@ private:
     void updateScheduling(int index);
     void savePausedFrame(Pane& pane);
     void restorePausedFrame(Pane& pane);
+    void clearPendingCapture(Pane& pane);
     void refreshOsd();
     bool refreshMedia(Pane& pane);
     void releasePane(int index, bool stopped, bool batch = false);

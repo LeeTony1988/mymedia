@@ -58,6 +58,7 @@ void appendTiming(std::vector<std::int64_t>& samples, std::int64_t elapsedUs)
 }
 
 constexpr int kPackedCount{1};
+constexpr int kSingleSlice{1};
 constexpr int kBgraBytes{4};
 constexpr int kPlanarCount{3};
 constexpr int kSemiPlanarCount{2};
@@ -129,9 +130,15 @@ struct TextureInfo
 
 #if defined(Q_OS_WIN)
 using Microsoft::WRL::ComPtr;
-constexpr UINT kSingleSlice{1U};
 constexpr UINT kSingleMip{1U};
 constexpr UINT kSingleSample{1U};
+
+struct DeviceSubmissionTracker
+{
+    inline static std::atomic<quint64> m_epoch{0U};
+    inline static thread_local ID3D11DeviceContext* m_context{};
+    inline static thread_local quint64 m_flushedEpoch{};
+};
 
 const QRhiD3D11NativeHandles* d3dHandles(QRhi* rhi)
 {
@@ -143,6 +150,16 @@ const QRhiD3D11NativeHandles* d3dHandles(QRhi* rhi)
 // before importing the borrowed texture into QRhi.
 bool acceptsArrayView(ID3D11Device* device, const TextureInfo& info, UINT count)
 {
+    if (!info.m_nativeTexture)
+        return false;
+    // D3D11_BIND_DECODER explicitly forbids multi-slice SRVs.
+    if (count > kSingleSlice)
+    {
+        D3D11_TEXTURE2D_DESC texture{};
+        static_cast<ID3D11Texture2D*>(info.m_nativeTexture)->GetDesc(&texture);
+        if (texture.BindFlags & D3D11_BIND_DECODER)
+            return false;
+    }
     const bool p010{info.m_nativeFormat == NativePixelFormat::P010};
     const DXGI_FORMAT formats[]{p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM,
         p010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM};
@@ -166,9 +183,55 @@ bool deviceRemoved(QRhi* rhi)
     const QRhiD3D11NativeHandles* handles{d3dHandles(rhi)};
     return handles && (!handles->dev || static_cast<ID3D11Device*>(handles->dev)->GetDeviceRemovedReason() != S_OK);
 }
+
+void flushD3dContext(QRhi* device)
+{
+    const QRhiD3D11NativeHandles* handles{d3dHandles(device)};
+    if (handles && handles->context)
+        static_cast<ID3D11DeviceContext*>(handles->context)->Flush();
+}
+
+void flushContextForRecycle(QRhi* device)
+{
+    const QRhiD3D11NativeHandles* handles{d3dHandles(device)};
+    if (!handles || !handles->context)
+        return;
+    ID3D11DeviceContext* context{static_cast<ID3D11DeviceContext*>(handles->context)};
+    const quint64 epoch{DeviceSubmissionTracker::m_epoch.load(std::memory_order_acquire)};
+    // Flush submits the entire immediate context. Delegates destroyed in one
+    // scene graph sync can share that single submission before retiring leases.
+    if (DeviceSubmissionTracker::m_context == context && DeviceSubmissionTracker::m_flushedEpoch == epoch)
+        return;
+    context->Flush();
+    DeviceSubmissionTracker::m_context = context;
+    DeviceSubmissionTracker::m_flushedEpoch = epoch;
+}
 #else
 bool deviceRemoved(QRhi*) { return false; }
 #endif
+
+void recycleFrameResources(VideoItem::FrameRecycler& recycler, VideoFrame& frame)
+{
+    if (!recycler)
+        return;
+    if (frame.owner)
+        recycler(std::move(frame.owner));
+    if (frame.gpuFrame.frameLease)
+    {
+        std::shared_ptr<const void> lease{std::move(frame.gpuFrame.frameLease)};
+        recycler(std::const_pointer_cast<void>(lease));
+    }
+}
+
+template<class Resource>
+void releaseRhiResource(std::unique_ptr<Resource>& resource)
+{
+    if (!resource)
+        return;
+    // Defer native cleanup until the frame ends instead of stalling sync.
+    resource->deleteLater();
+    resource.release();
+}
 } // namespace
 
 // A completed snapshot can outlive its delegate and renderer. It owns only
@@ -213,6 +276,9 @@ public:
     ~VideoItemRenderer() override
     {
         resetPipeline();
+        releaseRhiResource(m_vertices);
+        releaseRhiResource(m_uniforms);
+        releaseRhiResource(m_sampler);
     }
 
 signals:
@@ -232,9 +298,14 @@ private:
     bool createPipeline(const QSize& size, PixelFormat format, TextureInfo info = {});
     bool prepareCpuFrame(QRhiResourceUpdateBatch* updates);
     bool prepareGpuFrame();
+#if defined(Q_OS_WIN)
+    bool ensureSnapshotTexture(ID3D11Device* device, const GpuVideoFrame& frame,
+        ComPtr<ID3D11Texture2D>& outTexture);
+#endif
     void releaseBindings();
     void resetPipeline();
     void onFrameSwapped();
+    void recycleFinalLeases();
     void retireLease(std::shared_ptr<const void>& lease);
     void updateUniforms(QRhiResourceUpdateBatch* updates, const QSize& viewport) const;
 
@@ -244,11 +315,17 @@ private:
     quint64 m_revision{};
     VideoFrame m_frame{};
     std::shared_ptr<VideoItem::SnapshotSlot> m_slot{};
+#if defined(Q_OS_WIN)
+    ComPtr<ID3D11Texture2D> m_captureTexture{};
+#endif
     std::shared_ptr<const void> m_currentLease{};
-    std::vector<std::shared_ptr<const void>> m_retiredLeases{};
+    using LeaseBatch = std::vector<std::shared_ptr<const void>>;
+    LeaseBatch m_retiredLeases{};
+    VideoItem::FrameRecycler m_recycleFrame{};
     TextureInfo m_imported{};
     bool m_paused{};
     bool m_dirty{false};
+    bool m_clearPending{false};
     mymedia::engine::VideoConverter m_converter{};
     QRhiRenderTarget* m_target{};
     quint64 m_passId{};
@@ -267,8 +344,14 @@ private:
 
 void VideoItemRenderer::releaseBindings()
 {
-    m_pipeline.reset();
+    for (PlaneBindings& view : m_views)
+    {
+        for (std::unique_ptr<QRhiTexture>& texture : view.m_textures)
+            releaseRhiResource(texture);
+        releaseRhiResource(view.m_bindings);
+    }
     m_views.clear();
+    releaseRhiResource(m_pipeline);
     m_packedPlanes = {};
     m_imported = {};
     m_dirty = true;
@@ -282,13 +365,50 @@ void VideoItemRenderer::resetPipeline()
     releaseBindings();
     m_frame = {};
     m_slot.reset();
-    m_currentLease.reset();
-    m_retiredLeases.clear();
+#if defined(Q_OS_WIN)
+    m_captureTexture.Reset();
+#endif
+    m_clearPending = false;
+    // A removed delegate will no longer receive a swap notification. Its
+    // last submitted frame must also be retired outside scene graph sync.
+    retireLease(m_currentLease);
+    if (!m_retiredLeases.empty())
+    {
+#if defined(Q_OS_WIN)
+        if (m_device && !deviceRemoved(m_device))
+            flushContextForRecycle(m_device);
+#endif
+        recycleFinalLeases();
+    }
 }
 
 void VideoItemRenderer::onFrameSwapped()
 {
+#if defined(Q_OS_WIN)
+    m_captureTexture.Reset();
+    if (!m_slot && !m_currentLease && !m_retiredLeases.empty())
+    {
+        // The last AVFrame can also own the D3D11 decoder. Submit deferred
+        // view releases before it goes away, then retire it on Control so
+        // the synchronous expose path never waits for decoder destruction.
+        flushD3dContext(m_device);
+        recycleFinalLeases();
+        return;
+    }
+#endif
     m_retiredLeases.clear();
+}
+
+void VideoItemRenderer::recycleFinalLeases()
+{
+    if (!m_recycleFrame || m_retiredLeases.empty())
+    {
+        m_retiredLeases.clear();
+        return;
+    }
+    auto batch{std::make_shared<LeaseBatch>()};
+    batch->swap(m_retiredLeases);
+    m_recycleFrame(std::move(batch));
 }
 
 void VideoItemRenderer::retireLease(std::shared_ptr<const void>& lease)
@@ -335,7 +455,9 @@ void VideoItemRenderer::initialize(QRhiCommandBuffer* cb)
     if (!m_vertices->create() || !m_uniforms->create() || !m_sampler->create())
     {
         qWarning() << "Cannot create video buffers or sampler";
-        m_vertices.reset();
+        releaseRhiResource(m_vertices);
+        releaseRhiResource(m_uniforms);
+        releaseRhiResource(m_sampler);
         return;
     }
     QRhiResourceUpdateBatch* updates{m_device->nextResourceUpdateBatch()};
@@ -352,45 +474,56 @@ void VideoItemRenderer::synchronize(QQuickRhiItem* item)
         resetPipeline();
     if (!window)
         return;
+    bool reset{};
+    bool handled{};
     {
         std::lock_guard lock{source->m_mutex};
         if (m_revision == source->m_revision && m_window)
             return;
         m_revision = source->m_revision;
         m_paused = source->m_paused;
+        m_recycleFrame = source->m_recycleFrame;
         if (!source->m_slot && !source->m_pendingFrame.valid())
         {
-            if (!window->isExposed() || !source->m_paneActive)
-                resetPipeline();
+            if (!window->isExposed())
+                reset = true;
             else
             {
-                // Keep the direct swap connection until the last submitted
-                // draw is presented, even when clear() empties the mailbox.
+                // Keep the direct swap connection until the last submitted draw
+                // is presented. Defer QRhi resource destruction to render(),
+                // because destroying imported D3D11 views during synchronize
+                // can block the GUI thread behind the decoder device lock.
                 retireLease(m_currentLease);
-                releaseBindings();
-                m_frame = {};
-                m_slot.reset();
+                m_clearPending = true;
             }
-            return;
+            handled = true;
         }
-        if (!m_window)
+        else
         {
-            m_window = window;
-            m_frameSwappedConnection = connect(window, &QQuickWindow::frameSwapped,
-                this, &VideoItemRenderer::onFrameSwapped, Qt::DirectConnection);
+            if (!m_window)
+            {
+                m_window = window;
+                m_frameSwappedConnection = connect(window, &QQuickWindow::frameSwapped,
+                    this, &VideoItemRenderer::onFrameSwapped, Qt::DirectConnection);
+            }
+            // A pause-only revision keeps the last submitted slice. The GUI
+            // mailbox retains dimensions for bindings, but never a submitted lease.
+            if (source->m_pendingFrame.valid() || m_slot != source->m_slot)
+            {
+                m_clearPending = false;
+                m_frame = source->m_pendingFrame;
+                source->m_pendingFrame.gpuFrame = {};
+            }
+            m_slot = source->m_slot;
+            static const QMetaMethod gpuSignal{QMetaMethod::fromSignal(&VideoItem::gpuStateChanged)};
+            m_notifyLease = m_frame.gpuFrame.frameLease && source->isSignalConnected(gpuSignal);
+            m_notifyGpuState = source->m_gpuZeroCopyActive != static_cast<bool>(m_slot);
         }
-        // A pause-only revision keeps the last submitted slice. The GUI
-        // mailbox retains dimensions for bindings, but never a submitted lease.
-        if (source->m_pendingFrame.valid() || m_slot != source->m_slot)
-        {
-            m_frame = source->m_pendingFrame;
-            source->m_pendingFrame.gpuFrame = {};
-        }
-        m_slot = source->m_slot;
-        static const QMetaMethod gpuSignal{QMetaMethod::fromSignal(&VideoItem::gpuStateChanged)};
-        m_notifyLease = m_frame.gpuFrame.frameLease && source->isSignalConnected(gpuSignal);
-        m_notifyGpuState = source->m_gpuZeroCopyActive != static_cast<bool>(m_slot);
     }
+    if (reset)
+        resetPipeline();
+    if (handled)
+        return;
     m_dirty = true;
     VideoItem::recordTiming(VideoItem::TimingKind::Synchronize, timer);
 }
@@ -417,7 +550,7 @@ bool VideoItemRenderer::createBindings(PlaneBindings& view, PixelFormat format, 
         if (!view.m_textures[plane])
             return false;
         if (m_views.size() > 1U)
-            view.m_textures[plane]->setArrayRange(slice, 1);
+            view.m_textures[plane]->setArrayRange(slice, kSingleSlice);
         const QRhiTexture::NativeTexture native{reinterpret_cast<quintptr>(info.m_nativeTexture), 0};
         if (!(info.m_nativeTexture ? view.m_textures[plane]->createFrom(native) : view.m_textures[plane]->create()))
         {
@@ -529,19 +662,11 @@ bool VideoItemRenderer::prepareGpuFrame()
         }
         if (m_paused)
         {
-            D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = static_cast<UINT>(gpu.codedWidth);
-            desc.Height = static_cast<UINT>(gpu.codedHeight);
-            desc.MipLevels = kSingleMip;
-            desc.ArraySize = kSingleSlice;
-            desc.Format = gpu.nativeFormat == NativePixelFormat::P010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
-            desc.SampleDesc.Count = kSingleSample;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            std::lock_guard lock{m_slot->m_mutex};
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, m_slot->m_texture.ReleaseAndGetAddressOf())))
+            ComPtr<ID3D11Texture2D> snapshotTexture{};
+            if (!ensureSnapshotTexture(device, gpu, snapshotTexture) || !snapshotTexture)
                 return false;
-            info.m_nativeTexture = m_slot->m_texture.Get();
+            m_captureTexture = snapshotTexture;
+            info.m_nativeTexture = snapshotTexture.Get();
             info.m_arraySize = 0U;
         }
     }
@@ -560,11 +685,61 @@ bool VideoItemRenderer::prepareGpuFrame()
         info = m_slot->m_info;
         m_frame = m_slot->m_frame;
     }
+    if (!info.m_nativeTexture)
+        return false;
     return (m_pipeline && m_imported == info) || createPipeline(info.m_codedSize, PixelFormat::Nv12, info);
 #else
     return false;
 #endif
 }
+
+#if defined(Q_OS_WIN)
+bool VideoItemRenderer::ensureSnapshotTexture(ID3D11Device* device, const GpuVideoFrame& frame,
+    ComPtr<ID3D11Texture2D>& outTexture)
+{
+    outTexture.Reset();
+    if (!device || !m_slot || frame.codedWidth <= 0 || frame.codedHeight <= 0)
+        return false;
+    D3D11_TEXTURE2D_DESC desired{};
+    desired.Width = static_cast<UINT>(frame.codedWidth);
+    desired.Height = static_cast<UINT>(frame.codedHeight);
+    desired.MipLevels = kSingleMip;
+    desired.ArraySize = kSingleSlice;
+    desired.Format = frame.nativeFormat == NativePixelFormat::P010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    desired.SampleDesc.Count = kSingleSample;
+    desired.Usage = D3D11_USAGE_DEFAULT;
+    desired.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    // Paused captures reuse the slot texture across seeks while dimensions
+    // and format match. Validate and publish the shared reference under the
+    // slot lock so a later render pass can never observe a cleared texture.
+    {
+        std::lock_guard lock{m_slot->m_mutex};
+        if (m_slot->m_texture)
+        {
+            D3D11_TEXTURE2D_DESC existing{};
+            m_slot->m_texture->GetDesc(&existing);
+            ComPtr<ID3D11Device> owner{};
+            m_slot->m_texture->GetDevice(owner.GetAddressOf());
+            if (owner.Get() == device && existing.Width == desired.Width && existing.Height == desired.Height
+                && existing.Format == desired.Format && existing.ArraySize == desired.ArraySize)
+            {
+                outTexture = m_slot->m_texture;
+                return outTexture != nullptr;
+            }
+        }
+    }
+    ComPtr<ID3D11Texture2D> texture{};
+    if (FAILED(device->CreateTexture2D(&desired, nullptr, texture.GetAddressOf())))
+        return false;
+    {
+        std::lock_guard lock{m_slot->m_mutex};
+        m_slot->m_texture = texture;
+        m_slot->m_info = {};
+        outTexture = texture;
+    }
+    return outTexture != nullptr;
+}
+#endif
 
 bool VideoItemRenderer::prepareCpuFrame(QRhiResourceUpdateBatch* updates)
 {
@@ -632,11 +807,21 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
             pendingCpu = std::move(m_frame);
         resetPipeline();
         m_frame = std::move(pendingCpu);
-        m_vertices.reset();
-        m_uniforms.reset();
-        m_sampler.reset();
+        releaseRhiResource(m_vertices);
+        releaseRhiResource(m_uniforms);
+        releaseRhiResource(m_sampler);
         emit renderStateChanged(m_revision, false, 0U, true);
         return;
+    }
+    if (m_clearPending)
+    {
+        m_clearPending = false;
+        releaseBindings();
+        m_frame = {};
+        m_slot.reset();
+#if defined(Q_OS_WIN)
+        m_captureTexture.Reset();
+#endif
     }
     if (!m_vertices || m_device != rhi())
         initialize(cb);
@@ -649,7 +834,13 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
         updateUniforms(updates, size);
 
     GpuVideoFrame& gpu{m_frame.gpuFrame};
+#if defined(Q_OS_WIN)
+    const QRhiD3D11NativeHandles* captureHandles{d3dHandles(m_device)};
+    const bool capture{draw && m_paused && gpu.nativeTexture && m_imported.m_nativeTexture
+        && m_captureTexture.Get() && captureHandles && captureHandles->context};
+#else
     const bool capture{draw && m_paused && gpu.nativeTexture};
+#endif
     QRhiCommandBuffer::BeginPassFlags flags{};
     if (capture)
         flags |= QRhiCommandBuffer::ExternalContent;
@@ -657,13 +848,17 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
 #if defined(Q_OS_WIN)
     if (capture)
     {
-        const QElapsedTimer captureTimer{startRenderTimer()};
-        ID3D11DeviceContext* context{static_cast<ID3D11DeviceContext*>(d3dHandles(m_device)->context)};
-        cb->beginExternal();
-        context->CopySubresourceRegion(static_cast<ID3D11Texture2D*>(m_imported.m_nativeTexture), 0, 0, 0, 0,
-            static_cast<ID3D11Texture2D*>(gpu.nativeTexture), D3D11CalcSubresource(0, gpu.arraySlice, kSingleMip), nullptr);
-        cb->endExternal();
-        VideoItem::recordTiming(VideoItem::TimingKind::SnapshotCapture, captureTimer);
+        if (m_captureTexture && m_imported.m_nativeTexture)
+        {
+            const QElapsedTimer captureTimer{startRenderTimer()};
+            ID3D11DeviceContext* context{static_cast<ID3D11DeviceContext*>(captureHandles->context)};
+            cb->beginExternal();
+            context->CopySubresourceRegion(m_captureTexture.Get(), 0, 0, 0, 0,
+                static_cast<ID3D11Texture2D*>(gpu.nativeTexture),
+                D3D11CalcSubresource(0, gpu.arraySlice, kSingleMip), nullptr);
+            cb->endExternal();
+            VideoItem::recordTiming(VideoItem::TimingKind::SnapshotCapture, captureTimer);
+        }
     }
 #endif
     if (draw)
@@ -703,6 +898,9 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
         retireLease(gpu.frameLease);
         gpu = {};
     }
+#if defined(Q_OS_WIN)
+    DeviceSubmissionTracker::m_epoch.fetch_add(1U, std::memory_order_release);
+#endif
     const quint64 rendered{draw ? m_renderedFrames->fetch_add(1U, std::memory_order_relaxed) + 1U : 0U};
     if (m_notifyLease || m_notifyGpuState || (!draw && m_slot) || (draw && rendered % kRenderedSignalStride == 0U))
         emit renderStateChanged(m_revision, draw && m_imported.m_nativeTexture, rendered, m_notifyLease);
@@ -731,28 +929,56 @@ void VideoItem::onVideoFrame(VideoFrame frame)
     if (!frame.valid())
         return;
     bool notifyGpuState{};
+    bool accepted{true};
+    VideoFrame retired{};
+    FrameRecycler recycler{};
     {
         std::lock_guard lock{m_mutex};
+        recycler = m_recycleFrame;
         if (!m_paneActive || (m_paused && !m_acceptPausedSeekFrame && (m_slot || m_pendingFrame.valid())))
-            return;
-        const bool replaceSnapshot{std::exchange(m_acceptPausedSeekFrame, false)};
-        if (frame.gpuFrame.valid())
         {
-            // A previous snapshot may still be in flight on the render thread.
-            if (!m_slot || replaceSnapshot || (m_snapshotPendingReset && !m_paused))
-                m_slot = std::make_shared<SnapshotSlot>();
-            m_snapshotPendingReset = false;
-            notifyGpuState = !m_pendingFrame.gpuFrame.frameLease;
+            accepted = false;
+            retired = std::move(frame);
         }
         else
         {
-            m_slot.reset();
-            notifyGpuState = std::exchange(m_gpuZeroCopyActive, false)
-                || m_pendingFrame.gpuFrame.frameLease != nullptr;
+            const bool replaceSnapshot{std::exchange(m_acceptPausedSeekFrame, false)};
+            if (frame.gpuFrame.valid())
+            {
+                // A previous snapshot may still be in flight on the render thread.
+                // Resuming playback replaces the slot and releases its texture;
+                // paused seek frames share the same sized texture by reference.
+                if (!m_slot || replaceSnapshot || (m_snapshotPendingReset && !m_paused))
+                {
+                    std::shared_ptr<SnapshotSlot> next{std::make_shared<SnapshotSlot>()};
+                    if (replaceSnapshot && m_slot)
+                    {
+#if defined(Q_OS_WIN)
+                        // Share one snapshot texture without stealing ownership
+                        // from the previous slot.
+                        std::lock_guard slotLock{m_slot->m_mutex};
+                        next->m_texture = m_slot->m_texture;
+#endif
+                    }
+                    m_slot = std::move(next);
+                }
+                m_snapshotPendingReset = false;
+                notifyGpuState = !m_pendingFrame.gpuFrame.frameLease;
+            }
+            else
+            {
+                m_slot.reset();
+                notifyGpuState = std::exchange(m_gpuZeroCopyActive, false)
+                    || m_pendingFrame.gpuFrame.frameLease != nullptr;
+            }
+            std::swap(frame, m_pendingFrame);
+            retired = std::move(frame);
+            ++m_revision;
         }
-        std::swap(frame, m_pendingFrame);
-        ++m_revision;
     }
+    recycleFrameResources(recycler, retired);
+    if (!accepted)
+        return;
     if (notifyGpuState)
     {
         if (QThread::currentThread() == thread())
@@ -784,9 +1010,11 @@ void VideoItem::submitGpuFrame(const GpuVideoFrame& frame)
     onVideoFrame(std::move(next));
 }
 
-void VideoItem::setCpuFrameRecycler(CpuFrameRecycler recycler)
+void VideoItem::setFrameRecycler(FrameRecycler recycler)
 {
-    m_recycleCpuFrame = std::move(recycler);
+    std::lock_guard lock{m_mutex};
+    m_recycleFrame = std::move(recycler);
+    ++m_revision;
 }
 
 void VideoItem::setPaneActive(bool active)
@@ -919,18 +1147,19 @@ void VideoItem::publishFrame()
 void VideoItem::clear()
 {
     VideoFrame previous{};
+    FrameRecycler recycler{};
     bool gpuStateWasActive{};
     {
         std::lock_guard lock{m_mutex};
         std::swap(previous, m_pendingFrame);
+        recycler = m_recycleFrame;
         m_slot.reset();
         gpuStateWasActive = std::exchange(m_gpuZeroCopyActive, false) || previous.gpuFrame.frameLease != nullptr;
         ++m_revision;
     }
     // Clearing a layout can release many large FFmpeg buffers at once.
-    // Only CPU owners go to Control. Native leases follow the swap fence.
-    if (previous.owner && m_recycleCpuFrame)
-        m_recycleCpuFrame(std::move(previous.owner));
+    // Both CPU owners and unconsumed GPU leases retire on Control.
+    recycleFrameResources(recycler, previous);
     if (gpuStateWasActive)
         emit gpuStateChanged();
     publishFrame();

@@ -468,7 +468,7 @@ void MultiPaneController::releasePane(int index, bool stopped, bool batch)
     }
     pane.m_observer.reset();
     pane.m_pausedFrame = {};
-    pane.m_pendingCapture = {};
+    clearPendingCapture(pane);
     pane.m_waitForLanding = false;
     pane.m_paused = false;
     pane.m_desiredPaused = false;
@@ -514,7 +514,7 @@ void MultiPaneController::setPanePaused(int index, bool paused)
     if (!result.ok())
         return;
     pane.m_paused = paused;
-    pane.m_pendingCapture = {};
+    clearPendingCapture(pane);
     pane.m_waitForLanding = false;
     if (pane.m_item)
         pane.m_item->setPausedSnapshot(paused);
@@ -546,7 +546,7 @@ void MultiPaneController::attachPaneVideoItem(int index, VideoItem* item)
             detachPaneVideoItem(index, item);
         });
         pane.m_rendered = item->renderedFrames();
-        item->setCpuFrameRecycler([runtime = std::weak_ptr<mymedia::engine::EngineRuntime>{m_runtime}](std::shared_ptr<void> buffer) {
+        item->setFrameRecycler([runtime = std::weak_ptr<mymedia::engine::EngineRuntime>{m_runtime}](std::shared_ptr<void> buffer) {
             if (const std::shared_ptr<mymedia::engine::EngineRuntime> engine{runtime.lock()})
                 engine->retireVideoBuffer(std::move(buffer));
         });
@@ -730,9 +730,19 @@ void MultiPaneController::tickPane(int index, double steadyNowSec)
     if (pane.m_waitForLanding)
     {
         pane.m_waitForLanding = false;
-        pane.m_pendingCapture = {};
+        clearPendingCapture(pane);
         updateScheduling(index);
     }
+}
+
+void MultiPaneController::clearPendingCapture(Pane& pane)
+{
+    if (pane.m_pendingCapture.publication.gpuFrame.frameLease)
+    {
+        std::shared_ptr<const void> lease{std::move(pane.m_pendingCapture.publication.gpuFrame.frameLease)};
+        m_runtime->retireVideoBuffer(std::const_pointer_cast<void>(lease));
+    }
+    pane.m_pendingCapture = {};
 }
 
 void MultiPaneController::savePausedFrame(Pane& pane)
@@ -741,7 +751,10 @@ void MultiPaneController::savePausedFrame(Pane& pane)
         return;
     pane.m_pausedFrame = pane.m_item->pausedFrame();
     if (!pane.m_pausedFrame.slot && !pane.m_pausedFrame.frame.valid())
+    {
+        clearPendingCapture(pane);
         pane.m_pendingCapture = pane.m_item->takePendingCapture();
+    }
 }
 
 void MultiPaneController::restorePausedFrame(Pane& pane)
@@ -752,7 +765,7 @@ void MultiPaneController::restorePausedFrame(Pane& pane)
     {
         pane.m_pausedFrame = VideoItem::completedSnapshot(pane.m_pendingCapture.slot);
         if (pane.m_pausedFrame.slot)
-            pane.m_pendingCapture = {};
+            clearPendingCapture(pane);
         else
             pane.m_item->resumeCapture(pane.m_pendingCapture);
     }
@@ -765,7 +778,7 @@ void MultiPaneController::setPaneActive(Pane& pane, bool active)
     {
         savePausedFrame(pane);
         // A hidden delegate cannot complete a pending GPU publication.
-        pane.m_pendingCapture.publication = {};
+        clearPendingCapture(pane);
         pane.m_waitForLanding = false;
     }
     if (pane.m_session)
@@ -1350,7 +1363,7 @@ void MultiPaneController::seekPane(Pane& pane, double seconds, mymedia::engine::
     if (pane.m_paused)
     {
         pane.m_pausedFrame = {};
-        pane.m_pendingCapture = {};
+        clearPendingCapture(pane);
         if (pane.m_item)
             pane.m_item->preparePausedSeekFrame();
     }

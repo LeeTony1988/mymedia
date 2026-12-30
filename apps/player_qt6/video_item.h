@@ -47,8 +47,8 @@ public:
     ~VideoItem() override;
     void onVideoFrame(mymedia::engine::VideoFrame frame) override;
     void submitGpuFrame(const mymedia::engine::GpuVideoFrame& frame);
-    using CpuFrameRecycler = std::function<void(std::shared_ptr<void>)>;
-    void setCpuFrameRecycler(CpuFrameRecycler recycler);
+    using FrameRecycler = std::function<void(std::shared_ptr<void>)>;
+    void setFrameRecycler(FrameRecycler recycler);
     Q_INVOKABLE void setPaneActive(bool active);
     Q_INVOKABLE void setPausedSnapshot(bool paused);
     void preparePausedSeekFrame();
@@ -90,7 +90,7 @@ private:
     static void recordTiming(TimingKind kind, const QElapsedTimer& timer);
     mutable std::mutex m_mutex{};
     mymedia::engine::VideoFrame m_pendingFrame{};
-    CpuFrameRecycler m_recycleCpuFrame{};
+    FrameRecycler m_recycleFrame{};
     std::shared_ptr<SnapshotSlot> m_slot{};
     bool m_paneActive{true};
     bool m_paused{false};
