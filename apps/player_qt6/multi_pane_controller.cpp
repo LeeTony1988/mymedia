@@ -129,12 +129,8 @@ MultiPaneController::MultiPaneController(HostD3D11Device* host, QObject* parent)
 MultiPaneController::MultiPaneController(AppConfigStore* store, I18nManager* i18n, HostD3D11Device* host, bool autoExit, QObject* parent)
     : QObject{parent}, m_audioDevice{std::make_unique<mymedia::audio_sdl::SdlAudioDevice>()}, m_scheduler{std::make_unique<VsyncScheduler>(nullptr, this).release()}, m_store{store}, m_i18n{i18n}, m_autoExit{autoExit}
 {
-    m_ffmpegSourceManager = std::make_shared<mymedia::engine::SourceManager>(mymedia::engine::createFfmpegStreamSourceFactory());
-#if MYMEDIA_HAS_PROTOCOL
-    m_protocolSourceManager = std::make_shared<mymedia::engine::SourceManager>(
-        std::make_shared<mymedia::protocol::ProtocolSourceFactory>());
-    m_protocolAvailable = true;
-#endif
+    const std::shared_ptr<mymedia::engine::IMediaSourceFactory> ffmpegFactory{mymedia::engine::createFfmpegStreamSourceFactory()};
+    m_ffmpegSourceManager = std::make_shared<mymedia::engine::SourceManager>(ffmpegFactory);
     m_metricsTimer.setInterval(kMetricsRefreshIntervalMs);
     connect(&m_metricsTimer, &QTimer::timeout, this, &MultiPaneController::refreshMetrics);
     connect(m_scheduler, &VsyncScheduler::windowSuspendedChanged, this, [this](bool suspended) {
@@ -188,6 +184,21 @@ MultiPaneController::MultiPaneController(AppConfigStore* store, I18nManager* i18
     m_runtime = std::make_shared<mymedia::engine::EngineRuntime>(runtimeConfig);
     if (runtimeConfig.enableZeroCopy)
         m_runtime->configureHostD3D11Device(host->nativeDevice(), host->nativeContext(), host->adapterLuid());
+#if MYMEDIA_HAS_PROTOCOL
+    auto protocolPool{std::make_shared<mymedia::protocol::IoContextPool>(mymedia::protocol::kDefaultIoContextThreads, m_runtime)};
+    const mymedia::base::Status poolStatus{protocolPool->start()};
+    if (poolStatus.ok())
+    {
+        m_protocolSourceManager = std::make_shared<mymedia::engine::SourceManager>(
+            std::make_shared<mymedia::protocol::ProtocolSourceFactory>(protocolPool, mymedia::protocol::ReconnectPolicy{}, ffmpegFactory));
+        m_protocolAvailable = true;
+    }
+    else
+    {
+        m_streamBackend = PlayerKeys::kFfmpeg;
+        qWarning() << "Cannot start protocol I/O:" << QString::fromStdString(poolStatus.message);
+    }
+#endif
     mymedia::base::Status status{m_runtime->attachAudioDevice(m_audioDevice.get())};
     if (status.ok())
         status = m_runtime->audioRouter()->start();
@@ -940,10 +951,11 @@ QString MultiPaneController::osdMetricsSummary() const
     if (!m_osdVisible)
         return {};
     using namespace mymedia::engine;
-    const SourceManagerStats direct{m_ffmpegSourceManager->stats()};
+    const SourceManagerStats direct{m_ffmpegSourceManager ? m_ffmpegSourceManager->stats() : SourceManagerStats{}};
     SourceManagerStats protocol{};
 #if MYMEDIA_HAS_PROTOCOL
-    protocol = m_protocolSourceManager->stats();
+    if (m_protocolSourceManager)
+        protocol = m_protocolSourceManager->stats();
 #endif
     const EngineRuntimeStats& runtime{m_runtimeStats};
     const AudioRouterStats& audio{m_audioStats};
@@ -1013,6 +1025,11 @@ void MultiPaneController::shutdown()
         releasePane(index, false, true);
     syncAudioTracks();
     m_runtime->shutdown();
+#if MYMEDIA_HAS_PROTOCOL
+    m_protocolSourceManager.reset();
+    m_protocolAvailable = false;
+#endif
+    m_ffmpegSourceManager.reset();
     m_runtime->detachAudioDevice();
     if (m_store)
     {

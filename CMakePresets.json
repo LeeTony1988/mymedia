@@ -29,7 +29,7 @@
         "CMAKE_CXX_COMPILER": "g++",
         "MYMEDIA_BUILD_SHARED": "ON",
         "MYMEDIA_BUILD_QT6_PLAYER": "ON",
-        "MYMEDIA_BUILD_PROTOCOL": "OFF",
+        "MYMEDIA_BUILD_PROTOCOL": "ON",
         "MYMEDIA_BUILD_TESTS": "ON"
       },
       "condition": {
@@ -60,7 +60,7 @@
         "CMAKE_CXX_COMPILER": "cl.exe",
         "MYMEDIA_BUILD_SHARED": "ON",
         "MYMEDIA_BUILD_QT6_PLAYER": "ON",
-        "MYMEDIA_BUILD_PROTOCOL": "OFF",
+        "MYMEDIA_BUILD_PROTOCOL": "ON",
         "MYMEDIA_BUILD_TESTS": "ON"
       },
       "condition": {
@@ -77,6 +77,7 @@
       "cacheVariables": {
         "CMAKE_CXX_COMPILER": "g++",
         "MYMEDIA_BUILD_SHARED": "ON",
+        "MYMEDIA_BUILD_PROTOCOL": "ON",
         "MYMEDIA_BUILD_TESTS": "ON"
       },
       "condition": {
