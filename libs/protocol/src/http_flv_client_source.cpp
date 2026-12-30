@@ -23,7 +23,9 @@ public:
     Status start() override
     {
         const ParsedUrl& url{m_transport.url()};
-        return m_transport.sendText("GET " + target(url) + " HTTP/1.1\r\nHost: " + authority(url) + "\r\n" + basicAuthorization(url) + "Accept: */*\r\nConnection: close\r\n\r\n");
+        const std::string uri{target(url)};
+        return m_transport.sendText("GET " + uri + " HTTP/1.1\r\nHost: " + authority(url) + "\r\n"
+            + m_transport.authorizationHeader("GET", uri) + "Accept: */*\r\nConnection: close\r\n\r\n");
     }
     Status feed(const uint8_t* data, std::size_t size) override
     {
@@ -37,11 +39,13 @@ public:
                     return status;
                 data += count;
                 size -= count;
+                if (m_closeDelimited)
+                    continue;
                 m_remaining -= count;
                 if (!m_remaining)
                 {
                     if (m_state == State::Raw)
-                        return eof();
+                        return endOfBody();
                     m_state = State::BodyEnd;
                 }
                 continue;
@@ -56,7 +60,11 @@ public:
             const View line{m_line.data(), m_line.size() - delimiter.size()};
             if (m_state == State::Headers)
             {
-                if (!successResponse(line.substr(0, line.find('\r')), "HTTP/1."))
+                const View statusLine{line.substr(0, line.find('\r'))};
+                const unsigned code{responseCode(statusLine, "HTTP/1.")};
+                if (code == kUnauthorized)
+                    return m_transport.unauthorized(line);
+                if (code != kSuccess)
                     return Status::Error(ErrorCode::OpenFailed, "HTTP stream request rejected");
                 if (lower(headerValue(line, "transfer-encoding")).find("chunked") != std::string::npos)
                     m_state = State::Chunk;
@@ -68,7 +76,7 @@ public:
                     if (!m_closeDelimited && !parseInteger(length, m_remaining))
                         return invalid("Invalid HTTP content length");
                     if (!m_remaining)
-                        return eof();
+                        return endOfBody();
                 }
             }
             else if (m_state == State::BodyEnd)
@@ -77,13 +85,18 @@ public:
                     return invalid("Invalid HTTP chunk delimiter");
                 m_state = State::Chunk;
             }
+            else if (m_state == State::Trailers)
+            {
+                if (line.empty())
+                    return endOfBody();
+                if (line.find(':') == View::npos)
+                    return invalid("Invalid HTTP trailer");
+            }
             else
             {
                 if (!parseInteger(trim(line.substr(0, line.find(';'))), m_remaining, kHexRadix))
                     return invalid("Invalid HTTP chunk size");
-                if (!m_remaining)
-                    return eof();
-                m_state = State::Body;
+                m_state = m_remaining ? State::Body : State::Trailers;
             }
             m_line.clear();
         }
@@ -92,12 +105,14 @@ public:
 
     bool transportEofIsEndOfStream() const noexcept override
     {
-        return m_state == State::Raw && m_closeDelimited;
+        return m_state == State::Raw && m_closeDelimited && m_flv.atTagBoundary();
     }
 
 private:
-    static Status eof()
+    Status endOfBody() const
     {
+        if (!m_flv.atTagBoundary())
+            return invalid("Truncated FLV body");
         return Status::Error(ErrorCode::EndOfFile, "HTTP stream ended");
     }
     enum class State
@@ -106,7 +121,8 @@ private:
         Raw,
         Chunk,
         Body,
-        BodyEnd
+        BodyEnd,
+        Trailers
     };
     State m_state{State::Headers};
     bool m_closeDelimited{};

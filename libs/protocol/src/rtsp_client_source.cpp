@@ -18,7 +18,10 @@ RtspClientSource::RtspClientSource(std::shared_ptr<IoContextPool> pool, const st
 namespace
 {
 constexpr std::size_t kInterleavedHeader{4};
+constexpr std::size_t kChannelOffset{1U};
+constexpr std::size_t kLengthOffset{2U};
 constexpr unsigned kChannelPair{2};
+constexpr unsigned kRtcpChannelOffset{1U};
 constexpr unsigned kMaxChannel{255};
 constexpr uint32_t kDefaultTimeoutSec{60};
 constexpr uint32_t kHalfSecondMs{500};
@@ -26,6 +29,12 @@ constexpr std::chrono::milliseconds kMinimumKeepAlive{1};
 constexpr View kScheme{"rtsp://"};
 constexpr View kSchemeRelative{"//"};
 constexpr View kVersion{"RTSP/1.0"};
+constexpr View kResponsePrefix{"RTSP/1."};
+constexpr std::size_t kRtcpHeaderBytes{4U};
+constexpr unsigned kRtcpVersionShift{6U};
+constexpr unsigned kRtcpVersion{2U};
+constexpr std::size_t kRtcpTypeOffset{1U};
+constexpr uint8_t kRtcpByePacketType{203U};
 enum class Step
 {
     Options,
@@ -71,19 +80,29 @@ public:
                     if (buffer.size() < kInterleavedHeader)
                         break;
                     const uint8_t* p{reinterpret_cast<const uint8_t*>(buffer.data())};
-                    const std::size_t length{read16(p + 2)};
+                    const unsigned channel{p[kChannelOffset]};
+                    const std::size_t length{read16(p + kLengthOffset)};
                     if (length + kInterleavedHeader > m_transport.limit())
                         return tooLarge();
                     if (buffer.size() < length + kInterleavedHeader)
                         break;
-                    for (const Track& track : m_tracks)
-                        if (track.m_channel == p[1])
+                    const uint8_t* payload{p + kInterleavedHeader};
+                    // Only the tracks whose SETUP has completed own channels.
+                    for (std::size_t index{}; index < m_index; ++index)
+                    {
+                        const Track& track{m_tracks[index]};
+                        if (channel == track.m_channel + kRtcpChannelOffset && length >= kRtcpHeaderBytes
+                            && (payload[0] >> kRtcpVersionShift) == kRtcpVersion
+                            && payload[kRtcpTypeOffset] == kRtcpByePacketType)
+                            return Status::Error(ErrorCode::EndOfFile, "RTSP stream ended");
+                        if (channel == track.m_channel)
                         {
-                            const Status status{track.m_parser->feed(p + kInterleavedHeader, length)};
+                            const Status status{track.m_parser->feed(payload, length)};
                             if (!status.ok())
                                 return status;
                             break;
                         }
+                    }
                     consumed += kInterleavedHeader + length;
                     continue;
                 }
@@ -125,6 +144,10 @@ public:
         }
         return {};
     }
+    bool transportEofIsEndOfStream() const noexcept override
+    {
+        return m_serverTeardown;
+    }
     Status keepAlive() override
     {
         if (m_expectedSequence)
@@ -160,7 +183,7 @@ private:
         std::string text{method + " " + uri + " RTSP/1.0\r\nCSeq: " + std::to_string(m_expectedSequence) + "\r\n"};
         if (!m_session.empty())
             text += "Session: " + m_session + "\r\n";
-        text += basicAuthorization(m_transport.url());
+        text += m_transport.authorizationHeader(method, uri);
         return m_transport.sendText(text + extra + "\r\n");
     }
 
@@ -263,27 +286,41 @@ private:
             return request("PLAY", m_uri, "Range: npt=0.000-\r\n");
         }
         const Track& track{m_tracks[m_index]};
-        return request("SETUP", track.m_uri, "Transport: RTP/AVP/TCP;unicast;interleaved=" + std::to_string(track.m_channel) + "-" + std::to_string(track.m_channel + 1) + "\r\n");
+        return request("SETUP", track.m_uri, "Transport: RTP/AVP/TCP;unicast;interleaved="
+            + std::to_string(track.m_channel) + "-" + std::to_string(track.m_channel + kRtcpChannelOffset) + "\r\n");
     }
 
     Status message(View headers, View body)
     {
         const View first{headers.substr(0, headers.find('\r'))};
-        if (first.substr(0, kVersion.size()) != kVersion)
+        if (first.substr(0, kResponsePrefix.size()) != kResponsePrefix)
         {
+            View method{first};
+            const std::string requestMethod{lower(take(method, ' '))};
             const View sequence{headerValue(headers, "cseq")};
             unsigned number{};
             if (!parseInteger(sequence, number))
                 return invalid("Missing RTSP CSeq");
-            return m_transport.sendText("RTSP/1.0 200 OK\r\nCSeq: " + std::to_string(number) + "\r\nContent-Length: 0\r\n\r\n");
+            const Status status{m_transport.sendText("RTSP/1.0 200 OK\r\nCSeq: " + std::to_string(number) + "\r\nContent-Length: 0\r\n\r\n")};
+            if (!status.ok())
+                return status;
+            if (requestMethod == "teardown")
+            {
+                m_serverTeardown = true;
+                return Status::Error(ErrorCode::EndOfFile, "RTSP stream ended by TEARDOWN");
+            }
+            return {};
         }
-        if (!successResponse(first, kVersion))
-            return Status::Error(ErrorCode::OpenFailed, "RTSP request rejected");
         const View responseSequence{headerValue(headers, "cseq")};
         unsigned responseNumber{};
         if (!m_expectedSequence || !parseInteger(responseSequence, responseNumber) || responseNumber != m_expectedSequence)
             return invalid("Unexpected RTSP CSeq");
         m_expectedSequence = 0;
+        const unsigned code{responseCode(first, kVersion)};
+        if (code == kUnauthorized)
+            return m_transport.unauthorized(headers);
+        if (code != kSuccess)
+            return Status::Error(ErrorCode::OpenFailed, "RTSP request rejected");
         View session{headerValue(headers, "session")};
         if (!session.empty())
         {
@@ -323,7 +360,8 @@ private:
                 {
                     unsigned channelEnd{};
                     if (foundChannels || !parseInteger(take(option, '-'), rtpChannel) || !parseInteger(option, channelEnd)
-                        || rtpChannel > kMaxChannel || channelEnd > kMaxChannel || channelEnd != rtpChannel + 1U)
+                        || rtpChannel > kMaxChannel || channelEnd > kMaxChannel || (rtpChannel % kChannelPair) != 0U
+                        || channelEnd != rtpChannel + kRtcpChannelOffset)
                         return invalid("Invalid RTP channel");
                     rtcpChannel = channelEnd;
                     foundChannels = true;
@@ -356,6 +394,7 @@ private:
     uint32_t m_serverTimeoutSec{kDefaultTimeoutSec};
     std::array<bool, kMaxChannel + 1U> m_usedChannels{};
     uint32_t m_expectedSequence{};
+    bool m_serverTeardown{};
 };
 } // namespace
 std::unique_ptr<WireProtocol> rtspProtocol(Transport& transport)

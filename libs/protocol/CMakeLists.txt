@@ -7,6 +7,7 @@ mymedia_library(protocol
     src/rtmp_chunk.cpp
     src/rtsp_rtp_parser.cpp
     src/mpeg_ts_demuxer.cpp
+    src/digest_auth.cpp
     src/async_client_source.cpp
     src/http_flv_client_source.cpp
     src/rtmp_client_source.cpp

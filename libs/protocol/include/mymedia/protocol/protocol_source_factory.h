@@ -12,6 +12,8 @@ public:
     explicit ProtocolSourceFactory(std::shared_ptr<IoContextPool> ioPool = {}, ReconnectPolicy reconnectPolicy = {}, std::shared_ptr<engine::IMediaSourceFactory> fallbackFactory = {});
     ~ProtocolSourceFactory() override;
     base::Status createSource(const std::string& url, std::shared_ptr<engine::IMediaSource>& outSource) override;
+    base::Status createSource(const std::string& url, std::shared_ptr<engine::IMediaSource>& outSource,
+                              const std::shared_ptr<std::atomic<bool>>& cancelFlag) override;
     std::shared_ptr<IoContextPool> ioPool() const noexcept;
 
 private:

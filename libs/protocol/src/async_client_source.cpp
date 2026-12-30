@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include "client_internal.h"
+#include "digest_auth.h"
 #include "io_context_pool_internal.h"
 
 namespace mymedia::protocol
@@ -24,6 +25,7 @@ using Context = asio::io_context;
 using Strand = asio::strand<Context::executor_type>;
 using Millis = std::chrono::milliseconds;
 constexpr std::size_t kReadBlock{32U * 1024U};
+constexpr uint32_t kTeardownReplyTimeoutMs{250U};
 
 struct Connection
 {
@@ -43,6 +45,7 @@ struct Connection
     asio::steady_timer m_keepAlive;
     Bytes m_input;
     std::deque<Bytes> m_output{};
+    std::optional<Status> m_teardownEnd{};
     std::size_t m_bytes{};
 };
 
@@ -72,6 +75,15 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
     uint32_t readTimeoutMs() const noexcept override
     {
         return m_policy.readTimeoutMs;
+    }
+    std::string authorizationHeader(View method, View uri, View entity = {}) override
+    {
+        return m_auth.authorization(m_url.userInfo, method, uri, entity);
+    }
+    Status unauthorized(View headers) override
+    {
+        m_authResult = m_url.userInfo.empty() ? AuthResult::TerminalFailure : m_auth.challenge(headers);
+        return Status::Error(ErrorCode::OpenFailed, "Authentication failed");
     }
     void healthy()
     {
@@ -137,6 +149,9 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         std::lock_guard lock{m_gate};
         if (!m_sink)
             return;
+        // SDP can arrive before a challenged SETUP or PLAY. Only media
+        // confirms progress through the entire handshake.
+        m_auth.authenticated();
         healthy();
         if (m_pendingConfig)
         {
@@ -180,11 +195,12 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         if (!m_link || m_cancelled)
             return;
         std::exchange(m_link, {})->close();
+        const AuthResult authResult{std::exchange(m_authResult, AuthResult::None)};
         const bool eof{status.code == ErrorCode::EndOfFile};
         if (eof && m_wire)
         {
             const Status final{m_wire->finish()};
-            if (!final.ok())
+            if (!final.ok() && !m_wire->transportEofIsEndOfStream())
                 status = final;
         }
         m_wire.reset();
@@ -196,6 +212,16 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
             m_stats.connected = false;
             if (status.code == ErrorCode::InvalidArgument)
                 ++m_stats.parseErrors;
+            if (authResult == AuthResult::Retry)
+            {
+                // A 401 may close the socket. Keep the challenge for this
+                // immediate retry, outside the network reconnect budget.
+                asio::post(m_strand, [weak = weak_from_this()] {
+                    if (const std::shared_ptr<Session> self{weak.lock()})
+                        self->connect();
+                });
+                return;
+            }
             if (status.code == ErrorCode::EndOfFile)
             {
                 engine::IMediaPacketSink* sink{std::exchange(m_sink, nullptr)};
@@ -204,7 +230,8 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
                 return;
             }
             m_stats.lastError = status;
-            if (!m_policy.enabled || (m_policy.maxRetries && m_consecutiveFailures >= m_policy.maxRetries))
+            if (authResult == AuthResult::TerminalFailure || !m_policy.enabled
+                || (m_policy.maxRetries && m_consecutiveFailures >= m_policy.maxRetries))
             {
                 engine::IMediaPacketSink* sink{std::exchange(m_sink, nullptr)};
                 m_cancelled = true;
@@ -214,6 +241,7 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
             ++m_consecutiveFailures;
             ++m_stats.reconnectCount;
         }
+        m_auth = {};
         m_retry.expires_after(Millis{static_cast<uint32_t>(m_delay)});
         m_delay = std::min<double>(m_policy.maxDelayMs, m_delay * m_policy.backoffMultiplier);
         m_retry.async_wait([weak = weak_from_this()](const Error& ec) {
@@ -230,7 +258,8 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         link->m_deadline.expires_after(Millis{ms});
         link->m_deadline.async_wait([weak = weak_from_this(), link, generation](const Error& ec) {
             if (const std::shared_ptr<Session> self{weak.lock()}; self && !ec && self->current(link) && generation == self->m_timerGeneration)
-                self->fail(Status::Error(ErrorCode::OpenFailed, "Stream timed out"));
+                self->fail(link->m_teardownEnd ? std::move(*link->m_teardownEnd)
+                                               : Status::Error(ErrorCode::OpenFailed, "Stream timed out"));
         });
     }
     void keepAliveAfter(Millis delay) override
@@ -238,7 +267,7 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         const Link link{m_link};
         link->m_keepAlive.expires_after(delay);
         link->m_keepAlive.async_wait([weak = weak_from_this(), link](const Error& ec) {
-            if (const std::shared_ptr<Session> self{weak.lock()}; self && !ec && self->current(link))
+            if (const std::shared_ptr<Session> self{weak.lock()}; self && !ec && self->current(link) && !link->m_teardownEnd)
             {
                 const Status status{self->m_wire->keepAlive()};
                 if (!status.ok())
@@ -317,14 +346,24 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
                     std::lock_guard lock{self->m_gate};
                     self->m_stats.bytesReceived += size;
                 }
-                const Status status{self->m_wire->feed(link->m_input.data(), size)};
+                Status status{self->m_wire->feed(link->m_input.data(), size)};
+                // TEARDOWN was acknowledged via async_write. Give the reply a
+                // bounded chance to drain, preserving EOS even if the peer left.
+                if (status.code == ErrorCode::EndOfFile && self->m_url.protocol == ProtocolType::Rtsp
+                    && self->m_wire->transportEofIsEndOfStream() && !link->m_output.empty())
+                {
+                    link->m_teardownEnd = std::move(status);
+                    link->m_keepAlive.cancel();
+                    self->deadline(link, kTeardownReplyTimeoutMs);
+                    return;
+                }
                 if (!status.ok())
                     return self->fail(status);
             }
             if (ec)
             {
                 if (ec == asio::error::eof && self->m_wire->transportEofIsEndOfStream())
-                    return self->fail(Status::Error(ErrorCode::EndOfFile, "HTTP stream ended"));
+                    return self->fail(Status::Error(ErrorCode::EndOfFile, "Stream ended"));
                 return self->fail(Status::Error(ErrorCode::OpenFailed, ec == asio::error::eof ? "Unexpected stream disconnect" : "Stream read failed"));
             }
             self->read(link);
@@ -347,11 +386,14 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
             if (!self || !self->current(link))
                 return;
             if (ec)
-                return self->fail(Status::Error(ErrorCode::OpenFailed, "Stream write failed"));
+                return self->fail(link->m_teardownEnd ? std::move(*link->m_teardownEnd)
+                                                       : Status::Error(ErrorCode::OpenFailed, "Stream write failed"));
             link->m_bytes -= link->m_output.front().size();
             link->m_output.pop_front();
             if (!link->m_output.empty())
                 self->write(link);
+            else if (link->m_teardownEnd)
+                self->fail(std::move(*link->m_teardownEnd));
         });
     }
 
@@ -372,6 +414,8 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
     uint32_t m_consecutiveFailures{};
     bool m_healthy{};
     std::atomic<bool> m_cancelled{};
+    ClientAuth m_auth{};
+    AuthResult m_authResult{AuthResult::None};
     Link m_link{};
     std::unique_ptr<WireProtocol> m_wire{};
 };

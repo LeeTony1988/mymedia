@@ -2,6 +2,8 @@
 #define MYMEDIA_PROTOCOL_CLIENT_INTERNAL_H
 
 #include <chrono>
+#include <cstddef>
+#include <utility>
 #include "common.h"
 
 namespace mymedia::protocol
@@ -9,7 +11,8 @@ namespace mymedia::protocol
 inline constexpr View kHeaderEnd{"\r\n\r\n"};
 inline constexpr View kLineEnd{"\r\n"};
 inline constexpr unsigned kSuccess{200};
-inline constexpr View kEncoding{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"};
+inline constexpr unsigned kUnauthorized{401U};
+inline constexpr unsigned kInvalidStatusCode{0U};
 
 inline std::string authority(const ParsedUrl& url)
 {
@@ -19,30 +22,6 @@ inline std::string authority(const ParsedUrl& url)
 inline std::string target(const ParsedUrl& url)
 {
     return url.path + (url.query.empty() ? "" : "?" + url.query);
-}
-
-inline std::string basicAuthorization(const ParsedUrl& url)
-{
-    if (url.userInfo.empty())
-        return {};
-    std::string out{};
-    uint32_t acc{};
-    unsigned bits{};
-    for (unsigned char c : url.userInfo)
-    {
-        acc = (acc << 8) | c;
-        bits += 8;
-        while (bits >= 6)
-        {
-            bits -= 6;
-            out.push_back(kEncoding[(acc >> bits) & 63]);
-        }
-    }
-    if (bits)
-        out.push_back(kEncoding[(acc << (6 - bits)) & 63]);
-    while (out.size() % 4)
-        out += '=';
-    return "Authorization: Basic " + out + "\r\n";
 }
 
 inline View headerValue(View headers, View name)
@@ -57,13 +36,14 @@ inline View headerValue(View headers, View name)
     return {};
 }
 
-inline bool successResponse(View line, View prefix)
+inline unsigned responseCode(View line, View prefix)
 {
     if (line.substr(0, prefix.size()) != prefix)
-        return false;
+        return {};
     take(line, ' ');
+    line = trim(line);
     unsigned code{};
-    return parseInteger(take(line, ' '), code) && code == kSuccess;
+    return parseInteger(take(line, ' '), code) ? code : kInvalidStatusCode;
 }
 
 struct Transport
@@ -80,6 +60,8 @@ struct Transport
     virtual const ParsedUrl& url() const = 0;
     virtual std::size_t limit() const = 0;
     virtual uint32_t readTimeoutMs() const noexcept = 0;
+    virtual std::string authorizationHeader(View method, View uri, View entity = {}) = 0;
+    virtual Status unauthorized(View headers) = 0;
 
     StreamParserCallbacks callbacks()
     {

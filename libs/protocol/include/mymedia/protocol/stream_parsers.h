@@ -35,6 +35,7 @@ public:
     base::Status feed(const uint8_t* data, std::size_t size);
     base::Status feedTagPayload(uint8_t tagType, uint32_t timestampMs, const uint8_t* data, std::size_t size);
     void reset();
+    bool atTagBoundary() const noexcept;
     engine::MediaInfo mediaInfo() const;
     uint64_t configEpoch() const noexcept;
 

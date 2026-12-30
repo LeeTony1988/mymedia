@@ -222,6 +222,10 @@ void FlvStreamParser::reset()
 {
     *m_impl = Impl{std::move(m_impl->m_callbacks), m_impl->m_limit};
 }
+bool FlvStreamParser::atTagBoundary() const noexcept
+{
+    return m_impl->m_buffer.empty() && m_impl->m_stage == Impl::Stage::Tag;
+}
 engine::MediaInfo FlvStreamParser::mediaInfo() const
 {
     return m_impl->m_info;

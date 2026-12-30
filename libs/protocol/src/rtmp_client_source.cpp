@@ -24,6 +24,15 @@ constexpr uint8_t kAck{3};
 constexpr uint8_t kUserControl{4};
 constexpr uint8_t kWindow{5};
 constexpr uint8_t kBandwidth{6};
+constexpr uint8_t kRtmpAggregateMessageType{22U};
+constexpr uint16_t kUserControlStreamEof{1U};
+constexpr std::size_t kAggregateHeaderBytes{11U};
+constexpr std::size_t kBackPointerBytes{sizeof(uint32_t)};
+constexpr std::size_t kAggregateOverhead{kAggregateHeaderBytes + kBackPointerBytes};
+constexpr std::size_t kDataSizeOffset{1U};
+constexpr std::size_t kTimestampOffset{4U};
+constexpr std::size_t kTimestampExtOffset{7U};
+constexpr unsigned kTimestampExtShift{24U};
 constexpr uint8_t kAmf3{17};
 constexpr uint8_t kAmf0{20};
 constexpr uint8_t kDataAmf0{18};
@@ -151,7 +160,7 @@ private:
             if (level && level->string == "error")
                 return Status::Error(ErrorCode::OpenFailed, "RTMP playback failed");
             const Value* code{args.back().find("code")};
-            if (code && (code->string == "NetStream.Play.Stop" || code->string == "NetStream.Play.Complete"))
+            if (code && (code->string == "NetStream.Play.Stop" || code->string == "NetStream.Play.UnpublishNotify" || code->string == "NetStream.Play.Complete"))
                 return Status::Error(ErrorCode::EndOfFile, "RTMP stream ended");
         }
         if (args[0].string != "_result" || args[1].type != Amf0Type::Number)
@@ -171,15 +180,49 @@ private:
             m_status = message(std::move(msg));
     }
 
-    Status message(RtmpMessage msg)
+    Status aggregate(const RtmpMessage& msg)
+    {
+        const Bytes& body{msg.payload};
+        if (body.empty())
+            return invalid("Empty RTMP aggregate message");
+        uint32_t baseTimestamp{};
+        std::size_t offset{};
+        while (offset < body.size())
+        {
+            const std::size_t remaining{body.size() - offset};
+            if (remaining < kAggregateOverhead)
+                return invalid("Malformed RTMP aggregate header");
+            const uint8_t* header{body.data() + offset};
+            if (header[0] == kRtmpAggregateMessageType)
+                return invalid("Nested RTMP aggregate message");
+            const std::size_t payloadSize{read24(header + kDataSizeOffset)};
+            if (payloadSize > remaining - kAggregateOverhead)
+                return invalid("Malformed RTMP aggregate payload");
+            const uint32_t timestamp{read24(header + kTimestampOffset)
+                | (uint32_t{header[kTimestampExtOffset]} << kTimestampExtShift)};
+            if (!offset)
+                baseTimestamp = timestamp;
+            const uint32_t effective{msg.timestamp + (std::max(timestamp, baseTimestamp) - baseTimestamp)};
+            // Aggregate payloads are FLV tags, never transport commands.
+            const Status status{m_flv.feedTagPayload(header[0], effective, header + kAggregateHeaderBytes, payloadSize)};
+            if (!status.ok())
+                return status;
+            offset += kAggregateOverhead + payloadSize;
+        }
+        return {};
+    }
+
+    Status message(const RtmpMessage& msg)
     {
         const Bytes& body{msg.payload};
         const uint8_t kind{msg.messageTypeId};
         if (body.size() > m_transport.limit())
             return tooLarge();
-        if (kind == kFlvVideo || kind == kFlvAudio)
+        if (kind == kRtmpAggregateMessageType)
+            return aggregate(msg);
+        if (kind == kFlvVideo || kind == kFlvAudio || kind == kDataAmf0)
             return m_flv.feedTagPayload(kind, msg.timestamp, body.data(), body.size());
-        if (kind == kDataAmf0 || kind == kDataAmf3)
+        if (kind == kDataAmf3)
             return {};
         if (kind == kAmf0 || kind == kAmf3)
             return result(body, kind == kAmf3);
@@ -200,6 +243,8 @@ private:
             put32(pong, read32(body.data() + sizeof(uint16_t)));
             return send({kControlChannel, 0, kUserControl, 0, std::move(pong)});
         }
+        if (kind == kUserControl && body.size() >= sizeof(uint16_t) + sizeof(uint32_t) && read16(body.data()) == kUserControlStreamEof)
+            return Status::Error(ErrorCode::EndOfFile, "RTMP stream ended");
         return {};
     }
     FlvStreamParser m_flv;
