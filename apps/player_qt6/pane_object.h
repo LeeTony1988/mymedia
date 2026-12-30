@@ -2,6 +2,7 @@
 #define MYMEDIA_PLAYER_QT6_PANE_OBJECT_H
 #include "player_keys.h"
 #include "app_config_store.h"
+#include <mymedia/engine/media_types.h>
 #include <QtQml/qqmlregistration.h>
 #include <QObject>
 #include <QString>
@@ -26,6 +27,7 @@ class PaneObject final : public QObject
     Q_PROPERTY(QString displaySource READ displaySource NOTIFY mediaChanged)
     Q_PROPERTY(double positionSec READ positionSec NOTIFY positionChanged)
     Q_PROPERTY(double durationSec READ durationSec NOTIFY positionChanged)
+    Q_PROPERTY(double playbackRate READ playbackRate NOTIFY playbackRateChanged)
     Q_PROPERTY(bool muted READ muted NOTIFY audioChanged)
     Q_PROPERTY(bool solo READ solo NOTIFY audioChanged)
     Q_PROPERTY(double gain READ gain NOTIFY audioChanged)
@@ -55,6 +57,7 @@ public:
     QString displaySource() const;
     double positionSec() const noexcept;
     double durationSec() const noexcept;
+    double playbackRate() const noexcept;
     bool muted() const noexcept;
     bool solo() const noexcept;
     double gain() const noexcept;
@@ -75,6 +78,7 @@ private:
     void setPosition(double position);
     void setVisibleInGrid(bool value);
     void setMetrics(bool hw, const QString& tier);
+    void setPlaybackRate(double value);
     void setMuted(bool value);
     void setSolo(bool value);
     void setGain(double value);
@@ -85,6 +89,7 @@ signals:
     void stateChanged();
     void mediaChanged();
     void positionChanged();
+    void playbackRateChanged();
     void audioChanged();
     void policyChanged();
     void metricsChanged();
@@ -104,6 +109,7 @@ private:
     QString m_displaySource{};
     double m_positionSec{0.0};
     double m_durationSec{0.0};
+    double m_playbackRate{mymedia::engine::kDefaultPlaybackRate};
     bool m_muted{false};
     bool m_solo{false};
     double m_gain{AppConfig::kDefaultVolume};

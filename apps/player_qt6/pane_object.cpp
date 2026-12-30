@@ -96,6 +96,10 @@ double PaneObject::durationSec() const noexcept
 {
     return m_durationSec;
 }
+double PaneObject::playbackRate() const noexcept
+{
+    return m_playbackRate;
+}
 bool PaneObject::muted() const noexcept
 {
     return m_muted;
@@ -203,6 +207,13 @@ void PaneObject::setMetrics(bool hw, const QString& tier)
     m_hwActive = hw;
     m_decodeTierName = tier;
     emit metricsChanged();
+}
+void PaneObject::setPlaybackRate(double value)
+{
+    if (m_playbackRate == value)
+        return;
+    m_playbackRate = value;
+    emit playbackRateChanged();
 }
 void PaneObject::setMuted(bool value)
 {
