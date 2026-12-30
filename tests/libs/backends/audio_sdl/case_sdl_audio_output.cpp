@@ -148,6 +148,41 @@ TEST_F(SdlAudioOutputTest, DrainsPartialBuffersAndReportsPlaybackPosition)
     EXPECT_NEAR(timestamps.back(), 1.5 + 1024.0 / 48000, 0.0001);
 }
 
+TEST_F(SdlAudioOutputTest, PlaybackSpeedSingleAndMixedRateCallbacks)
+{
+    constexpr int kCallbackSamples{kSmallFrameSampleCount};
+    constexpr int kHalfCallback{kCallbackSamples / 2};
+    constexpr double kPeriodSec{static_cast<double>(kCallbackSamples) / engine::kDefaultAudioSampleRate};
+    constexpr double kFastRate{2.0};
+    constexpr double kSlowRate{0.5};
+    constexpr double kClockToleranceSec{1e-6};
+    constexpr std::size_t kExpectedCallbacks{2};
+    ClockUpdateRecorder recorder{};
+    SdlAudioOutput audio{};
+    ASSERT_TRUE(audio.open({}, [&](double pts, engine::StreamEpoch epoch) { recorder.record(pts, epoch); }).ok());
+    engine::AudioFrame slow{makeAudioFrame(engine::kInitialEpoch, kCallbackSamples, kInitialFramePtsSec)};
+    slow.playbackRate = kSlowRate;
+    constexpr double kMixedStart{kInitialFramePtsSec + kPeriodSec * kSlowRate};
+    engine::AudioFrame normal{makeAudioFrame(engine::kInitialEpoch, kHalfCallback, kMixedStart)};
+    engine::AudioFrame fast{makeAudioFrame(engine::kInitialEpoch, kCallbackSamples - kHalfCallback,
+        kMixedStart + static_cast<double>(kHalfCallback) / engine::kDefaultAudioSampleRate)};
+    fast.playbackRate = kFastRate;
+    ASSERT_TRUE(audio.pushFrame(std::move(slow)));
+    ASSERT_TRUE(audio.pushFrame(std::move(normal)));
+    ASSERT_TRUE(audio.pushFrame(std::move(fast)));
+    audio.start();
+    std::future<void> drain{std::async(std::launch::async, [&] { audio.setEof(engine::kInitialEpoch); })};
+    EXPECT_EQ(drain.wait_for(kDrainTimeout), std::future_status::ready);
+    audio.abort();
+    drain.get();
+    audio.close();
+    const std::vector<double> pts{recorder.pts()};
+    ASSERT_EQ(pts.size(), kExpectedCallbacks);
+    EXPECT_NEAR(pts.front(), kInitialFramePtsSec - kPeriodSec * kSlowRate, kClockToleranceSec);
+    // The copied span has two rates. Only the extra device period uses the last rate.
+    EXPECT_NEAR(pts.back(), kMixedStart - kPeriodSec * kFastRate, kClockToleranceSec);
+}
+
 TEST_F(SdlAudioOutputTest, RejectsUnsupportedAudioSpecs)
 {
     SdlAudioOutput audio{};

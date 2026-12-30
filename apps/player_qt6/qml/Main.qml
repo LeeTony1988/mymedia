@@ -14,7 +14,7 @@ Window {
                                         || root.activeFocusItem instanceof TextEdit
     readonly property bool fullscreen: root.visibility === Window.FullScreen
     readonly property bool popupActive: root.contextOpen || root.toolsOpen || root.shortcutsOpen
-                                        || root.fontSettingsOpen || root.streamOpen
+                                        || root.fontSettingsOpen || root.streamOpen || bar.speedPopupOpen
     property ConcurrencyConsole consoleInstance: null
     readonly property bool consoleFocused: root.consoleOpen && root.consoleInstance !== null
                                            && root.consoleInstance.containsFocus

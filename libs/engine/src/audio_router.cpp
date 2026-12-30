@@ -95,10 +95,12 @@ struct AudioRouter::Impl
         std::atomic<bool> m_solo{false};
         std::atomic<float> m_gain{kUnityGain};
         std::atomic<StreamEpoch> m_minEpoch{kInvalidEpoch};
+        std::atomic<uint64_t> m_minGeneration{};
         std::atomic<StreamEpoch> m_eofEpoch{kInvalidEpoch};
         std::atomic<uint64_t> m_clockSequence{};
         std::atomic<double> m_clockPts{kInvalidPts};
         std::atomic<StreamEpoch> m_clockEpoch{kInvalidEpoch};
+        std::atomic<uint64_t> m_clockGeneration{};
         std::atomic<bool> m_clockValid{false};
         IAudioOutput::ClockUpdateCallback m_onClockUpdate{};
         std::size_t m_currentIndex{};
@@ -169,12 +171,17 @@ struct AudioRouter::Impl
             }
         }
 
+        bool stale(const AudioPcmChunk& chunk) const noexcept
+        {
+            return chunk.streamEpoch < m_minEpoch.load(std::memory_order_acquire)
+                || chunk.audioGeneration < m_minGeneration.load(std::memory_order_acquire);
+        }
+
         void discardStale() noexcept
         {
-            const StreamEpoch minimum{m_minEpoch.load(std::memory_order_acquire)};
             std::size_t next{m_tail.load(std::memory_order_relaxed)};
             const std::size_t end{m_head.load(std::memory_order_acquire)};
-            while (next != end && m_chunks[next].streamEpoch < minimum)
+            while (next != end && stale(m_chunks[next]))
             {
                 m_currentValid = false;
                 m_fadeRemaining = 0;
@@ -338,7 +345,7 @@ struct AudioRouter::Impl
                     track.m_currentSampleOffset = 0U;
                     track.m_currentValid = true;
                     const AudioPcmChunk& chunk{track.m_chunks[tail]};
-                    if (chunk.streamEpoch < track.m_minEpoch.load(std::memory_order_acquire))
+                    if (track.stale(chunk))
                     {
                         track.discardStale();
                         break;
@@ -366,21 +373,31 @@ struct AudioRouter::Impl
                 track.m_currentSampleOffset += kDefaultAudioChannels;
                 if (track.m_currentOffset == chunk.frameCount)
                 {
-                    const double pts{chunk.startMediaPtsSec + static_cast<double>(track.m_currentOffset) /
-                                     static_cast<double>(kDefaultAudioSampleRate)};
+                    const double realDurationSec{static_cast<double>(chunk.frameCount) / kDefaultAudioSampleRate};
+                    const bool hasMediaRange{isValidPts(chunk.startMediaPtsSec) && isValidPts(chunk.endMediaPtsSec)
+                        && chunk.endMediaPtsSec > chunk.startMediaPtsSec && realDurationSec > 0.0};
+                    const double effectiveRate{hasMediaRange
+                        ? (chunk.endMediaPtsSec - chunk.startMediaPtsSec) / realDurationSec : kDefaultPlaybackRate};
+                    const double endPts{hasMediaRange ? chunk.endMediaPtsSec : chunk.startMediaPtsSec + realDurationSec};
+                    const double clockPts{endPts - latency * effectiveRate};
+                    const uint64_t audioGeneration{chunk.audioGeneration};
                     const StreamEpoch epoch{chunk.streamEpoch};
                     track.m_currentValid = false;
                     track.advanceTail((track.m_currentIndex + 1U) % kChunkRingCapacity);
                     const uint64_t sequence{track.m_clockSequence.load(std::memory_order_relaxed)};
                     track.m_clockSequence.store(sequence + 1U, std::memory_order_relaxed);
                     std::atomic_thread_fence(std::memory_order_release);
-                    track.m_clockPts.store(pts - latency, std::memory_order_relaxed);
+                    track.m_clockPts.store(clockPts, std::memory_order_relaxed);
                     track.m_clockEpoch.store(epoch, std::memory_order_relaxed);
-                    track.m_clockValid.store(true, std::memory_order_relaxed);
+                    track.m_clockGeneration.store(audioGeneration, std::memory_order_relaxed);
+                    const bool valid{audioGeneration >= track.m_minGeneration.load(std::memory_order_acquire)};
+                    track.m_clockValid.store(valid, std::memory_order_relaxed);
                     track.m_clockSequence.store(sequence + 2U, std::memory_order_release);
-                    if (invokeCallbacks && track.active() && track.m_onClockUpdate)
+                    if (valid && invokeCallbacks && track.active() && track.m_onClockUpdate
+                        && audioGeneration >= track.m_minGeneration.load(std::memory_order_acquire)
+                        && epoch >= track.m_minEpoch.load(std::memory_order_acquire))
                     {
-                        track.m_onClockUpdate(pts - latency, epoch);
+                        track.m_onClockUpdate(clockPts, epoch);
                         if (!track.active())
                             break;
                     }
@@ -496,6 +513,8 @@ AudioTrackId AudioRouter::registerTrack(IAudioOutput::ClockUpdateCallback callba
         track.m_solo.store(false, std::memory_order_relaxed);
         track.m_gain.store(kUnityGain, std::memory_order_relaxed);
         track.m_minEpoch.store(kInvalidEpoch, std::memory_order_relaxed);
+        track.m_minGeneration.store(0U, std::memory_order_relaxed);
+        track.m_clockGeneration.store(0U, std::memory_order_relaxed);
         track.m_eofEpoch.store(kInvalidEpoch, std::memory_order_relaxed);
         track.m_clockSequence.store(0U, std::memory_order_relaxed);
         track.m_clockPts.store(kInvalidPts, std::memory_order_relaxed);
@@ -544,17 +563,17 @@ bool AudioRouter::tryPushChunk(AudioTrackId id, const AudioPcmChunk& chunk) noex
     if (track.m_producing.exchange(true))
         return false;
     bool pushed{};
-    if (track.active(generation) && chunk.streamEpoch >= track.m_minEpoch.load())
+    if (track.active(generation) && !track.stale(chunk))
     {
         const std::size_t head{track.m_head.load(std::memory_order_relaxed)};
         const std::size_t next{(head + 1U) % kChunkRingCapacity};
         if (next == track.m_tail.load(std::memory_order_acquire)
-            && track.m_chunks[next].streamEpoch < track.m_minEpoch.load())
+            && track.stale(track.m_chunks[next]))
             track.tryDiscardStale();
         if (next != track.m_tail.load(std::memory_order_acquire))
         {
             track.m_chunks[head] = chunk;
-            if (chunk.streamEpoch >= track.m_minEpoch.load() && track.active())
+            if (!track.stale(chunk) && track.active())
             {
                 track.m_head.store(next, std::memory_order_release);
                 pushed = true;
@@ -573,6 +592,23 @@ void AudioRouter::advanceMinStreamEpoch(AudioTrackId id, StreamEpoch epoch) noex
         {
         }
         track.tryDiscardStale();
+    });
+}
+
+void AudioRouter::advanceMinAudioGeneration(AudioTrackId id, uint64_t minGeneration) noexcept
+{
+    m_impl->updateTrack(id, [minGeneration](Impl::Track& track) {
+        uint64_t minimum{track.m_minGeneration.load(std::memory_order_acquire)};
+        while (minGeneration > minimum)
+        {
+            if (track.m_minGeneration.compare_exchange_weak(minimum, minGeneration))
+            {
+                track.m_eofEpoch.store(kInvalidEpoch, std::memory_order_release);
+                track.m_clockValid.store(false, std::memory_order_release);
+                track.tryDiscardStale();
+                break;
+            }
+        }
     });
 }
 
@@ -721,6 +757,7 @@ AudioClockSnapshot AudioRouter::readTrackClockSnapshot(AudioTrackId id) const no
             continue;
         const double pts{track.m_clockPts.load(std::memory_order_relaxed)};
         const StreamEpoch epoch{track.m_clockEpoch.load(std::memory_order_relaxed)};
+        const uint64_t audioGeneration{track.m_clockGeneration.load(std::memory_order_relaxed)};
         const bool valid{track.m_clockValid.load(std::memory_order_relaxed)};
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t second{track.m_clockSequence.load(std::memory_order_acquire)};
@@ -728,7 +765,7 @@ AudioClockSnapshot AudioRouter::readTrackClockSnapshot(AudioTrackId id) const no
         {
             result.ptsSec = pts;
             result.streamEpoch = epoch;
-            result.valid = valid;
+            result.valid = valid && audioGeneration >= track.m_minGeneration.load(std::memory_order_acquire);
             result.sequence = second;
             return result;
         }

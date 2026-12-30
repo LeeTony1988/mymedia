@@ -56,6 +56,9 @@ class MultiPaneController : public QObject
     Q_PROPERTY(QString currentPath READ currentPath NOTIFY focusedPaneChanged)
     Q_PROPERTY(double positionSec READ positionSec NOTIFY focusedPaneChanged)
     Q_PROPERTY(double durationSec READ durationSec NOTIFY focusedPaneChanged)
+    Q_PROPERTY(double playbackRate READ playbackRate WRITE setFocusedPlaybackRate NOTIFY focusedPaneChanged)
+    Q_PROPERTY(double minimumPlaybackRate READ minimumPlaybackRate CONSTANT)
+    Q_PROPERTY(double maximumPlaybackRate READ maximumPlaybackRate CONSTANT)
     Q_PROPERTY(bool muted READ muted WRITE setFocusedMuted NOTIFY focusedPaneChanged)
     Q_PROPERTY(double volume READ volume WRITE setFocusedVolume NOTIFY focusedPaneChanged)
     Q_PROPERTY(bool solo READ solo NOTIFY focusedPaneChanged)
@@ -87,6 +90,8 @@ public:
     static constexpr int kSeekPreviewThrottleMs{50};
     static constexpr int kRecentUrlsMaxCount{12};
     static constexpr double kMaxTrackGain{AppConfig::kMaxVolume};
+    double minimumPlaybackRate() const noexcept { return mymedia::engine::kMinPlaybackRate; }
+    double maximumPlaybackRate() const noexcept { return mymedia::engine::kMaxPlaybackRate; }
     double minimumGain() const noexcept { return AppConfig::kMinVolume; }
     double maximumGain() const noexcept { return kMaxTrackGain; }
     QString protocolKey() const { return PlayerKeys::kProtocol; }
@@ -128,6 +133,7 @@ public:
     QString currentPath() const;
     double positionSec() const;
     double durationSec() const;
+    double playbackRate() const;
     bool muted() const;
     double volume() const;
     bool solo() const;
@@ -146,6 +152,10 @@ public:
     QString fontFamily() const;
     void setFontFamily(const QString& value);
     PlaylistModel* playlistModel() const noexcept;
+    void setFocusedPlaybackRate(double rate);
+    Q_INVOKABLE bool setPlaybackRate(double rate);
+    Q_INVOKABLE bool setPanePlaybackRate(int index, double rate);
+    Q_INVOKABLE void setAllPanesPlaybackRate(double rate);
     void setFocusedMuted(bool value);
     void setFocusedVolume(double value);
     Q_INVOKABLE void toggleZoomPane(int index);
@@ -241,6 +251,7 @@ private:
         bool m_desiredPaused{false};
         bool m_muted{false};
         bool m_solo{false};
+        double m_playbackRate{mymedia::engine::kDefaultPlaybackRate};
         double m_gain{AppConfig::kDefaultVolume};
         bool m_gainBoost{false};
         mymedia::engine::AudioTrackId m_audioTrack{mymedia::engine::kInvalidAudioTrackId};

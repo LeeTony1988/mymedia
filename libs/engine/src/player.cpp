@@ -258,6 +258,19 @@ base::Status Player::resume()
     return impl->m_session->resume();
 }
 
+base::Status Player::setPlaybackRate(double rate)
+{
+    const std::shared_ptr<Impl> impl{m_impl};
+    if (!impl->m_session)
+        return base::Status::Error(base::ErrorCode::InternalError, "Playback session unavailable");
+    return impl->m_session->setPlaybackRate(rate);
+}
+
+double Player::playbackRate() const noexcept
+{
+    return m_impl->m_session ? m_impl->m_session->playbackRate() : kDefaultPlaybackRate;
+}
+
 base::Status Player::seek(double targetSec, SeekMode mode)
 {
     const std::shared_ptr<Impl> impl{m_impl};
@@ -298,7 +311,8 @@ PlayerStats Player::stats() const
     if (!m_impl->m_session)
         return {};
     const PlaybackSessionStats stats{m_impl->m_session->stats()};
-    return {stats.decodedVideoFrames, stats.presentedVideoFrames, stats.droppedVideoFrames, stats.decodedAudioFrames, stats.masterClockSec, stats.streamEpoch};
+    return {stats.decodedVideoFrames, stats.presentedVideoFrames, stats.droppedVideoFrames, stats.decodedAudioFrames,
+            stats.masterClockSec, stats.streamEpoch, stats.playbackRate};
 }
 
 base::Status Player::status() const

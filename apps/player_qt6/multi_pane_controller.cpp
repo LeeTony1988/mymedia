@@ -41,6 +41,7 @@ constexpr int kCentiseconds{100};
 constexpr int kSecondsPerMinute{60};
 constexpr int kClockDigits{2};
 constexpr int kRatePrecision{1};
+constexpr int kPlaybackRatePrecision{2};
 constexpr double kMillisecondsPerSecond{1000.0};
 constexpr double kNeutralGain{1.0};
 constexpr double kGainBoostMultiplier{2.0};
@@ -175,6 +176,7 @@ MultiPaneController::MultiPaneController(AppConfigStore* store, I18nManager* i18
         connect(pane.m_object, &PaneObject::stateChanged, this, notify);
         connect(pane.m_object, &PaneObject::positionChanged, this, notify);
         connect(pane.m_object, &PaneObject::audioChanged, this, notify);
+        connect(pane.m_object, &PaneObject::playbackRateChanged, this, notify);
         connect(pane.m_object, &PaneObject::policyChanged, this, notify);
         connect(pane.m_object, &PaneObject::mediaChanged, this, notify);
     }
@@ -419,6 +421,17 @@ void MultiPaneController::finishAsyncOpen(int index, uint64_t requestId, const m
         pane.m_session = std::move(session);
     }
     pane.m_capabilities = capabilities;
+    if (capabilities.isLive)
+    {
+        pane.m_playbackRate = mymedia::engine::kDefaultPlaybackRate;
+        pane.m_object->setPlaybackRate(pane.m_playbackRate);
+    }
+    else
+    {
+        const mymedia::base::Status configured{pane.m_session->setPlaybackRate(pane.m_playbackRate)};
+        if (!configured.ok())
+            return fail(configured.message);
+    }
     // Reconcile controls that may have changed while the worker was opening.
     pane.m_session->setVisible(pane.m_visible && !m_windowSuspended && !m_deviceRecoveryPending);
     pane.m_session->setPriority(index == m_focusPane ? mymedia::engine::DecodePriority::High : mymedia::engine::DecodePriority::Normal);
@@ -1025,6 +1038,12 @@ QString MultiPaneController::osdMetricsSummary() const
     const auto rate{[](double value) { return QString::number(value, 'f', kRatePrecision); }};
     const auto codec{[](const std::string& name) { return name.empty() ? QStringLiteral("-") : QString::fromStdString(name); }};
     const qint64 ticks{qRound64(positionSec() * kCentiseconds)};
+    QString formattedSpeed{QString::number(pane.m_playbackRate, 'f', kPlaybackRatePrecision)};
+    while (formattedSpeed.endsWith(QLatin1Char('0')))
+        formattedSpeed.chop(1);
+    if (formattedSpeed.endsWith(QLatin1Char('.')))
+        formattedSpeed.chop(1);
+    formattedSpeed += QLatin1Char('x');
     const QString clock{QStringLiteral("%1:%2.%3")
             .arg(ticks / kCentiseconds / kSecondsPerMinute, kClockDigits, 10, QLatin1Char('0'))
             .arg(ticks / kCentiseconds % kSecondsPerMinute, kClockDigits, 10, QLatin1Char('0'))
@@ -1065,7 +1084,7 @@ QString MultiPaneController::osdMetricsSummary() const
                  .arg(stats.queuedPacketItems).arg(rate(stats.queuedPacketBytes / kBytesPerKiB)).arg(audioState)
                  .arg(qRound(effectiveGain(pane.m_gain, pane.m_gainBoost) * kPercent))
                  .arg(pane.m_gainBoost ? tr("On") : tr("Off"))
-          << tr("Clock: %1 | Epoch %2").arg(clock).arg(stats.streamEpoch);
+          << tr("Clock: %1 | Speed: %2 | Epoch %3").arg(clock, formattedSpeed).arg(stats.streamEpoch);
     return lines.join('\n');
 }
 
@@ -1292,6 +1311,10 @@ double MultiPaneController::durationSec() const
 {
     return focusedPaneObject()->durationSec();
 }
+double MultiPaneController::playbackRate() const
+{
+    return focusedPaneObject()->playbackRate();
+}
 bool MultiPaneController::muted() const
 {
     return focusedPaneObject()->muted();
@@ -1390,6 +1413,34 @@ void MultiPaneController::setFontFamily(const QString& value)
 PlaylistModel* MultiPaneController::playlistModel() const noexcept
 {
     return m_playlistModel;
+}
+void MultiPaneController::setFocusedPlaybackRate(double rate)
+{
+    setPlaybackRate(rate);
+}
+bool MultiPaneController::setPlaybackRate(double rate)
+{
+    return setPanePlaybackRate(m_focusPane, rate);
+}
+bool MultiPaneController::setPanePlaybackRate(int index, double rate)
+{
+    if (index < 0 || index >= kMaxMultiPanes || !mymedia::engine::isValidPlaybackRate(rate))
+        return false;
+    Pane& pane{m_panes[static_cast<std::size_t>(index)]};
+    if (pane.m_capabilities.isLive && !mymedia::engine::isNormalPlaybackRate(rate))
+        return false;
+    if (pane.m_session && !pane.m_session->setPlaybackRate(rate).ok())
+        return false;
+    pane.m_playbackRate = pane.m_capabilities.isLive ? mymedia::engine::kDefaultPlaybackRate : rate;
+    pane.m_object->setPlaybackRate(pane.m_playbackRate);
+    if (index == m_focusPane)
+        refreshOsd();
+    return true;
+}
+void MultiPaneController::setAllPanesPlaybackRate(double rate)
+{
+    for (int index{}; index < kMaxMultiPanes; ++index)
+        setPanePlaybackRate(index, rate);
 }
 void MultiPaneController::setFocusedMuted(bool value)
 {

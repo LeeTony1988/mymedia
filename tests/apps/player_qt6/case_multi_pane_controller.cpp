@@ -37,6 +37,7 @@ Q_IMPORT_QML_PLUGIN(MyMediaPlayerPlugin)
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include "app_config_store.h"
 #include "i18n_manager.h"
@@ -205,6 +206,93 @@ protected:
     QString m_videoPath{m_directory.filePath(QStringLiteral("sample.mp4"))};
     QString m_audioPath{m_directory.filePath(QStringLiteral("sample.wav"))};
 };
+
+constexpr double kLocalRate{1.5};
+
+TEST_F(MultiPaneControllerTest, PlaybackSpeedCtl01PaneIndependenceAndFocus)
+{
+    constexpr std::array<double, kQuad> kRates{kLocalRate, 0.5, 2.25, kDefaultPlaybackRate};
+    constexpr int kOrder[]{kSecond, kThird, kFirst};
+    MultiPaneController controller{};
+    controller.setLayoutCount(kQuad);
+    controller.setFocusPane(kFirst);
+    for (int index{kFirst}; index <= kThird; ++index)
+        ASSERT_TRUE(controller.setPanePlaybackRate(index, kRates[index]));
+    QSignalSpy changed{&controller, &MultiPaneController::focusedPaneChanged};
+    ASSERT_TRUE(changed.isValid());
+    for (int focus : kOrder)
+    {
+        changed.clear();
+        controller.setFocusPane(focus);
+        EXPECT_FALSE(changed.isEmpty());
+        EXPECT_EQ(controller.focusPane(), focus);
+        EXPECT_EQ(controller.playbackRate(), kRates[focus]);
+        EXPECT_EQ(controller.property("playbackRate").toDouble(), kRates[focus]);
+        for (int index{}; index < kQuad; ++index)
+            EXPECT_EQ(controller.pane(index)->playbackRate(), kRates[index]);
+    }
+}
+
+TEST_F(MultiPaneControllerTest, PlaybackSpeedCtl02BoundariesAndBatch)
+{
+    constexpr double kInvalidRates[]{0.0, -1.0, 100.0, std::numeric_limits<double>::quiet_NaN()};
+    MultiPaneController controller{};
+    controller.setLayoutCount(kQuad);
+    EXPECT_EQ(controller.minimumPlaybackRate(), kMinPlaybackRate);
+    EXPECT_EQ(controller.maximumPlaybackRate(), kMaxPlaybackRate);
+    EXPECT_EQ(controller.property("minimumPlaybackRate").toDouble(), kMinPlaybackRate);
+    EXPECT_EQ(controller.property("maximumPlaybackRate").toDouble(), kMaxPlaybackRate);
+    ASSERT_TRUE(controller.setPlaybackRate(kMaxPlaybackRate));
+    for (double invalid : kInvalidRates)
+    {
+        EXPECT_FALSE(controller.setPlaybackRate(invalid));
+        EXPECT_EQ(controller.playbackRate(), kMaxPlaybackRate);
+        EXPECT_EQ(controller.focusedPaneObject()->playbackRate(), kMaxPlaybackRate);
+    }
+    controller.setAllPanesPlaybackRate(kLocalRate);
+    EXPECT_TRUE(allPanes(controller, [](const PaneObject& pane) { return pane.playbackRate() == kLocalRate; }));
+}
+
+TEST_F(MultiPaneControllerTest, PlaybackSpeedCtl03LocalOsdAndLiveReset)
+{
+    ASSERT_NO_FATAL_FAILURE(generateShortMedia());
+#if MYMEDIA_HAS_PROTOCOL && defined(_WIN32)
+    namespace media = mymedia::tests::stage_c;
+    constexpr std::chrono::seconds kServerLifetime{12s};
+    mymedia::tests::HttpFlvLoopbackServer server{media::liveFlv(), kServerLifetime};
+    ASSERT_TRUE(server.start());
+#endif
+    I18nManager i18n{nullptr};
+    VideoItem view{};
+    MultiPaneController controller{nullptr, &i18n};
+    controller.attachPaneVideoItem(kFirst, &view);
+    ASSERT_TRUE(i18n.setLanguage("en"));
+    ASSERT_TRUE(controller.setPlaybackRate(kLocalRate));
+    ASSERT_TRUE(controller.openFile(m_videoPath));
+    ASSERT_TRUE(waitUntil([&] { return controller.playing(); })) << controller.errorMessage().toStdString();
+    controller.togglePlayPause();
+    ASSERT_TRUE(waitUntil([&] { return controller.paused(); }));
+    ASSERT_EQ(controller.playbackRate(), kLocalRate);
+    ASSERT_TRUE(controller.paneSessionStats(kFirst).has_value());
+    EXPECT_EQ(controller.paneSessionStats(kFirst)->playbackRate, kLocalRate);
+    controller.setOsdVisible(true);
+    EXPECT_TRUE(waitUntil([&] { return controller.osdSummary().contains(QStringLiteral("Speed: 1.5x")); }))
+        << controller.osdSummary().toStdString();
+    ASSERT_TRUE(i18n.setLanguage("zh"));
+    EXPECT_TRUE(waitUntil([&] { return controller.osdSummary().contains(QStringLiteral("\u500d\u901f\uff1a1.5x")); }))
+        << controller.osdSummary().toStdString();
+#if MYMEDIA_HAS_PROTOCOL && defined(_WIN32)
+    constexpr double kRejectedRate{2.0};
+    ASSERT_TRUE(controller.openFocused(QString::fromStdString(media::liveUrl(server.port()))));
+    ASSERT_TRUE(waitUntil([&] { return controller.playing() && controller.isLive(); }))
+        << controller.errorMessage().toStdString();
+    EXPECT_EQ(controller.playbackRate(), kDefaultPlaybackRate);
+    EXPECT_FALSE(controller.setPlaybackRate(kRejectedRate));
+    EXPECT_EQ(controller.pane(kFirst)->playbackRate(), kDefaultPlaybackRate);
+    ASSERT_TRUE(controller.paneSessionStats(kFirst).has_value());
+    EXPECT_EQ(controller.paneSessionStats(kFirst)->playbackRate, kDefaultPlaybackRate);
+#endif
+}
 
 TEST_F(MultiPaneControllerTest, TC_CTRL_01_VideoAndAudioLifecycleAndMetadata)
 {

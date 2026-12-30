@@ -29,6 +29,7 @@ struct AudioPcmChunk
     double endMediaPtsSec{kInvalidPts};
     StreamEpoch streamEpoch{kInvalidEpoch};
     bool fadeIn{false};
+    uint64_t audioGeneration{0};
 };
 
 struct AudioRouterStats
@@ -71,6 +72,7 @@ public:
     void retireTrackAsync(AudioTrackId id) noexcept;
     bool tryPushChunk(AudioTrackId id, const AudioPcmChunk& chunk) noexcept;
     void advanceMinStreamEpoch(AudioTrackId id, StreamEpoch minEpoch) noexcept;
+    void advanceMinAudioGeneration(AudioTrackId id, uint64_t minGeneration) noexcept;
     void setTrackPaused(AudioTrackId id, bool paused) noexcept;
     void setTrackGain(AudioTrackId id, float gain) noexcept;
     void setTrackMuted(AudioTrackId id, bool muted) noexcept;

@@ -20,6 +20,7 @@ struct PlayerStats
     uint64_t decodedAudioFrames{0};
     double masterClockSec{kInvalidPts};
     StreamEpoch epoch{kInvalidEpoch};
+    double playbackRate{kDefaultPlaybackRate};
 };
 
 class MYMEDIA_ENGINE_API Player
@@ -40,6 +41,8 @@ public:
     base::Status start();
     base::Status pause();
     base::Status resume();
+    base::Status setPlaybackRate(double rate);
+    double playbackRate() const noexcept;
     base::Status seek(double targetSec, SeekMode mode = SeekMode::Accurate);
     void stop();
 

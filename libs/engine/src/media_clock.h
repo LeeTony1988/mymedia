@@ -13,6 +13,8 @@ public:
     void resetForEpoch(StreamEpoch epoch, double initialPtsSec = kInvalidPts, bool paused = false);
     void setPts(double ptsSec, StreamEpoch epoch = kInitialEpoch);
     void setPaused(bool paused);
+    void setRate(double rate);
+    double rate() const;
     double getTimeSec() const;
     double getTimeSec(double steadyNowSec) const;
     StreamEpoch epoch() const;
@@ -30,6 +32,7 @@ private:
 
     mutable std::mutex m_mutex{};
     StreamEpoch m_epoch{kInitialEpoch};
+    double m_rate{kDefaultPlaybackRate};
     double m_pts{kInvalidPts};
     double m_pausedPts{kInvalidPts};
     double m_anchorSec{0.0};
@@ -47,6 +50,8 @@ struct SyncClockSet
 
     void resetForEpoch(StreamEpoch epoch, double externalPtsSec = kInvalidPts, bool paused = false);
     void setPaused(bool paused);
+    void setRate(double rate);
+    double rate() const;
     double masterTimeSec() const;
     double masterTimeSec(double steadyNowSec) const;
 };

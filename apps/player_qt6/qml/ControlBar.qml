@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import MyMedia.Player
 
@@ -9,7 +10,8 @@ FocusScope {
     required property bool fullscreen
     required property bool controlsVisible
     required property bool drawerOpen
-    readonly property bool interacting: hover.hovered || progress.pressed || volume.pressed || bar.activeFocus
+    readonly property bool speedPopupOpen: speedPopup.opened
+    readonly property bool interacting: hover.hovered || progress.pressed || volume.pressed || bar.activeFocus || bar.speedPopupOpen
     signal openRequested()
     signal playlistRequested()
     signal fullscreenRequested()
@@ -105,6 +107,7 @@ FocusScope {
     }
 
     Item {
+        id: controlsRow
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: progress.bottom
@@ -113,6 +116,7 @@ FocusScope {
         anchors.rightMargin: Theme.space3
 
         Row {
+            id: playbackTime
             objectName: "playbackTime"
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
@@ -149,7 +153,9 @@ FocusScope {
 
         RowLayout {
             objectName: "transportControls"
-            anchors.centerIn: parent
+            anchors.verticalCenter: parent.verticalCenter
+            x: Math.max(playbackTime.x + playbackTime.width + Theme.space2,
+                        Math.min((parent.width - width) / 2, playbackOptions.x - width - Theme.space2))
             spacing: Theme.space1
             BarButton {
                 objectName: "btnPlay"
@@ -184,6 +190,7 @@ FocusScope {
         }
 
         RowLayout {
+            id: playbackOptions
             objectName: "playbackOptions"
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
@@ -198,7 +205,9 @@ FocusScope {
             CinemaSlider {
                 id: volume
                 objectName: "volumeSlider"
-                Layout.preferredWidth: Theme.volumeWidth
+                // Reserve room for centered transport controls down to the minimum window width.
+                Layout.preferredWidth: Math.min(Theme.volumeWidth, Theme.controlHeight
+                                                + Math.max(0, bar.width - Theme.minimumWindowWidth) / 2)
                 from: bar.controller.minimumGain
                 to: bar.controller.maximumGain
                 stepSize: Theme.volumeStep
@@ -212,6 +221,24 @@ FocusScope {
                     restoreMode: Binding.RestoreNone
                 }
                 onMoved: bar.controller.volume = volume.value
+            }
+            BarButton {
+                id: speedButton
+                objectName: "btnPlaybackRate"
+                Layout.minimumWidth: Theme.speedButtonWidth
+                Layout.preferredWidth: Math.max(Theme.speedButtonWidth, speedButton.implicitWidth)
+                horizontalPadding: Theme.space2
+                font.family: Theme.fontMono
+                text: Theme.formatPlaybackRate(bar.controller.playbackRate)
+                tooltipText: qsTr("Playback speed")
+                enabled: !bar.controller.isLive
+                activeHighlight: Math.abs(bar.controller.playbackRate - Theme.defaultPlaybackRate) > Theme.playbackRateEpsilon
+                                 || speedPopup.opened
+                onClicked: speedPopup.opened ? speedPopup.close() : speedPopup.open()
+                onEnabledChanged: {
+                    if (!enabled && speedPopup.opened)
+                        speedPopup.close()
+                }
             }
             BarButton {
                 icon.source: Theme.iconUrl("loop")
@@ -250,6 +277,64 @@ FocusScope {
                 icon.source: Theme.iconUrl(bar.fullscreen ? "exit" : "fullscreen")
                 tooltipText: bar.fullscreen ? qsTr("Exit full screen") : qsTr("Full screen")
                 onClicked: bar.fullscreenRequested()
+            }
+        }
+    }
+
+    Popup {
+        id: speedPopup
+        objectName: "playbackRatePopup"
+        parent: bar
+        readonly property point anchorPos: Qt.point(controlsRow.x + playbackOptions.x + speedButton.x,
+                                                   controlsRow.y + playbackOptions.y + speedButton.y)
+        x: Math.max(Theme.space2, Math.min(anchorPos.x + (speedButton.width - width) / 2,
+                                         bar.width - width - Theme.space2))
+        y: anchorPos.y - height - Theme.space2
+        margins: Theme.space2
+        width: Theme.speedPopupWidth
+        implicitHeight: speedColumn.implicitHeight + topPadding + bottomPadding
+        padding: Theme.space1
+        modal: true
+        dim: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onOpened: {
+            const selected = Theme.playbackRates.findIndex(
+                r => Math.abs(bar.controller.playbackRate - r) <= Theme.playbackRateEpsilon)
+            const entry = speedRepeater.itemAt(Math.max(0, selected))
+            if (entry)
+                entry.forceActiveFocus(Qt.PopupFocusReason)
+        }
+        background: Rectangle {
+            color: Theme.menuOverlay
+            radius: Theme.radiusXl
+            border.width: Theme.hairline
+            border.color: Theme.lineHover
+        }
+        contentItem: ColumnLayout {
+            id: speedColumn
+            spacing: 0
+            Repeater {
+                id: speedRepeater
+                property int itemsReady: 0
+                onItemAdded: ++speedRepeater.itemsReady
+                onItemRemoved: --speedRepeater.itemsReady
+                model: Theme.playbackRates
+                delegate: CinemaMenuItem {
+                    id: speedOptionItem
+                    required property real modelData
+                    required property int index
+                    objectName: "speedOption_" + Theme.formatPlaybackRate(modelData)
+                    Layout.fillWidth: true
+                    text: Theme.formatPlaybackRate(modelData)
+                    activeState: Math.abs(bar.controller.playbackRate - modelData) <= Theme.playbackRateEpsilon
+                    nextEntry: speedRepeater.itemsReady >= speedRepeater.count && speedRepeater.count > 0
+                               ? speedRepeater.itemAt((index + 1) % speedRepeater.count) : speedOptionItem
+                    onTriggered: {
+                        bar.controller.setPlaybackRate(modelData)
+                        speedPopup.close()
+                    }
+                }
             }
         }
     }

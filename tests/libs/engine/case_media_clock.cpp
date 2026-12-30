@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cmath>
 #include <future>
+#include <limits>
 #include <thread>
 #include "media_clock.h"
 
@@ -30,6 +31,96 @@ constexpr StreamEpoch kLastEpoch{4000};
 constexpr double kEpochStrideSec{60.0};
 constexpr double kUpdateOffsetSec{30.0};
 constexpr double kStaleMarkerSec{-1.0};
+
+constexpr double kHalfRate{0.5};
+constexpr double kDoubleRate{2.0};
+constexpr double kStepSec{1.0};
+constexpr double kLongStepSec{2.0};
+constexpr double kTimeOrigin{0.0};
+constexpr double kSlopeToleranceSec{1e-6};
+// setRate and setPaused include real elapsed time since the last external sample.
+constexpr double kAnchorToleranceSec{0.001};
+
+TEST(MediaClockTest, PlaybackSpeedClk01LinearExtrapolation)
+{
+    constexpr double kRates[]{kHalfRate, kDefaultPlaybackRate, 1.5, kDoubleRate, 3.5};
+    for (double rate : kRates)
+    {
+        SCOPED_TRACE(rate);
+        MediaClock clock{};
+        clock.setRate(rate);
+        clock.setPts(kStartPtsSec);
+        const double initial{clock.getTimeSec(kTimeOrigin)};
+        EXPECT_NEAR(initial, kStartPtsSec, kAnchorToleranceSec);
+        EXPECT_NEAR(clock.getTimeSec(kLongStepSec), initial + kLongStepSec * rate, kSlopeToleranceSec);
+    }
+}
+
+TEST(MediaClockTest, PlaybackSpeedClk02RunningContinuity)
+{
+    constexpr double kSwitchPts{11.0};
+    constexpr double kSecondPts{13.0};
+    constexpr double kFinalPts{14.0};
+    MediaClock clock{};
+    clock.setPts(kStartPtsSec);
+    clock.getTimeSec(kTimeOrigin);
+    const double first{clock.getTimeSec(kStepSec)};
+    clock.setRate(kDoubleRate);
+    const double afterFirst{clock.getTimeSec(kStepSec)};
+    EXPECT_NEAR(first, kSwitchPts, kAnchorToleranceSec);
+    EXPECT_NEAR(afterFirst, first, kAnchorToleranceSec);
+    const double second{clock.getTimeSec(kLongStepSec)};
+    clock.setRate(kHalfRate);
+    const double afterSecond{clock.getTimeSec(kLongStepSec)};
+    EXPECT_NEAR(second, kSecondPts, kAnchorToleranceSec);
+    EXPECT_NEAR(afterSecond, second, kAnchorToleranceSec);
+    EXPECT_NEAR(clock.getTimeSec(kLongStepSec + kLongStepSec), kFinalPts, kAnchorToleranceSec);
+}
+
+TEST(MediaClockTest, PlaybackSpeedClk03PausedSwitchAndResume)
+{
+    MediaClock clock{};
+    clock.setPts(kStartPtsSec);
+    clock.getTimeSec(kTimeOrigin);
+    const double before{clock.getTimeSec(kStepSec)};
+    clock.setPaused(true);
+    const double frozen{clock.getTimeSec()};
+    EXPECT_NEAR(frozen, before, kAnchorToleranceSec);
+    clock.setRate(kDoubleRate);
+    EXPECT_EQ(clock.getTimeSec(kLongStepSec), frozen);
+    clock.setRate(kHalfRate);
+    constexpr double kResumeTime{kLongStepSec + kStepSec};
+    EXPECT_EQ(clock.getTimeSec(kResumeTime), frozen);
+    clock.setPaused(false);
+    const double resumed{clock.getTimeSec(kResumeTime)};
+    EXPECT_NEAR(resumed, frozen, kAnchorToleranceSec);
+    EXPECT_NEAR(clock.getTimeSec(kResumeTime + kLongStepSec), resumed + kLongStepSec * kHalfRate, kSlopeToleranceSec);
+}
+
+TEST(MediaClockTest, PlaybackSpeedClk04EpochAndValidation)
+{
+    constexpr double kRetainedRate{1.75};
+    constexpr double kInvalidRates[]{0.0, -1.0, 0.05, 16.1, std::numeric_limits<double>::quiet_NaN(),
+                                     std::numeric_limits<double>::infinity()};
+    SyncClockSet clocks{};
+    clocks.setRate(kRetainedRate);
+    clocks.resetForEpoch(kSeekEpoch, kSeekPtsSec, false);
+    EXPECT_EQ(clocks.rate(), kRetainedRate);
+    EXPECT_EQ(clocks.m_audioClock.rate(), kRetainedRate);
+    MediaClock& clock{clocks.m_externalClock};
+    EXPECT_EQ(clock.rate(), kRetainedRate);
+    const double initial{clock.getTimeSec(kTimeOrigin)};
+    EXPECT_NEAR(initial, kSeekPtsSec, kAnchorToleranceSec);
+    EXPECT_NEAR(clock.getTimeSec(kStepSec), initial + kStepSec * kRetainedRate, kSlopeToleranceSec);
+    for (double invalid : kInvalidRates)
+    {
+        clocks.setRate(invalid);
+        EXPECT_EQ(clock.rate(), kRetainedRate);
+        EXPECT_EQ(clocks.m_audioClock.rate(), kRetainedRate);
+    }
+    clock.reset();
+    EXPECT_EQ(clock.rate(), kDefaultPlaybackRate);
+}
 
 TEST(MediaClockTest, ExtrapolatesAndResets)
 {

@@ -51,6 +51,89 @@ AudioPcmChunk tone(int16_t level, bool fade = false)
     return chunk;
 }
 
+constexpr double kMediaClockToleranceSec{1e-6};
+
+void checkRateClock(double rate, bool explicitEnd)
+{
+    constexpr std::size_t kSamples{1024};
+    constexpr double kOutputLatencySec{0.020};
+    constexpr double kMediaStartSec{10.0};
+    constexpr double kDurationSec{static_cast<double>(kSamples) / kDefaultAudioSampleRate};
+    double reported{kInvalidPts};
+    StreamEpoch epoch{kInvalidEpoch};
+    AudioRouter router{};
+    const AudioTrackId id{router.registerTrack([&](double pts, StreamEpoch current) {
+        reported = pts;
+        epoch = current;
+    })};
+    ASSERT_NE(id, kInvalidAudioTrackId);
+    AudioPcmChunk chunk{tone(kLoud)};
+    chunk.frameCount = kSamples;
+    chunk.startMediaPtsSec = kMediaStartSec;
+    chunk.endMediaPtsSec = explicitEnd ? kMediaStartSec + rate * kDurationSec : kInvalidPts;
+    ASSERT_TRUE(router.tryPushChunk(id, chunk));
+    std::array<int16_t, kSamples * kChannels> output{};
+    router.renderBlockForTest(output.data(), kSamples, kOutputLatencySec);
+    const AudioClockSnapshot snapshot{router.readTrackClockSnapshot(id)};
+    const double expected{kMediaStartSec + (kDurationSec - kOutputLatencySec) * rate};
+    EXPECT_TRUE(snapshot.valid);
+    EXPECT_EQ(snapshot.streamEpoch, kInitialEpoch);
+    EXPECT_EQ(epoch, kInitialEpoch);
+    EXPECT_NEAR(snapshot.ptsSec, expected, kMediaClockToleranceSec);
+    EXPECT_NEAR(reported, expected, kMediaClockToleranceSec);
+}
+
+TEST(AudioRouterTest, PlaybackSpeedAr01MediaLatency)
+{
+    constexpr double kRates[]{2.0, 0.5};
+    for (double rate : kRates)
+        checkRateClock(rate, true);
+}
+
+TEST(AudioRouterTest, PlaybackSpeedAr02LegacyMissingEndPts)
+{
+    checkRateClock(kDefaultPlaybackRate, false);
+}
+
+TEST(AudioRouterTest, PlaybackSpeedAr03GenerationInvalidatesQueueClockAndEof)
+{
+    constexpr uint64_t kFirstGeneration{1};
+    constexpr uint64_t kNextGeneration{kFirstGeneration + 1};
+    constexpr std::size_t kQueuedCount{2};
+    AudioRouter router{};
+    const AudioTrackId id{router.registerTrack()};
+    ASSERT_NE(id, kInvalidAudioTrackId);
+    AudioPcmChunk chunk{tone(kLoud)};
+    chunk.audioGeneration = kFirstGeneration;
+    ASSERT_TRUE(router.tryPushChunk(id, chunk));
+    Block block{};
+    router.renderBlockForTest(block.data(), chunk.frameCount, kLatencySec);
+    ASSERT_TRUE(router.readTrackClockSnapshot(id).valid);
+    for (std::size_t index{}; index < kQueuedCount; ++index)
+        ASSERT_TRUE(router.tryPushChunk(id, chunk));
+    router.markTrackEof(id, kInitialEpoch);
+    ASSERT_EQ(router.queuedChunks(id), kQueuedCount);
+    router.advanceMinAudioGeneration(id, kNextGeneration);
+    EXPECT_EQ(router.queuedChunks(id), 0U);
+    EXPECT_FALSE(router.readTrackClockSnapshot(id).valid);
+    EXPECT_FALSE(router.isTrackEofDrained(id, kInitialEpoch));
+    EXPECT_FALSE(router.tryPushChunk(id, chunk));
+    chunk.audioGeneration = kNextGeneration;
+    chunk.samples.fill(kQuiet);
+    chunk.startMediaPtsSec += kStartPts;
+    chunk.endMediaPtsSec += kStartPts;
+    ASSERT_TRUE(router.tryPushChunk(id, chunk));
+    router.renderBlockForTest(block.data(), chunk.frameCount, kLatencySec);
+    EXPECT_EQ(block.front(), kQuiet);
+    EXPECT_EQ(router.queuedChunks(id), 0U);
+    const AudioClockSnapshot snapshot{router.readTrackClockSnapshot(id)};
+    EXPECT_TRUE(snapshot.valid);
+    EXPECT_NEAR(snapshot.ptsSec, chunk.endMediaPtsSec - kLatencySec, kMediaClockToleranceSec);
+    EXPECT_FALSE(router.isTrackEofDrained(id, kInitialEpoch));
+    router.markTrackEof(id, kInitialEpoch);
+    EXPECT_TRUE(router.isTrackEofDrained(id, kInitialEpoch));
+}
+
 TEST(AudioRouterTest, StartIsIdempotentAndRollsBackThrowingDevice)
 {
     struct Device final : IAudioDevice

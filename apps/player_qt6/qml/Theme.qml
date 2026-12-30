@@ -99,6 +99,8 @@ QtObject {
     readonly property int menuRowHeight: 32
     readonly property int playlistRowHeight: 40
     readonly property int playlistCache: 400
+    readonly property int speedButtonWidth: 48
+    readonly property int speedPopupWidth: 104
     readonly property int volumeWidth: 72
     readonly property int osdWidth: 380
     readonly property int osdHeight: 460
@@ -145,6 +147,10 @@ QtObject {
     readonly property list<real> spectrumLevels: [0.25, 0.55, 0.4, 0.65, 0.3, 0.5, 0.2, 0.45, 0.35]
     readonly property int spectrumDelayMs: 35
     readonly property int seekStepSec: 5
+    readonly property list<real> playbackRates: [0.5, 1.0, 1.5, 2.0]
+    readonly property real defaultPlaybackRate: 1.0
+    readonly property real playbackRateEpsilon: 0.0001
+    readonly property int playbackRatePrecision: 2
     readonly property real volumeStep: 0.05
     readonly property real lowVolume: 0.5
     readonly property int stopAtEnd: 0
@@ -159,6 +165,11 @@ QtObject {
 
     function playbackIcon(playing: bool): url {
         return theme.iconUrl(playing ? "pause" : "play")
+    }
+
+    function formatPlaybackRate(rate: real): string {
+        const value = isFinite(rate) && rate > 0 ? rate : theme.defaultPlaybackRate
+        return Number(value.toFixed(theme.playbackRatePrecision)).toString() + "x"
     }
 
     function formatTime(seconds: real): string {

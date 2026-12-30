@@ -247,6 +247,12 @@ public:
         EXPECT_LE(delay, kP99DelayMs);
     }
 
+    double maximumStallMs() const
+    {
+        std::lock_guard lock{m_state->m_mutex};
+        return m_state->m_maxStallMs;
+    }
+
     ~EventLoopStallWatchdog() { finish(); }
 
 private:
@@ -884,6 +890,150 @@ void checkPrimary(const QImage& image, VideoItem* view, bool red)
     EXPECT_LT(red ? color.blue() : color.red(), kMaxSecondary);
     EXPECT_LT(color.green(), kMaxSecondary);
     EXPECT_EQ(green, 0);
+}
+
+TEST_F(UiVisualInteractionTest, PlaybackSpeedUi01PopupCycleAndPlayback)
+{
+    constexpr std::array<double, kQuad> kRates{kHalf, 1.0, 1.5, 2.0};
+    constexpr std::array<int, kQuad> kSelection{kFourth, kFirst, kThird, kSecond};
+    const std::array<QString, kQuad> labels{"0.5x", "1x", "1.5x", "2x"};
+    ASSERT_NO_FATAL_FAILURE(generateClip(m_clip));
+    ASSERT_NO_FATAL_FAILURE(showMain(kSingle));
+    ASSERT_TRUE(m_controller->openPane(kFirst, m_clip));
+    ASSERT_TRUE(waitUntil([&] { return playing(kFirst) && m_controller->hasAudio(); }));
+    QQuickItem* const bar{item("controlBar")};
+    QQuickItem* const button{item("btnPlaybackRate")};
+    QObject* const popup{m_window->findChild<QObject*>("playbackRatePopup")};
+    ASSERT_NE(bar, nullptr);
+    ASSERT_NE(button, nullptr);
+    ASSERT_NE(popup, nullptr);
+    ASSERT_TRUE(button->isVisible());
+    ASSERT_TRUE(button->isEnabled());
+    EXPECT_EQ(button->property("text").toString(), QStringLiteral("1x"));
+    EXPECT_FALSE(popup->property("opened").toBool());
+    for (int index : kSelection)
+    {
+        SCOPED_TRACE(labels[index].toStdString());
+        m_watchdog.setPhase("speed_popup_open");
+        ASSERT_NO_FATAL_FAILURE(click("btnPlaybackRate"));
+        ASSERT_TRUE(waitUntil([&] { return popup->property("opened").toBool(); }));
+        EXPECT_TRUE(bar->property("interacting").toBool());
+        EXPECT_TRUE(bar->property("speedPopupOpen").toBool());
+        EXPECT_TRUE(m_window->property("popupActive").toBool());
+        std::array<QQuickItem*, kQuad> options{};
+        for (int i{}; i < kQuad; ++i)
+        {
+            options[i] = item("speedOption_" + labels[i]);
+            ASSERT_NE(options[i], nullptr);
+            EXPECT_TRUE(options[i]->isVisible());
+            EXPECT_TRUE(options[i]->isEnabled());
+            EXPECT_EQ(options[i]->property("text").toString(), labels[i]);
+        }
+        options.front()->forceActiveFocus(Qt::TabFocusReason);
+        for (int i{}; i < kQuad; ++i)
+        {
+            QQuickItem* const next{options[(i + 1) % kQuad]};
+            ASSERT_EQ(options[i]->property("nextEntry").value<QQuickItem*>(), next);
+            QTest::keyClick(m_window, Qt::Key_Down);
+            EXPECT_EQ(m_window->activeFocusItem(), next);
+        }
+        m_watchdog.setPhase("speed_popup_select");
+        ASSERT_NO_FATAL_FAILURE(clickMenuItem("speedOption_" + labels[index]));
+        ASSERT_TRUE(waitUntil([&] { return !popup->property("visible").toBool(); }));
+        EXPECT_FALSE(popup->property("opened").toBool());
+        EXPECT_FALSE(bar->property("speedPopupOpen").toBool());
+        EXPECT_FALSE(m_window->property("popupActive").toBool());
+        EXPECT_EQ(button->property("text").toString(), labels[index]);
+        EXPECT_EQ(m_controller->playbackRate(), kRates[index]);
+        const std::optional<PlaybackSessionStats> stats{m_controller->paneSessionStats(kFirst)};
+        ASSERT_TRUE(stats.has_value());
+        EXPECT_EQ(stats->playbackRate, kRates[index]);
+        const quint64 baseline{video(kFirst)->renderedFrames()};
+        m_watchdog.setPhase("speed_video_progress");
+        ASSERT_TRUE(waitUntil([&] {
+            return playing(kFirst) && video(kFirst)->renderedFrames() >= baseline + kFramesToVerify;
+        }));
+        std::cout << "[UI01] button=" << button->property("text").toString().toStdString()
+                  << " sessionRate=" << stats->playbackRate
+                  << " freshFrames=" << video(kFirst)->renderedFrames() - baseline << '\n';
+    }
+    m_watchdog.finish();
+    EXPECT_LT(m_watchdog.maximumStallMs(), kMaxStallMs);
+}
+
+TEST_F(UiVisualInteractionTest, PlaybackSpeedUi02MinimumGeometry)
+{
+    constexpr QSize kMinimum{640, 400};
+    ASSERT_NO_FATAL_FAILURE(showMain(kSingle));
+    ASSERT_EQ(m_window->minimumSize(), kMinimum);
+    m_window->resize(kMinimum);
+    ASSERT_TRUE(waitUntil([&] { return m_window->size() == kMinimum; }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    QQuickItem* const bar{item("controlBar")};
+    ASSERT_NE(bar, nullptr);
+    const QRectF barRect{bar->mapRectToScene(bar->boundingRect())};
+    const QRectF windowRect{m_window->contentItem()->boundingRect()};
+    const std::array<QString, kQuad> names{"playbackTime", "transportControls", "playbackOptions", "btnPlaybackRate"};
+    std::array<QRectF, kQuad> bounds{};
+    for (int i{}; i < kQuad; ++i)
+    {
+        QQuickItem* const target{item(names[i])};
+        ASSERT_NE(target, nullptr) << names[i].toStdString();
+        ASSERT_TRUE(target->isVisible());
+        bounds[i] = target->mapRectToScene(target->boundingRect());
+        EXPECT_FALSE(bounds[i].isEmpty());
+        EXPECT_TRUE(barRect.contains(bounds[i])) << names[i].toStdString();
+        EXPECT_TRUE(windowRect.contains(bounds[i]));
+        std::cout << "[UI02] " << names[i].toStdString() << " x=" << bounds[i].left() << ".." << bounds[i].right()
+                  << " bar=" << barRect.left() << ".." << barRect.right() << '\n';
+    }
+    EXPECT_LT(bounds[kFirst].right(), bounds[kSecond].left());
+    EXPECT_LT(bounds[kSecond].right(), bounds[kThird].left());
+    EXPECT_TRUE(bounds[kThird].contains(bounds[kFourth]));
+    ASSERT_NO_FATAL_FAILURE(click("btnPlaybackRate"));
+    QObject* const popup{m_window->findChild<QObject*>("playbackRatePopup")};
+    ASSERT_NE(popup, nullptr);
+    ASSERT_TRUE(waitUntil([&] { return popup->property("opened").toBool(); }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    QQuickItem* const background{popup->property("background").value<QQuickItem*>()};
+    ASSERT_NE(background, nullptr);
+    const QRectF rect{background->mapRectToScene(background->boundingRect())};
+    EXPECT_FALSE(rect.isEmpty());
+    EXPECT_TRUE(windowRect.contains(rect));
+    EXPECT_GE(rect.left(), barRect.left());
+    EXPECT_LE(rect.right(), barRect.right());
+    EXPECT_LT(rect.bottom(), bounds[kFourth].top());
+    std::cout << "[UI02] window=" << m_window->width() << 'x' << m_window->height()
+              << " popup x=" << rect.left() << ".." << rect.right() << " y=" << rect.top() << ".." << rect.bottom() << '\n';
+    QTest::keyClick(m_window, Qt::Key_Escape);
+    EXPECT_TRUE(waitUntil([&] { return !popup->property("visible").toBool(); }));
+}
+
+TEST_F(UiVisualInteractionTest, PlaybackSpeedUi03TranslationAndLiveDisable)
+{
+#if MYMEDIA_TEST_PROTOCOL
+    namespace media = mymedia::tests::stage_c;
+    constexpr Milliseconds kLifetime{30s};
+    mymedia::tests::HttpFlvLoopbackServer server{media::liveFlv(), kLifetime};
+    ASSERT_TRUE(server.start());
+#endif
+    ASSERT_NO_FATAL_FAILURE(showMain(kSingle));
+    QQuickItem* const button{item("btnPlaybackRate")};
+    ASSERT_NE(button, nullptr);
+    ASSERT_TRUE(button->isEnabled());
+    ASSERT_TRUE(m_i18n->setLanguage("en"));
+    EXPECT_EQ(button->property("tooltipText").toString(), QStringLiteral("Playback speed"));
+    ASSERT_TRUE(m_i18n->setLanguage("zh"));
+    EXPECT_EQ(button->property("tooltipText").toString(), QStringLiteral("\u64ad\u653e\u500d\u901f"));
+#if MYMEDIA_TEST_PROTOCOL
+    constexpr double kInitialRate{1.5};
+    ASSERT_TRUE(m_controller->setPlaybackRate(kInitialRate));
+    ASSERT_TRUE(m_controller->openFocused(QString::fromStdString(media::liveUrl(server.port()))));
+    ASSERT_TRUE(waitUntil([&] { return m_controller->isLive() && playing(kFirst); }))
+        << m_controller->errorMessage().toStdString();
+    EXPECT_FALSE(button->isEnabled());
+    EXPECT_EQ(button->property("text").toString(), QStringLiteral("1x"));
+#endif
 }
 
 TEST_F(UiVisualInteractionTest, RealMainQmlPlaybackControlsAndPausedSeekVisualCheck)

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
 find_package(GTest CONFIG REQUIRED)
-find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample)
+find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample avfilter)
 find_package(SDL2 2.0.18 CONFIG REQUIRED)
 if(MYMEDIA_BUILD_QT6_PLAYER)
     find_package(Qt6 6.9 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickDialogs2 QuickLayouts ShaderTools Svg Test)
@@ -13,6 +13,7 @@ add_library(mymedia_tests_whitebox OBJECT
     libs/engine/case_thread_manager.cpp
     libs/engine/case_demux_elastic_group.cpp
     libs/engine/case_media_clock.cpp
+    libs/engine/case_audio_time_stretcher.cpp
     libs/engine/case_demux_decode.cpp
     libs/engine/case_decode_scheduler.cpp
     libs/engine/case_resource_monitor.cpp
@@ -23,6 +24,7 @@ target_link_libraries(mymedia_tests_whitebox PRIVATE
     mymedia::engine
     FFMPEG::avformat
     FFMPEG::avcodec
+    FFMPEG::avfilter
     FFMPEG::avutil
     FFMPEG::swscale
     FFMPEG::swresample
@@ -53,6 +55,7 @@ set(_public_test_sources
     libs/engine/case_video_converter.cpp
     libs/engine/case_epoch_fence.cpp
     integration/case_multistream_headless.cpp
+    integration/case_playback_speed.cpp
     integration/case_player.cpp
     integration/case_player_control.cpp)
 list(APPEND _public_test_sources ${_stage_c_sources})
@@ -107,6 +110,7 @@ set(_test_sources_with_definitions
     libs/engine/case_resource_monitor.cpp
     libs/engine/case_epoch_fence.cpp
     integration/case_multistream_headless.cpp
+    integration/case_playback_speed.cpp
     integration/case_player.cpp
     integration/case_player_control.cpp)
 list(APPEND _test_sources_with_definitions ${_stage_c_sources})
@@ -200,7 +204,8 @@ set_tests_properties(mymedia_tests PROPERTIES
     LABELS "fast"
     ENVIRONMENT "${_test_environment}"
     ENVIRONMENT_MODIFICATION "${_test_env_mods}"
-    TIMEOUT 240
+    # This single process also plays six complete clips at real device speed.
+    TIMEOUT 360
 )
 
 option(MYMEDIA_BUILD_QT6_UI_VISUAL_TESTS "Build the real Qt Quick visual UI interaction and stall tests" ON)
@@ -233,6 +238,9 @@ if(MYMEDIA_BUILD_QT6_PLAYER AND MYMEDIA_BUILD_QT6_UI_VISUAL_TESTS AND WIN32)
             ENVIRONMENT "QT_QPA_PLATFORM=windows;QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${_qt6_qml_import_path};SDL_AUDIODRIVER=dummy")
     endfunction()
     mymedia_add_qt6_ui_test(playback_and_paused_seek RealMainQmlPlaybackControlsAndPausedSeekVisualCheck)
+    mymedia_add_qt6_ui_test(playback_speed_popup PlaybackSpeedUi01PopupCycleAndPlayback)
+    mymedia_add_qt6_ui_test(playback_speed_geometry PlaybackSpeedUi02MinimumGeometry)
+    mymedia_add_qt6_ui_test(playback_speed_translation PlaybackSpeedUi03TranslationAndLiveDisable)
     mymedia_add_qt6_ui_test(grid_zoom_and_close_stress RealMainQmlGridSwitchingZoomAndRapidCloseStressNoStall)
     mymedia_add_qt6_ui_test(minimize_and_restore RealMainQmlMinimizeAndRestoreVisualAndAudioContinuity)
     if(MYMEDIA_BUILD_PROTOCOL)

@@ -155,6 +155,10 @@
 <context>
     <name>ControlBar</name>
     <message>
+        <source>Playback speed</source>
+        <translation>播放倍速</translation>
+    </message>
+    <message>
         <source>Playback position</source>
         <translation>播放进度</translation>
     </message>
@@ -363,8 +367,8 @@
         <translation>关</translation>
     </message>
     <message>
-        <source>Clock: %1 | Epoch %2</source>
-        <translation>时钟：%1 | 代次 %2</translation>
+        <source>Clock: %1 | Speed: %2 | Epoch %3</source>
+        <translation>时钟：%1 | 倍速：%2 | 代次 %3</translation>
     </message>
 </context>
 <context>
