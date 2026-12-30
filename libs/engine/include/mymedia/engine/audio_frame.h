@@ -14,6 +14,7 @@ struct AudioFrame
     double ptsSec{kInvalidPts};
     StreamEpoch epoch{kInitialEpoch};
     std::vector<uint8_t> pcmData{};
+    double playbackRate{kDefaultPlaybackRate};
 
     bool valid() const
     {

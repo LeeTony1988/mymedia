@@ -73,12 +73,33 @@ void MediaClock::setPaused(bool paused)
     m_paused = paused;
 }
 
+void MediaClock::setRate(double rate)
+{
+    if (!isValidPlaybackRate(rate))
+        return;
+    std::lock_guard lock{m_mutex};
+    if (std::abs(m_rate - rate) <= kPlaybackRateEpsilon)
+        return;
+    if (!m_paused && isValidPts(m_pts))
+    {
+        const double nowSec{currentInternalNowSecLocked()};
+        m_pts = runningTimeSecLocked(nowSec);
+        m_anchorSec = nowSec;
+    }
+    m_rate = rate;
+}
+
+double MediaClock::rate() const
+{
+    std::lock_guard lock{m_mutex};
+    return m_rate;
+}
+
 double MediaClock::runningTimeSecLocked(double nowSec) const
 {
     if (!isValidPts(m_pts))
         return kInvalidPts;
-    // TODO(M2+): playback speed scaling
-    return m_pts + (nowSec - m_anchorSec);
+    return m_pts + (nowSec - m_anchorSec) * m_rate;
 }
 
 double MediaClock::getTimeSec() const
@@ -117,6 +138,7 @@ bool MediaClock::isValid() const
 void MediaClock::reset()
 {
     std::lock_guard lock{m_mutex};
+    m_rate = kDefaultPlaybackRate;
     m_pts = kInvalidPts;
     m_pausedPts = kInvalidPts;
     m_anchorSec = 0.0;
@@ -134,6 +156,17 @@ void SyncClockSet::setPaused(bool paused)
 {
     m_audioClock.setPaused(paused);
     m_externalClock.setPaused(paused);
+}
+
+void SyncClockSet::setRate(double rate)
+{
+    m_audioClock.setRate(rate);
+    m_externalClock.setRate(rate);
+}
+
+double SyncClockSet::rate() const
+{
+    return m_externalClock.rate();
 }
 
 double SyncClockSet::masterTimeSec() const

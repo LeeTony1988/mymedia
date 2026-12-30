@@ -1,11 +1,12 @@
 find_package(Threads REQUIRED)
-find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample)
+find_package(FFMPEG REQUIRED COMPONENTS avformat avcodec avutil swscale swresample avfilter)
 
 add_library(mymedia_engine_internal STATIC
     src/media_clock.cpp
     src/demuxer.cpp
     src/video_decoder.cpp
     src/audio_decoder.cpp
+    src/audio_time_stretcher.cpp
     src/codec.cpp
     src/resource_monitor.cpp
     src/decode_scheduler.cpp
@@ -30,7 +31,8 @@ target_link_libraries(mymedia_engine_internal PUBLIC
     FFMPEG::avformat
     FFMPEG::avcodec
     FFMPEG::avutil
-    FFMPEG::swresample)
+    FFMPEG::swresample
+    FFMPEG::avfilter)
 if(WIN32)
     target_link_libraries(mymedia_engine_internal PUBLIC psapi)
     target_link_libraries(mymedia_engine_internal PRIVATE d3d11 dxgi)

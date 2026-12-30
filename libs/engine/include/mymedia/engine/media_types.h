@@ -23,6 +23,21 @@ inline constexpr int kS16BytesPerSample{2};
 // frames are available, while the last remaining frame is still presented.
 inline constexpr double kVideoDropLateThresholdSec{0.25};
 
+inline constexpr double kDefaultPlaybackRate{1.0};
+inline constexpr double kMinPlaybackRate{0.1};
+inline constexpr double kMaxPlaybackRate{16.0};
+inline constexpr double kPlaybackRateEpsilon{1e-4};
+
+inline bool isValidPlaybackRate(double rate) noexcept
+{
+    return std::isfinite(rate) && rate >= kMinPlaybackRate && rate <= kMaxPlaybackRate;
+}
+
+inline bool isNormalPlaybackRate(double rate) noexcept
+{
+    return std::abs(rate - kDefaultPlaybackRate) <= kPlaybackRateEpsilon;
+}
+
 inline bool isValidPts(double pts)
 {
     return std::isfinite(pts);

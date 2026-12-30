@@ -7,7 +7,11 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
+#include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
@@ -16,6 +20,14 @@ namespace mymedia::engine
 {
 using base::ErrorCode;
 using base::Status;
+
+struct AVFilterGraphDeleter
+{
+    void operator()(AVFilterGraph* graph) const noexcept
+    {
+        avfilter_graph_free(&graph);
+    }
+};
 
 struct AVFormatContextDeleter
 {
@@ -65,6 +77,7 @@ struct AVBufferRefDeleter
     }
 };
 
+using AVFilterGraphPtr = std::unique_ptr<AVFilterGraph, AVFilterGraphDeleter>;
 using AVFormatContextPtr = std::unique_ptr<AVFormatContext, AVFormatContextDeleter>;
 using AVCodecContextPtr = std::unique_ptr<AVCodecContext, AVCodecContextDeleter>;
 using AVPacketPtr = std::unique_ptr<AVPacket, AVPacketDeleter>;
