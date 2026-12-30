@@ -17,7 +17,11 @@ public:
 
     bool initialize();
     void shutdown() noexcept;
+    bool rebuild();
     bool isValid() const noexcept;
+    std::int32_t deviceRemovedReason() const noexcept;
+    void dumpDebugMessages(const char* point) const noexcept;
+    std::uint64_t generation() const noexcept;
     uint64_t adapterLuid() const noexcept;
     void* nativeDevice() const noexcept;
     void* nativeContext() const noexcept;

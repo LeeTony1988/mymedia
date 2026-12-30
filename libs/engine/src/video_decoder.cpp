@@ -11,7 +11,10 @@ extern "C" {
 }
 
 #if defined(_WIN32)
-#include <d3d11.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
+#include <array>
+#include <cstdio>
 #include <wrl/client.h>
 #endif
 
@@ -22,31 +25,159 @@ namespace
 #if defined(_WIN32)
 constexpr UINT kSingleSlice{1U};
 constexpr UINT kSingleMip{1U};
-#endif
+constexpr UINT kSingleSample{1U};
+constexpr DWORD kNoWaitMs{};
+constexpr DWORD kMaxWriteWaitMs{8U};
+// A lease excludes the producer until all readers have released the slot.
+// Use a single key so a dropped, never-opened frame needs no consumer handshake.
+constexpr UINT64 kAvailableKey{};
+std::atomic<uint64_t> nextSurfaceId{1U};
+
+struct SharedSurface
+{
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_texture{};
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> m_mutex{};
+    HANDLE m_handle{};
+    const uint64_t m_id{nextSurfaceId.fetch_add(1U, std::memory_order_relaxed)};
+
+    ~SharedSurface()
+    {
+        if (m_handle)
+            CloseHandle(m_handle);
+    }
+
+    HRESULT create(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& source)
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = source.Width;
+        desc.Height = source.Height;
+        desc.Format = source.Format;
+        desc.ArraySize = kSingleSlice;
+        desc.MipLevels = kSingleMip;
+        desc.SampleDesc.Count = kSingleSample;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        HRESULT result{device->CreateTexture2D(&desc, nullptr, &m_texture)};
+        Microsoft::WRL::ComPtr<IDXGIResource1> resource{};
+        if (SUCCEEDED(result))
+            result = m_texture.As(&m_mutex);
+        if (SUCCEEDED(result))
+            result = m_texture.As(&resource);
+        if (SUCCEEDED(result))
+            result = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                nullptr, &m_handle);
+        return result;
+    }
+};
 
 struct NativeFrameLease
 {
-    AVFramePtr m_frame{};
+    std::shared_ptr<SharedSurface> m_surface{};
     HwDeviceContextPtr m_device{};
     ~NativeFrameLease()
     {
-        m_frame.reset();
+        m_surface.reset();
         if (m_device)
             m_device->releaseFrameLease();
     }
 };
-}
+#endif
+} // namespace
+
+#if defined(_WIN32)
+class SharedOutputPool
+{
+public:
+    HRESULT publish(const HwDeviceContextPtr& owner, ID3D11Texture2D* dpb, UINT slice,
+        const D3D11_TEXTURE2D_DESC& desc, GpuVideoFrame& gpu)
+    {
+        if (m_format != desc.Format || m_width != desc.Width || m_height != desc.Height)
+        {
+            m_slots = {};
+            m_format = desc.Format;
+            m_width = desc.Width;
+            m_height = desc.Height;
+        }
+        using Microsoft::WRL::ComPtr;
+        ComPtr<ID3D11Device> device{};
+        dpb->GetDevice(&device);
+        ComPtr<ID3D11DeviceContext> context{};
+        device->GetImmediateContext(&context);
+        std::shared_ptr<SharedSurface>* pending{};
+        for (std::shared_ptr<SharedSurface>& slot : m_slots)
+        {
+            if (!slot)
+            {
+                auto surface{std::make_shared<SharedSurface>()};
+                const HRESULT result{surface->create(device.Get(), desc)};
+                if (FAILED(result))
+                    return result;
+                slot = std::move(surface);
+            }
+            // The pool is single-writer. Only completed leases leave a sole owner.
+            if (slot.use_count() != 1)
+                continue;
+            const HRESULT acquire{slot->m_mutex->AcquireSync(kAvailableKey, kNoWaitMs)};
+            if (acquire == WAIT_TIMEOUT)
+            {
+                if (!pending)
+                    pending = &slot;
+                continue;
+            }
+            if (acquire != S_OK)
+                return acquire;
+            return copy(owner, context.Get(), slot, dpb, slice, gpu);
+        }
+        if (!pending)
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        const HRESULT acquire{(*pending)->m_mutex->AcquireSync(kAvailableKey, kMaxWriteWaitMs)};
+        return acquire == S_OK ? copy(owner, context.Get(), *pending, dpb, slice, gpu) : acquire;
+    }
+
+private:
+    static HRESULT copy(const HwDeviceContextPtr& owner, ID3D11DeviceContext* context,
+        const std::shared_ptr<SharedSurface>& slot, ID3D11Texture2D* dpb, UINT slice, GpuVideoFrame& gpu)
+    {
+        context->CopySubresourceRegion(slot->m_texture.Get(), 0, 0, 0, 0, dpb, slice, nullptr);
+        const HRESULT result{slot->m_mutex->ReleaseSync(kAvailableKey)};
+        if (result != S_OK)
+            return result;
+        auto lease{std::make_shared<NativeFrameLease>()};
+        lease->m_device = owner;
+        lease->m_surface = slot;
+        owner->retainFrameLease();
+        gpu.nativeTexture = slot->m_texture.Get();
+        gpu.sharedHandle = slot->m_handle;
+        gpu.surfaceId = slot->m_id;
+        gpu.mutexKey = kAvailableKey;
+        gpu.frameLease = std::move(lease);
+        return S_OK;
+    }
+
+    UINT m_width{};
+    UINT m_height{};
+    DXGI_FORMAT m_format{DXGI_FORMAT_UNKNOWN};
+    std::array<std::shared_ptr<SharedSurface>, kSharedOutputPoolSize> m_slots{};
+};
+#endif
 
 void VideoDecoder::flush()
 {
+    const HwDeviceContextPtr device{m_hwDevice};
+    HwDeviceContext::DeviceLock lock{device.get()};
     m_codec.flush();
 }
 
 void VideoDecoder::close()
 {
-    m_codec = {};
-    m_hwFrames.reset();
-    m_hwDevice.reset();
+    const HwDeviceContextPtr device{std::move(m_hwDevice)};
+    {
+        HwDeviceContext::DeviceLock lock{device.get()};
+        m_codec = {};
+        m_hwFrames.reset();
+        m_outputs.reset();
+    }
     m_frameDuration = 0;
     m_telemetry.state = HwDecodeState::SwOnly;
     m_telemetry.actualMode = GpuInteropMode::CpuOnly;
@@ -67,6 +198,7 @@ Status VideoDecoder::open(CodecInput input, double fps, int threadCount, HwDevic
     m_telemetry.actualMode = GpuInteropMode::CpuOnly;
     if (preference != HwDecodePreference::Disabled && hwDevice)
     {
+        HwDeviceContext::DeviceLock lock{hwDevice.get()};
         m_hwDevice = hwDevice;
         Status deviceStatus{};
         AVBufferRefPtr device{m_hwDevice->createDevice(adapterLuid, deviceStatus)};
@@ -93,6 +225,7 @@ Status VideoDecoder::open(CodecInput input, double fps, int threadCount, HwDevic
             m_telemetry.fallbackReason = deviceStatus.message;
         m_codec = {};
         m_hwFrames.reset();
+        m_outputs.reset();
         m_telemetry.hwFallbackCount = 1U;
         m_telemetry.state = HwDecodeState::SwFallbackActive;
         m_hwDevice.reset();
@@ -118,9 +251,13 @@ Status VideoDecoder::reopenSoftware(CodecInput input, int threadCount)
     // and decoded frame counters belong to the stream, not its thread budget.
     if (hardwareActive())
         return Status::Error(ErrorCode::InvalidArgument, "Expected a software decoder");
-    m_codec = {};
-    m_hwFrames.reset();
-    m_hwDevice.reset();
+    const HwDeviceContextPtr device{std::move(m_hwDevice)};
+    {
+        HwDeviceContext::DeviceLock lock{device.get()};
+        m_codec = {};
+        m_hwFrames.reset();
+        m_outputs.reset();
+    }
     m_interop = GpuInteropMode::CpuOnly;
     return m_codec.open(input, threadCount);
 }
@@ -153,6 +290,7 @@ AVPixelFormat VideoDecoder::getHardwareFormat(AVCodecContext* context, const AVP
                 av_buffer_unref(&context->hw_frames_ctx);
                 av_buffer_unref(&context->hw_device_ctx);
                 decoder->m_hwFrames.reset();
+                decoder->m_outputs.reset();
                 decoder->m_hwDevice.reset();
                 decoder->m_telemetry.state = HwDecodeState::SwFallbackActive;
                 decoder->m_telemetry.actualMode = GpuInteropMode::CpuOnly;
@@ -170,18 +308,31 @@ AVPixelFormat VideoDecoder::getHardwareFormat(AVCodecContext* context, const AVP
 Status VideoDecoder::configureHardwareFrames(AVCodecContext* context)
 {
 #if defined(_WIN32)
+    HwDeviceContext::DeviceLock lock{m_hwDevice.get()};
+    if (!context || !context->hw_device_ctx || !m_hwDevice || m_hwDevice->isDeviceRemoved())
+        return Status::Error(ErrorCode::OpenFailed, "D3D11 device removed");
     AVBufferRef* frames{};
     const int parameters{avcodec_get_hw_frames_parameters(context, context->hw_device_ctx, AV_PIX_FMT_D3D11, &frames)};
     if (parameters < 0 || !frames)
         return ffError(ErrorCode::OpenFailed, parameters);
     AVBufferRefPtr framePool{frames};
     AVHWFramesContext* framesContext{reinterpret_cast<AVHWFramesContext*>(frames->data)};
-    if (m_hwDevice->isDeviceRemoved())
-        return Status::Error(ErrorCode::OpenFailed, "D3D11 device removed");
+    m_telemetry.requestedPoolSize = computeHwSurfacePoolSize();
+    framesContext->initial_pool_size = std::max(static_cast<int>(m_telemetry.requestedPoolSize),
+                                                framesContext->initial_pool_size);
+    const AVHWFramesContext* existing{m_hwFrames ? reinterpret_cast<const AVHWFramesContext*>(m_hwFrames->data) : nullptr};
+    if (existing && existing->device_ref && existing->device_ref->data == context->hw_device_ctx->data
+        && existing->format == framesContext->format && existing->sw_format == framesContext->sw_format
+        && existing->width == framesContext->width && existing->height == framesContext->height
+        && existing->initial_pool_size >= framesContext->initial_pool_size)
+    {
+        const int result{av_buffer_replace(&context->hw_frames_ctx, m_hwFrames.get())};
+        return result < 0 ? ffError(ErrorCode::InternalError, result) : Status::Ok();
+    }
     if (framesContext->hwctx)
     {
         AVD3D11VAFramesContext* d3dFrames{static_cast<AVD3D11VAFramesContext*>(framesContext->hwctx)};
-        d3dFrames->BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+        d3dFrames->BindFlags = D3D11_BIND_DECODER;
     }
     const AVPixelFormat softwareFormat{framesContext->sw_format};
     if (softwareFormat == AV_PIX_FMT_P010 && !m_enableZeroCopyP010)
@@ -198,42 +349,17 @@ Status VideoDecoder::configureHardwareFrames(AVCodecContext* context)
     {
         return Status::Error(ErrorCode::OpenFailed, "D3D11 decoder texture sampling is unavailable");
     }
-    m_telemetry.requestedPoolSize = computeHwSurfacePoolSize();
-    framesContext->initial_pool_size = std::max(static_cast<int>(m_telemetry.requestedPoolSize),
-                                                framesContext->initial_pool_size);
     const int result{av_hwframe_ctx_init(frames)};
     if (result < 0)
     {
         return ffError(ErrorCode::OpenFailed, result);
     }
     if (m_interop == GpuInteropMode::ZeroCopyD3D11)
-    {
-        // Decoder arrays may expose only single-slice plane views. Verify
-        // the minimum usable view before committing to hardware output.
-        const auto* d3dFrames{static_cast<const AVD3D11VAFramesContext*>(framesContext->hwctx)};
-        const bool p010{dxgiFormat == DXGI_FORMAT_P010};
-        const DXGI_FORMAT formats[]{p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM,
-            p010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM};
-        for (const DXGI_FORMAT format : formats)
-        {
-            D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
-            desc.Format = format;
-            desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-            desc.Texture2DArray.MipLevels = kSingleMip;
-            desc.Texture2DArray.ArraySize = kSingleSlice;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view{};
-            if (!d3dFrames || !d3dFrames->texture || FAILED(d3dDevice->device->CreateShaderResourceView(
-                    d3dFrames->texture, &desc, view.GetAddressOf())))
-            {
-                return Status::Error(ErrorCode::OpenFailed, "D3D11 decoder plane view unavailable");
-            }
-        }
-    }
+        m_outputs = std::make_shared<SharedOutputPool>();
     m_telemetry.configuredPoolSize = static_cast<uint32_t>(framesContext->initial_pool_size);
     m_hwFrames = std::move(framePool);
-    av_buffer_unref(&context->hw_frames_ctx);
-    context->hw_frames_ctx = av_buffer_ref(frames);
-    return context->hw_frames_ctx ? Status::Ok() : Status::Error(ErrorCode::InternalError, "Hardware frames reference failed");
+    const int attached{av_buffer_replace(&context->hw_frames_ctx, frames)};
+    return attached < 0 ? ffError(ErrorCode::InternalError, attached) : Status::Ok();
 #else
     (void)context;
     return Status::Error(ErrorCode::OpenFailed, "D3D11VA is unavailable on this platform");
@@ -291,41 +417,44 @@ Status VideoDecoder::decodePacket(const AVPacket* packet, VideoFrame& out)
 Status VideoDecoder::publishNativeFrame(AVFramePtr frame, double pts, double duration, VideoFrame& out)
 {
 #if defined(_WIN32)
+    HwDeviceContext::DeviceLock lock{m_hwDevice.get()};
     ID3D11Texture2D* texture{reinterpret_cast<ID3D11Texture2D*>(frame->data[0])};
     const uintptr_t slice{reinterpret_cast<uintptr_t>(frame->data[1])};
     D3D11_TEXTURE2D_DESC desc{};
     if (texture)
         texture->GetDesc(&desc);
     const bool p010{desc.Format == DXGI_FORMAT_P010};
-    if (!m_hwDevice || !texture || !(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)
+    if (!m_hwDevice || !texture || !m_outputs || desc.MipLevels != kSingleMip
         || (desc.Format != DXGI_FORMAT_NV12 && !(p010 && m_enableZeroCopyP010))
         || slice >= desc.ArraySize || frame->width <= 0 || frame->height <= 0
         || static_cast<UINT>(frame->width) > desc.Width || static_cast<UINT>(frame->height) > desc.Height)
         return requestSoftwareFallback(m_hwDevice && m_hwDevice->isDeviceRemoved());
 
-    auto lease{std::make_shared<NativeFrameLease>()};
-    lease->m_frame = std::move(frame);
-    lease->m_device = m_hwDevice;
-    lease->m_device->retainFrameLease();
-    out.width = lease->m_frame->width;
-    out.height = lease->m_frame->height;
+    out.width = frame->width;
+    out.height = frame->height;
     out.ptsSec = pts;
     out.durationSec = duration;
     out.format = p010 ? PixelFormat::Other : PixelFormat::Nv12;
     out.nativeFormat = AV_PIX_FMT_D3D11;
-    copyVideoColorMetadata(lease->m_frame, out);
+    copyVideoColorMetadata(frame, out);
     GpuVideoFrame& gpu{out.gpuFrame};
     gpu.width = out.width;
     gpu.height = out.height;
     gpu.codedWidth = static_cast<int>(desc.Width);
     gpu.codedHeight = static_cast<int>(desc.Height);
-    gpu.arraySlice = static_cast<uint32_t>(slice);
-    gpu.arraySize = desc.ArraySize;
+    gpu.arraySize = kSingleSlice;
     gpu.format = out.format;
     gpu.nativeFormat = p010 ? NativePixelFormat::P010 : NativePixelFormat::Nv12;
     gpu.adapterLuid = m_hwDevice->deviceLuid();
-    gpu.nativeTexture = texture;
-    gpu.frameLease = std::move(lease);
+    const HRESULT copied{m_outputs->publish(m_hwDevice, texture, static_cast<UINT>(slice), desc, gpu)};
+    frame.reset();
+    const bool removed{m_hwDevice->isDeviceRemoved()};
+    if (copied != S_OK || removed)
+    {
+        std::fprintf(stderr, "D3D11 shared output failed hr=0x%08lx\n", static_cast<unsigned long>(copied));
+        out = {};
+        return requestSoftwareFallback(removed);
+    }
     gpu.ptsSec = pts;
     gpu.durationSec = duration;
     gpu.kind = GpuFrameKind::NativeD3D11Texture;
@@ -358,13 +487,14 @@ Status VideoDecoder::receiveNative(VideoFrame& out)
         HwDeviceContext::DeviceLock lock{device.get()};
         ret = avcodec_receive_frame(ctx, frame.get());
     }
+    // No picture was produced. The next send checks the device before submission.
+    if (ret == AVERROR(EAGAIN))
+        return Status::Ok();
     if (device && device->isDeviceRemoved())
     {
         frame.reset();
         return requestSoftwareFallback(true);
     }
-    if (ret == AVERROR(EAGAIN))
-        return Status::Ok();
     if (ret < 0)
         return ffError(ret == AVERROR_EOF ? ErrorCode::EndOfFile : ErrorCode::DecodeFailed, ret);
     const double pts{seconds(frame->best_effort_timestamp, ctx->pkt_timebase)};
@@ -428,6 +558,7 @@ HwDecodeTelemetry VideoDecoder::telemetry() const
     if (m_hwDevice)
     {
         result.outstandingLeases = m_hwDevice->outstandingLeases();
+        result.debugLayerIssues = m_hwDevice->debugLayerIssues();
         result.peakActiveHwSessions = m_hwDevice->peakActiveHwSessions();
     }
     return result;

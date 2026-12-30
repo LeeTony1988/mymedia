@@ -15,6 +15,8 @@
 #if defined(Q_OS_WIN)
 #include <rhi/qrhi_platform.h>
 #include "d3d11_adapter.h"
+#include <d3d11_1.h>
+#include <mymedia/engine/d3d11_diagnostics.h>
 #endif
 #include "video_geometry.h"
 
@@ -118,13 +120,13 @@ struct TextureInfo
 {
     void* m_nativeTexture{};
     QSize m_codedSize{};
-    uint32_t m_arraySize{};
+    uint64_t m_surfaceId{};
     NativePixelFormat m_nativeFormat{NativePixelFormat::Nv12};
 
     bool operator==(const TextureInfo& other) const
     {
         return m_nativeTexture == other.m_nativeTexture && m_codedSize == other.m_codedSize
-            && m_arraySize == other.m_arraySize && m_nativeFormat == other.m_nativeFormat;
+            && m_surfaceId == other.m_surfaceId && m_nativeFormat == other.m_nativeFormat;
     }
 };
 
@@ -133,49 +135,12 @@ using Microsoft::WRL::ComPtr;
 constexpr UINT kSingleMip{1U};
 constexpr UINT kSingleSample{1U};
 
-struct DeviceSubmissionTracker
-{
-    inline static std::atomic<quint64> m_epoch{0U};
-    inline static thread_local ID3D11DeviceContext* m_context{};
-    inline static thread_local quint64 m_flushedEpoch{};
-};
+constexpr DWORD kMaxReadWaitMs{8U};
 
 const QRhiD3D11NativeHandles* d3dHandles(QRhi* rhi)
 {
     return rhi && rhi->backend() == QRhi::D3D11
         ? static_cast<const QRhiD3D11NativeHandles*>(rhi->nativeHandles()) : nullptr;
-}
-
-// Decoder arrays may allow only one slice per SRV. Validate both planes
-// before importing the borrowed texture into QRhi.
-bool acceptsArrayView(ID3D11Device* device, const TextureInfo& info, UINT count)
-{
-    if (!info.m_nativeTexture)
-        return false;
-    // D3D11_BIND_DECODER explicitly forbids multi-slice SRVs.
-    if (count > kSingleSlice)
-    {
-        D3D11_TEXTURE2D_DESC texture{};
-        static_cast<ID3D11Texture2D*>(info.m_nativeTexture)->GetDesc(&texture);
-        if (texture.BindFlags & D3D11_BIND_DECODER)
-            return false;
-    }
-    const bool p010{info.m_nativeFormat == NativePixelFormat::P010};
-    const DXGI_FORMAT formats[]{p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM,
-        p010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM};
-    for (const DXGI_FORMAT format : formats)
-    {
-        D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
-        desc.Format = format;
-        desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-        desc.Texture2DArray.MipLevels = kSingleMip;
-        desc.Texture2DArray.ArraySize = count;
-        ComPtr<ID3D11ShaderResourceView> view{};
-        if (FAILED(device->CreateShaderResourceView(static_cast<ID3D11Texture2D*>(info.m_nativeTexture),
-                &desc, view.GetAddressOf())))
-            return false;
-    }
-    return true;
 }
 
 bool deviceRemoved(QRhi* rhi)
@@ -184,28 +149,6 @@ bool deviceRemoved(QRhi* rhi)
     return handles && (!handles->dev || static_cast<ID3D11Device*>(handles->dev)->GetDeviceRemovedReason() != S_OK);
 }
 
-void flushD3dContext(QRhi* device)
-{
-    const QRhiD3D11NativeHandles* handles{d3dHandles(device)};
-    if (handles && handles->context)
-        static_cast<ID3D11DeviceContext*>(handles->context)->Flush();
-}
-
-void flushContextForRecycle(QRhi* device)
-{
-    const QRhiD3D11NativeHandles* handles{d3dHandles(device)};
-    if (!handles || !handles->context)
-        return;
-    ID3D11DeviceContext* context{static_cast<ID3D11DeviceContext*>(handles->context)};
-    const quint64 epoch{DeviceSubmissionTracker::m_epoch.load(std::memory_order_acquire)};
-    // Flush submits the entire immediate context. Delegates destroyed in one
-    // scene graph sync can share that single submission before retiring leases.
-    if (DeviceSubmissionTracker::m_context == context && DeviceSubmissionTracker::m_flushedEpoch == epoch)
-        return;
-    context->Flush();
-    DeviceSubmissionTracker::m_context = context;
-    DeviceSubmissionTracker::m_flushedEpoch = epoch;
-}
 #else
 bool deviceRemoved(QRhi*) { return false; }
 #endif
@@ -272,6 +215,16 @@ public:
         }};
         connect(this, &VideoItemRenderer::backendChanged, item, updateBackend, Qt::QueuedConnection);
         connect(this, &VideoItemRenderer::renderStateChanged, item, notifyFrame, Qt::QueuedConnection);
+        connect(this, &VideoItemRenderer::framePresented, item, [item](quint64 revision, quint64 epoch) {
+            {
+                std::lock_guard lock{item->m_mutex};
+                if (revision != item->m_revision || item->m_acceptPausedSeekFrame)
+                    return;
+            }
+            emit item->framePresented(epoch);
+        }, Qt::QueuedConnection);
+        connect(this, &VideoItemRenderer::sharedImportFailed, item, &VideoItem::sharedImportFailed, Qt::QueuedConnection);
+        connect(this, &VideoItemRenderer::graphicsDeviceLost, item, &VideoItem::graphicsDeviceLost, Qt::QueuedConnection);
     }
     ~VideoItemRenderer() override
     {
@@ -284,6 +237,9 @@ public:
 signals:
     void backendChanged(const QString& name);
     void renderStateChanged(quint64 revision, bool imported, quint64 rendered, bool released);
+    void framePresented(quint64 revision, quint64 epoch);
+    void graphicsDeviceLost();
+    void sharedImportFailed(quint64 epoch);
 
 private:
     void initialize(QRhiCommandBuffer* cb) override;
@@ -291,10 +247,15 @@ private:
     void render(QRhiCommandBuffer* cb) override;
     struct PlaneBindings
     {
+        TextureInfo m_info{};
+#if defined(Q_OS_WIN)
+        ComPtr<ID3D11Texture2D> m_texture{};
+        ComPtr<IDXGIKeyedMutex> m_mutex{};
+#endif
         std::array<std::unique_ptr<QRhiTexture>, kPlanarCount> m_textures{};
         std::unique_ptr<QRhiShaderResourceBindings> m_bindings{};
     };
-    bool createBindings(PlaneBindings& view, PixelFormat format, const QSize& size, int slice);
+    bool createBindings(PlaneBindings& view, PixelFormat format, const QSize& size);
     bool createPipeline(const QSize& size, PixelFormat format, TextureInfo info = {});
     bool prepareCpuFrame(QRhiResourceUpdateBatch* updates);
     bool prepareGpuFrame();
@@ -317,6 +278,9 @@ private:
     std::shared_ptr<VideoItem::SnapshotSlot> m_slot{};
 #if defined(Q_OS_WIN)
     ComPtr<ID3D11Texture2D> m_captureTexture{};
+    ComPtr<ID3D11Texture2D> m_sourceTexture{};
+    ComPtr<IDXGIKeyedMutex> m_sourceMutex{};
+    ComPtr<ID3D11InfoQueue> m_debugQueue{};
 #endif
     std::shared_ptr<const void> m_currentLease{};
     using LeaseBatch = std::vector<std::shared_ptr<const void>>;
@@ -337,6 +301,7 @@ private:
     std::unique_ptr<QRhiBuffer> m_uniforms{};
     std::unique_ptr<QRhiSampler> m_sampler{};
     std::vector<PlaneBindings> m_views{};
+    std::size_t m_viewIndex{};
     std::array<QByteArray, kPlanarCount> m_packedPlanes{};
     std::unique_ptr<QRhiGraphicsPipeline> m_pipeline{};
     const std::shared_ptr<std::atomic<quint64>> m_renderedFrames;
@@ -351,6 +316,7 @@ void VideoItemRenderer::releaseBindings()
         releaseRhiResource(view.m_bindings);
     }
     m_views.clear();
+    m_viewIndex = 0U;
     releaseRhiResource(m_pipeline);
     m_packedPlanes = {};
     m_imported = {};
@@ -363,40 +329,29 @@ void VideoItemRenderer::resetPipeline()
     m_frameSwappedConnection = {};
     m_window = nullptr;
     releaseBindings();
+    retireLease(m_frame.gpuFrame.frameLease);
     m_frame = {};
     m_slot.reset();
 #if defined(Q_OS_WIN)
     m_captureTexture.Reset();
+    m_sourceTexture.Reset();
+    m_sourceMutex.Reset();
 #endif
     m_clearPending = false;
-    // A removed delegate will no longer receive a swap notification. Its
-    // last submitted frame must also be retired outside scene graph sync.
     retireLease(m_currentLease);
-    if (!m_retiredLeases.empty())
-    {
+    recycleFinalLeases();
 #if defined(Q_OS_WIN)
-        if (m_device && !deviceRemoved(m_device))
-            flushContextForRecycle(m_device);
+    mymedia::engine::d3d11::dumpDiagnostics(m_debugQueue.Get(), "qt-reset");
 #endif
-        recycleFinalLeases();
-    }
 }
 
 void VideoItemRenderer::onFrameSwapped()
 {
 #if defined(Q_OS_WIN)
     m_captureTexture.Reset();
-    if (!m_slot && !m_currentLease && !m_retiredLeases.empty())
-    {
-        // The last AVFrame can also own the D3D11 decoder. Submit deferred
-        // view releases before it goes away, then retire it on Control so
-        // the synchronous expose path never waits for decoder destruction.
-        flushD3dContext(m_device);
-        recycleFinalLeases();
-        return;
-    }
+    mymedia::engine::d3d11::dumpDiagnostics(m_debugQueue.Get(), "qt-swap");
 #endif
-    m_retiredLeases.clear();
+    recycleFinalLeases();
 }
 
 void VideoItemRenderer::recycleFinalLeases()
@@ -415,9 +370,9 @@ void VideoItemRenderer::retireLease(std::shared_ptr<const void>& lease)
 {
     if (!lease)
         return;
-    // Offscreen grabs can record successive frames without a swap.
+    // Bound the batch even if multiple synchronizations run before render().
     if (m_retiredLeases.size() >= kMaxRetiredLeases)
-        m_retiredLeases.erase(m_retiredLeases.begin());
+        recycleFinalLeases();
     m_retiredLeases.push_back(std::move(lease));
 }
 
@@ -441,12 +396,28 @@ void VideoItemRenderer::initialize(QRhiCommandBuffer* cb)
     {
         // A new RHI may follow synchronization of the first software frame.
         releaseBindings();
-        m_currentLease.reset();
-        m_retiredLeases.clear();
+        if (!m_frame.gpuFrame.frameLease)
+            m_frame.gpuFrame = {};
+        retireLease(m_currentLease);
+        recycleFinalLeases();
     }
     m_device = rhi();
     if (deviceRemoved(m_device))
+    {
+        emit graphicsDeviceLost();
         return;
+    }
+#if defined(Q_OS_WIN)
+    const QRhiD3D11NativeHandles* handles{d3dHandles(m_device)};
+    m_debugQueue.Reset();
+    if (handles && handles->dev && qEnvironmentVariableIntValue("MYMEDIA_D3D11_DEBUG") == 1)
+    {
+        ID3D11Device* device{static_cast<ID3D11Device*>(handles->dev)};
+        device->QueryInterface(IID_PPV_ARGS(&m_debugQueue));
+        std::fprintf(stderr, "[D3D11_DEBUG] qt=%p info_queue=%s\n", static_cast<void*>(device),
+            m_debugQueue ? "available" : "unavailable");
+    }
+#endif
     emit backendChanged(QString::fromLatin1(m_device->backendName()));
     m_vertices.reset(m_device->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer, sizeof(kVertices)));
     m_uniforms.reset(m_device->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, sizeof(VideoUniforms)));
@@ -489,10 +460,7 @@ void VideoItemRenderer::synchronize(QQuickRhiItem* item)
                 reset = true;
             else
             {
-                // Keep the direct swap connection until the last submitted draw
-                // is presented. Defer QRhi resource destruction to render(),
-                // because destroying imported D3D11 views during synchronize
-                // can block the GUI thread behind the decoder device lock.
+                // Defer cleanup of imported QRhi views to render(), outside GUI synchronization.
                 retireLease(m_currentLease);
                 m_clearPending = true;
             }
@@ -506,11 +474,12 @@ void VideoItemRenderer::synchronize(QQuickRhiItem* item)
                 m_frameSwappedConnection = connect(window, &QQuickWindow::frameSwapped,
                     this, &VideoItemRenderer::onFrameSwapped, Qt::DirectConnection);
             }
-            // A pause-only revision keeps the last submitted slice. The GUI
+            // A pause-only revision keeps the last submitted surface. The GUI
             // mailbox retains dimensions for bindings, but never a submitted lease.
             if (source->m_pendingFrame.valid() || m_slot != source->m_slot)
             {
                 m_clearPending = false;
+                retireLease(m_frame.gpuFrame.frameLease);
                 m_frame = source->m_pendingFrame;
                 source->m_pendingFrame.gpuFrame = {};
             }
@@ -528,10 +497,9 @@ void VideoItemRenderer::synchronize(QQuickRhiItem* item)
     VideoItem::recordTiming(VideoItem::TimingKind::Synchronize, timer);
 }
 
-bool VideoItemRenderer::createBindings(PlaneBindings& view, PixelFormat format, const QSize& size, int slice)
+bool VideoItemRenderer::createBindings(PlaneBindings& view, PixelFormat format, const QSize& size)
 {
     const TextureInfo& info{m_imported};
-    const bool arrayTexture{info.m_arraySize != 0U};
     const bool p010{info.m_nativeFormat == NativePixelFormat::P010};
     const bool bgra{format == PixelFormat::Bgra32};
     const bool nv12{format == PixelFormat::Nv12};
@@ -544,17 +512,13 @@ bool VideoItemRenderer::createBindings(PlaneBindings& view, PixelFormat format, 
             : p010 ? (plane == 0 ? QRhiTexture::R16 : QRhiTexture::RG16)
             : nv12 && plane != 0 ? QRhiTexture::RG8 : QRhiTexture::R8};
         const QSize planeSize{plane == 0 ? size : VideoGeometry::chromaSize(size)};
-        view.m_textures[plane].reset(arrayTexture
-            ? m_device->newTextureArray(planeFormat, static_cast<int>(info.m_arraySize), planeSize)
-            : m_device->newTexture(planeFormat, planeSize));
+        view.m_textures[plane].reset(m_device->newTexture(planeFormat, planeSize));
         if (!view.m_textures[plane])
             return false;
-        if (m_views.size() > 1U)
-            view.m_textures[plane]->setArrayRange(slice, kSingleSlice);
         const QRhiTexture::NativeTexture native{reinterpret_cast<quintptr>(info.m_nativeTexture), 0};
         if (!(info.m_nativeTexture ? view.m_textures[plane]->createFrom(native) : view.m_textures[plane]->create()))
         {
-            qWarning() << "Cannot import plane" << plane << planeSize << info.m_arraySize;
+            qWarning() << "Cannot import plane" << plane << planeSize << info.m_surfaceId;
             return false;
         }
         bindings.append(Binding::sampledTexture(kTextureBindingBase + plane, Binding::FragmentStage,
@@ -574,7 +538,6 @@ bool VideoItemRenderer::createPipeline(const QSize& size, PixelFormat format, Te
 {
     releaseBindings();
     m_imported = info;
-    const bool arrayTexture{info.m_arraySize != 0U};
     const bool p010{info.m_nativeFormat == NativePixelFormat::P010};
     const bool bgra{format == PixelFormat::Bgra32};
     const bool nv12{format == PixelFormat::Nv12};
@@ -583,41 +546,18 @@ bool VideoItemRenderer::createPipeline(const QSize& size, PixelFormat format, Te
     static const QShader p010Fragment{readShader(QStringLiteral(":/shaders/p010.frag.qsb"))};
     static const QShader nv12Fragment{readShader(QStringLiteral(":/shaders/nv12.frag.qsb"))};
     static const QShader planarFragment{readShader(QStringLiteral(":/shaders/yuv420p.frag.qsb"))};
-    static const QShader nv12Array{readShader(QStringLiteral(":/shaders/nv12_array.frag.qsb"))};
-    static const QShader p010Array{readShader(QStringLiteral(":/shaders/p010_array.frag.qsb"))};
-    const QShader& fragment{arrayTexture ? (p010 ? p010Array : nv12Array)
-        : bgra ? bgraFragment : p010 ? p010Fragment : nv12 ? nv12Fragment : planarFragment};
+    const QShader& fragment{bgra ? bgraFragment : p010 ? p010Fragment : nv12 ? nv12Fragment : planarFragment};
     if (!vertex.isValid() || !fragment.isValid())
     {
         qWarning() << "Missing video shader";
         return false;
     }
 
-    uint32_t viewCount{1U};
-#if defined(Q_OS_WIN)
-    if (arrayTexture)
+    m_views.emplace_back();
+    if (!createBindings(m_views.front(), format, size))
     {
-        const QRhiD3D11NativeHandles* handles{d3dHandles(m_device)};
-        if (!handles || !handles->dev)
-            return false;
-        ID3D11Device* device{static_cast<ID3D11Device*>(handles->dev)};
-        if (!acceptsArrayView(device, info, info.m_arraySize))
-        {
-            if (!acceptsArrayView(device, info, kSingleSlice))
-                return false;
-            viewCount = info.m_arraySize;
-        }
-    }
-#endif
-    // All slice views have the same binding layout and share one pipeline.
-    m_views.resize(viewCount);
-    for (uint32_t slice{}; slice < viewCount; ++slice)
-    {
-        if (!createBindings(m_views[slice], format, size, static_cast<int>(slice)))
-        {
-            releaseBindings();
-            return false;
-        }
+        releaseBindings();
+        return false;
     }
     QRhiVertexInputLayout layout{};
     layout.setBindings({{kVertexStride}});
@@ -648,26 +588,46 @@ bool VideoItemRenderer::prepareGpuFrame()
     ID3D11Device* device{static_cast<ID3D11Device*>(handles->dev)};
     const GpuVideoFrame& gpu{m_frame.gpuFrame};
     TextureInfo info{};
-    if (gpu.nativeTexture && (gpu.valid() || m_currentLease))
+    m_sourceTexture.Reset();
+    m_sourceMutex.Reset();
+    m_captureTexture.Reset();
+    if (gpu.sharedHandle && gpu.surfaceId && (gpu.valid() || m_currentLease))
     {
-        info = {gpu.nativeTexture, {gpu.codedWidth, gpu.codedHeight}, gpu.arraySize, gpu.nativeFormat};
-        if (!m_paused && m_pipeline && m_imported == info)
-            return true;
-        ComPtr<ID3D11Device> owner{};
-        static_cast<ID3D11Texture2D*>(gpu.nativeTexture)->GetDevice(owner.GetAddressOf());
-        if (owner.Get() != device)
+        // The cache belongs to this renderer's QRhi and is cleared on every device change.
+        for (std::size_t index{}; index < m_views.size(); ++index)
         {
-            qWarning() << "D3D11 video device mismatch";
-            return false;
+            const PlaneBindings& view{m_views[index]};
+            if (view.m_info.m_surfaceId != gpu.surfaceId || !view.m_mutex)
+                continue;
+            m_sourceTexture = view.m_texture;
+            m_sourceMutex = view.m_mutex;
+            if (m_paused)
+                break;
+            m_imported = view.m_info;
+            m_viewIndex = index;
+            return true;
         }
+        if (!m_sourceTexture)
+        {
+            ComPtr<ID3D11Device1> importer{};
+            DXGI_ADAPTER_DESC desc{};
+            uint64_t luid{};
+            if (FAILED(D3D11Adapter::describe(device, desc, luid)) || luid != gpu.adapterLuid
+                || FAILED(device->QueryInterface(IID_PPV_ARGS(&importer)))
+                || FAILED(importer->OpenSharedResource1(gpu.sharedHandle, IID_PPV_ARGS(&m_sourceTexture)))
+                || FAILED(m_sourceTexture.As(&m_sourceMutex)))
+            {
+                qWarning() << "Cannot open shared D3D11 surface" << gpu.surfaceId;
+                return false;
+            }
+        }
+        info = {m_sourceTexture.Get(), {gpu.codedWidth, gpu.codedHeight}, gpu.surfaceId, gpu.nativeFormat};
         if (m_paused)
         {
-            ComPtr<ID3D11Texture2D> snapshotTexture{};
-            if (!ensureSnapshotTexture(device, gpu, snapshotTexture) || !snapshotTexture)
+            if (!ensureSnapshotTexture(device, gpu, m_captureTexture))
                 return false;
-            m_captureTexture = snapshotTexture;
-            info.m_nativeTexture = snapshotTexture.Get();
-            info.m_arraySize = 0U;
+            info.m_nativeTexture = m_captureTexture.Get();
+            info.m_surfaceId = 0U;
         }
     }
     else
@@ -678,16 +638,38 @@ bool VideoItemRenderer::prepareGpuFrame()
         ComPtr<ID3D11Device> owner{};
         m_slot->m_texture->GetDevice(owner.GetAddressOf());
         if (owner.Get() != device)
-        {
-            qWarning() << "D3D11 video device mismatch";
             return false;
-        }
         info = m_slot->m_info;
+        m_captureTexture = m_slot->m_texture;
         m_frame = m_slot->m_frame;
     }
     if (!info.m_nativeTexture)
         return false;
-    return (m_pipeline && m_imported == info) || createPipeline(info.m_codedSize, PixelFormat::Nv12, info);
+    if (m_pipeline && m_imported == info)
+        return true;
+    if (!m_pipeline || !m_imported.m_nativeTexture || info.m_nativeFormat != m_imported.m_nativeFormat
+        || info.m_codedSize != m_imported.m_codedSize || !info.m_surfaceId || !m_imported.m_surfaceId
+        || m_views.size() >= mymedia::engine::kSharedOutputPoolSize)
+    {
+        if (!createPipeline(info.m_codedSize, PixelFormat::Nv12, info))
+            return false;
+    }
+    else
+    {
+        m_imported = info;
+        m_viewIndex = m_views.size();
+        if (!createBindings(m_views.emplace_back(), PixelFormat::Nv12, info.m_codedSize))
+        {
+            releaseBindings();
+            return false;
+        }
+    }
+    PlaneBindings& view{m_views[m_viewIndex]};
+    view.m_info = info;
+    view.m_texture = info.m_surfaceId ? m_sourceTexture : m_captureTexture;
+    if (info.m_surfaceId)
+        view.m_mutex = m_sourceMutex;
+    return true;
 #else
     return false;
 #endif
@@ -789,10 +771,7 @@ void VideoItemRenderer::updateUniforms(QRhiResourceUpdateBatch* updates, const Q
     uniforms.rect = VideoGeometry::letterboxNdc(viewport.width(), viewport.height(), m_frame.width, m_frame.height);
     if (m_imported.m_nativeTexture)
     {
-        // The shader indexes relative to the first slice of its SRV.
-        const float slice{m_imported.m_arraySize && m_views.size() == 1U
-            ? static_cast<float>(m_frame.gpuFrame.arraySlice) : 0.0F};
-        VideoGeometry::buildTextureBounds({m_frame.width, m_frame.height}, m_imported.m_codedSize, slice, uniforms);
+        VideoGeometry::buildTextureBounds({m_frame.width, m_frame.height}, m_imported.m_codedSize, 0.0F, uniforms);
     }
     updates->updateDynamicBuffer(m_uniforms.get(), 0, sizeof(uniforms), &uniforms);
 }
@@ -802,6 +781,7 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
     const QElapsedTimer renderTimer{startRenderTimer()};
     if (deviceRemoved(rhi()))
     {
+        emit graphicsDeviceLost();
         VideoFrame pendingCpu{};
         if (!m_slot)
             pendingCpu = std::move(m_frame);
@@ -817,10 +797,13 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
     {
         m_clearPending = false;
         releaseBindings();
+        retireLease(m_frame.gpuFrame.frameLease);
         m_frame = {};
         m_slot.reset();
 #if defined(Q_OS_WIN)
         m_captureTexture.Reset();
+        m_sourceTexture.Reset();
+        m_sourceMutex.Reset();
 #endif
     }
     if (!m_vertices || m_device != rhi())
@@ -835,30 +818,29 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
 
     GpuVideoFrame& gpu{m_frame.gpuFrame};
 #if defined(Q_OS_WIN)
-    const QRhiD3D11NativeHandles* captureHandles{d3dHandles(m_device)};
-    const bool capture{draw && m_paused && gpu.nativeTexture && m_imported.m_nativeTexture
-        && m_captureTexture.Get() && captureHandles && captureHandles->context};
+    const bool shared{draw && gpu.sharedHandle && m_sourceMutex};
+    const bool capture{shared && m_paused && m_captureTexture};
 #else
-    const bool capture{draw && m_paused && gpu.nativeTexture};
+    constexpr bool shared{false};
+    constexpr bool capture{false};
 #endif
     QRhiCommandBuffer::BeginPassFlags flags{};
-    if (capture)
+    if (shared)
         flags |= QRhiCommandBuffer::ExternalContent;
     cb->beginPass(renderTarget(), Qt::black, {kClearDepth, 0}, updates, flags);
 #if defined(Q_OS_WIN)
-    if (capture)
+    if (shared)
     {
-        if (m_captureTexture && m_imported.m_nativeTexture)
+        cb->beginExternal();
+        draw = m_sourceMutex->AcquireSync(gpu.mutexKey, kMaxReadWaitMs) == S_OK;
+        if (draw && capture)
         {
             const QElapsedTimer captureTimer{startRenderTimer()};
-            ID3D11DeviceContext* context{static_cast<ID3D11DeviceContext*>(captureHandles->context)};
-            cb->beginExternal();
-            context->CopySubresourceRegion(m_captureTexture.Get(), 0, 0, 0, 0,
-                static_cast<ID3D11Texture2D*>(gpu.nativeTexture),
-                D3D11CalcSubresource(0, gpu.arraySlice, kSingleMip), nullptr);
-            cb->endExternal();
+            ID3D11DeviceContext* context{static_cast<ID3D11DeviceContext*>(d3dHandles(m_device)->context)};
+            context->CopyResource(m_captureTexture.Get(), m_sourceTexture.Get());
             VideoItem::recordTiming(VideoItem::TimingKind::SnapshotCapture, captureTimer);
         }
+        cb->endExternal();
     }
 #endif
     if (draw)
@@ -866,16 +848,22 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
         m_dirty = false;
         cb->setGraphicsPipeline(m_pipeline.get());
         cb->setViewport(QRhiViewport{0, 0, float(size.width()), float(size.height())});
-        const uint32_t viewIndex{m_views.size() > 1U ? gpu.arraySlice : 0U};
-        cb->setShaderResources(m_views[viewIndex].m_bindings.get());
+        cb->setShaderResources(m_views[m_viewIndex].m_bindings.get());
         const QRhiCommandBuffer::VertexInput input{m_vertices.get(), 0};
         cb->setVertexInput(0, 1, &input);
         cb->draw(kVertexCount);
     }
+#if defined(Q_OS_WIN)
+    if (shared && draw)
+    {
+        // beginExternal executes recorded QRhi commands, including Draw, on the immediate context.
+        cb->beginExternal();
+        draw = m_sourceMutex->ReleaseSync(gpu.mutexKey) == S_OK;
+        cb->endExternal();
+    }
+#endif
     cb->endPass();
 
-    // Do not return a DPB slice while a recorded draw or snapshot still
-    // references it. The direct swap callback runs on this render thread.
     if (draw)
     {
         if (gpu.frameLease)
@@ -883,8 +871,14 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
             retireLease(m_currentLease);
             m_currentLease = std::move(gpu.frameLease);
         }
-        if (!m_imported.m_arraySize)
+        if (!shared || capture)
+        {
             retireLease(m_currentLease);
+#if defined(Q_OS_WIN)
+            m_sourceTexture.Reset();
+            m_sourceMutex.Reset();
+#endif
+        }
         if (capture)
         {
             gpu = {};
@@ -893,17 +887,20 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
             m_slot->m_info = m_imported;
         }
     }
-    else if (gpu.frameLease)
+    else if (gpu.sharedHandle)
     {
+        emit sharedImportFailed(m_frame.epoch);
         retireLease(gpu.frameLease);
+        retireLease(m_currentLease);
         gpu = {};
+        releaseBindings();
     }
-#if defined(Q_OS_WIN)
-    DeviceSubmissionTracker::m_epoch.fetch_add(1U, std::memory_order_release);
-#endif
+    recycleFinalLeases();
     const quint64 rendered{draw ? m_renderedFrames->fetch_add(1U, std::memory_order_relaxed) + 1U : 0U};
     if (m_notifyLease || m_notifyGpuState || (!draw && m_slot) || (draw && rendered % kRenderedSignalStride == 0U))
         emit renderStateChanged(m_revision, draw && m_imported.m_nativeTexture, rendered, m_notifyLease);
+    if (draw && m_paused && (!m_slot || capture))
+        emit framePresented(m_revision, m_frame.epoch);
     m_notifyLease = false;
     m_notifyGpuState = false;
     VideoItem::recordTiming(VideoItem::TimingKind::Render, renderTimer);
@@ -917,6 +914,7 @@ VideoItem::~VideoItem()
 {
     // Stop the borrowed sink before the mailbox or QObject base is destroyed.
     emit aboutToDetach();
+    recycleFrameResources(m_recycleFrame, m_pendingFrame);
 }
 
 QQuickRhiItemRenderer* VideoItem::createRenderer()

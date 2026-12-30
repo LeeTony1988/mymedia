@@ -68,6 +68,7 @@ public:
     uint32_t peakActiveHwSessions() const noexcept;
     uint64_t rejectedOverCapacity() const noexcept;
     uint32_t outstandingLeases() const noexcept;
+    uint64_t debugLayerIssues() const noexcept { return m_debugLayerIssues.load(std::memory_order_relaxed); }
     std::size_t lockDepth() const noexcept
     {
         std::lock_guard lock{m_deviceMutex};
@@ -86,6 +87,8 @@ public:
 
     static std::optional<uint64_t> adapterLuid(void* device) noexcept;
     void configureHostDevice(void* device, void* context, uint64_t adapterLuid) noexcept;
+    void invalidateHostDevice() noexcept;
+    uint64_t generation() const noexcept { return m_generation.load(); }
     void releaseDevice() noexcept;
     bool hasHostDevice() const noexcept;
     bool isDeviceRemoved() const noexcept;
@@ -101,6 +104,7 @@ private:
     std::atomic<uint32_t> m_peakActiveSessions{};
     std::atomic<uint64_t> m_rejectedOverCapacity{};
     std::atomic<uint32_t> m_outstandingLeases{};
+    std::atomic<uint64_t> m_generation{};
     mutable std::recursive_mutex m_deviceMutex{};
     static constexpr std::size_t kTimingWindow{128U};
     static constexpr std::size_t kTimingStride{16U};
@@ -113,9 +117,11 @@ private:
     uint64_t m_deviceLuid{};
     std::optional<uint64_t> m_cachedTarget{};
     AVBufferRefPtr m_standaloneDevice{};
-    void* m_hostDevice{};
-    void* m_hostContext{};
-    bool m_externalDevice{false};
+    struct D3D11State;
+    std::unique_ptr<D3D11State> m_d3d{};
+    mutable std::atomic<uint64_t> m_debugLayerIssues{};
+    bool m_hostConfigured{false};
+    void dumpDiagnostics() const noexcept;
     mutable bool m_deviceRemoved{false};
 };
 

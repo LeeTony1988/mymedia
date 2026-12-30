@@ -62,7 +62,7 @@ int main(int argc, char* argv[])
     if (options.rhi != "opengl" && QGuiApplication::platformName() != QStringLiteral("offscreen"))
         hostDevice.initialize();
     MultiPaneController controller{&store, &i18n, &hostDevice, options.autoExit};
-    // Destroy QML bindings and the scene graph before their borrowed objects and device.
+    // Destroy QML bindings and the scene graph before their borrowed objects.
     const auto engineGuard{qScopeGuard([&engine] { engine.reset(); })};
     controller.setLayoutCount(options.layout);
     using mymedia::engine::AudioMixMode;
@@ -79,7 +79,7 @@ int main(int argc, char* argv[])
     }
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, &MultiPaneController::shutdown);
     QObject::connect(&controller, &MultiPaneController::autoExitRequested, &app, &QCoreApplication::quit, Qt::QueuedConnection);
-    // Showing the window creates the scene graph. Bind the Qt graphics device first.
+    // Showing the window creates the scene graph. Configure diagnostic options first.
     engine->setInitialProperties({{QStringLiteral("visible"), false},
         {QStringLiteral("controller"), QVariant::fromValue(&controller)},
         {QStringLiteral("i18n"), QVariant::fromValue(&i18n)}});
@@ -91,8 +91,6 @@ int main(int argc, char* argv[])
     }
     if (QQuickWindow * window{qobject_cast<QQuickWindow*>(engine->rootObjects().front())})
     {
-        if (hostDevice.isValid() && !hostDevice.configureWindow(window))
-            MYMEDIA_LOG_WARN("Could not bind the host D3D11 device to the window");
         controller.attachWindow(window);
         window->show();
     }

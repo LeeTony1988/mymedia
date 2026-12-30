@@ -146,8 +146,10 @@ void EngineRuntimeInternal::scheduleBudgetUpdate() noexcept
 
 struct EngineRuntime::Impl
 {
-    explicit Impl(const EngineRuntimeConfig& value) : m_state{std::make_shared<EngineRuntimeInternal>(value)} {}
+    explicit Impl(const EngineRuntimeConfig& value)
+        : m_state{std::make_shared<EngineRuntimeInternal>(value)}, m_zeroCopyRequested{value.enableZeroCopy} {}
     std::shared_ptr<EngineRuntimeInternal> m_state{};
+    const bool m_zeroCopyRequested;
 };
 
 EngineRuntime::EngineRuntime(const EngineRuntimeConfig& config)
@@ -303,10 +305,13 @@ void EngineRuntime::unregisterProtocolIoStopper(uint64_t token) noexcept
 
 void EngineRuntime::retireVideoBuffer(std::shared_ptr<void> buffer) noexcept
 {
-    if (!buffer)
-        return;
-    EngineRuntimeInternal& state{*m_impl->m_state};
-    state.m_closeDispatcher.post(&state, [owner = std::move(buffer)]() mutable { owner.reset(); });
+    m_impl->m_state->retireVideoBuffer(std::move(buffer));
+}
+
+void EngineRuntimeInternal::retireVideoBuffer(std::shared_ptr<void> buffer) noexcept
+{
+    if (buffer)
+        m_closeDispatcher.post(this, [owner = std::move(buffer)]() mutable { owner.reset(); });
 }
 
 uint32_t EngineRuntime::outstandingLeases() const noexcept
@@ -430,7 +435,27 @@ void EngineRuntime::configureHostD3D11Device(void* device, void* context, uint64
         return;
     runtime.m_hwDevice->configureHostDevice(device, context, adapterLuid);
     if (runtime.m_hwDevice->hasHostDevice())
+    {
         runtime.m_config.adapterLuid = runtime.m_hwDevice->deviceLuid();
+        runtime.m_config.enableZeroCopy = m_impl->m_zeroCopyRequested;
+    }
+}
+
+void EngineRuntime::invalidateHostD3D11Device() noexcept
+{
+    EngineRuntimeInternal& runtime{*m_impl->m_state};
+    std::lock_guard lock{runtime.m_mutex};
+    if (runtime.m_shutdown)
+        return;
+    runtime.m_hwDevice->invalidateHostDevice();
+    runtime.m_config.adapterLuid.reset();
+    runtime.m_config.enableZeroCopy = false;
+}
+
+bool EngineRuntime::hostD3D11DeviceDrained() const noexcept
+{
+    const HwDeviceContext& device{*m_impl->m_state->m_hwDevice};
+    return !device.activeHwSessions() && !device.outstandingLeases();
 }
 
 AudioRouter* EngineRuntime::audioRouter() noexcept

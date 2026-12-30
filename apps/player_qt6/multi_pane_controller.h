@@ -194,6 +194,9 @@ public:
     Q_INVOKABLE QString osdMetricsSummary() const;
     Q_INVOKABLE void shutdown();
     void attachWindow(QQuickWindow* window);
+    static constexpr int kMaxDeviceRecoveryAttempts{2};
+    void notifyGraphicsDeviceLost(quint64 generation, qint32 reason);
+    bool graphicsRecoveryActive() const noexcept;
     Q_INVOKABLE QString displayUrl(const QString& url) const;
 signals:
     void layoutCountChanged();
@@ -223,6 +226,9 @@ private:
         VideoItem::PendingCapture m_pendingCapture{};
         bool m_waitForLanding{};
         QMetaObject::Connection m_detachConnection{};
+        QMetaObject::Connection m_framePresentedConnection{};
+        QMetaObject::Connection m_deviceLostConnection{};
+        QMetaObject::Connection m_importFailureConnection{};
         mymedia::engine::SourceCapabilities m_capabilities{};
         mymedia::engine::MediaInfo m_info{};
         QElapsedTimer m_sampleClock{};
@@ -255,8 +261,12 @@ private:
     void sampleRuntimeStats();
     void updateScheduling(int index);
     void savePausedFrame(Pane& pane);
+    void confirmPausedLanding(int index, quint64 epoch);
     void restorePausedFrame(Pane& pane);
     void clearPendingCapture(Pane& pane);
+    void checkGraphicsDevice();
+    void recoverGraphicsDevice();
+    void finishGraphicsRecovery(bool wasVisible, int remainingChecks);
     void refreshOsd();
     bool refreshMedia(Pane& pane);
     void releasePane(int index, bool stopped, bool batch = false);
@@ -270,6 +280,13 @@ private:
     mymedia::engine::EngineRuntimeStats m_runtimeStats{};
     mymedia::engine::AudioRouterStats m_audioStats{};
     VsyncScheduler* m_scheduler{};
+    HostD3D11Device* m_hostDevice{};
+    QPointer<QQuickWindow> m_window{};
+    QMetaObject::Connection m_sceneGraphInvalidatedConnection{};
+    quint64 m_lostGeneration{};
+    int m_deviceRecoveryAttempts{};
+    bool m_deviceRecoveryPending{};
+    bool m_forceSoftware{};
     void queuePaneEvent(int index, uint64_t generation, const mymedia::engine::PlayerEvent& event) noexcept;
     void finishAsyncOpen(int index, uint64_t requestId, const mymedia::base::Status& status,
                          std::shared_ptr<mymedia::engine::PlaybackSession> session,

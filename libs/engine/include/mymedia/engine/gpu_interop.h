@@ -5,6 +5,7 @@
 #include <mymedia/engine/media_types.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <string>
@@ -51,6 +52,9 @@ enum class HwOutputPath
     CpuReadback
 };
 
+// Lazily cover the playback ring, presentation, and slots awaiting Control retirement.
+inline constexpr std::size_t kSharedOutputPoolSize{12U};
+
 struct GpuVideoFrame
 {
     int width{0};
@@ -62,7 +66,11 @@ struct GpuVideoFrame
     PixelFormat format{PixelFormat::Nv12};
     NativePixelFormat nativeFormat{NativePixelFormat::Nv12};
     uint64_t adapterLuid{0};
+    // Producer pointer and NT handle are borrowed for the lifetime of frameLease.
     void* nativeTexture{nullptr};
+    void* sharedHandle{};
+    uint64_t surfaceId{};
+    uint64_t mutexKey{};
     std::shared_ptr<const void> frameLease{};
     double ptsSec{kInvalidPts};
     double durationSec{0.0};
@@ -72,6 +80,7 @@ struct GpuVideoFrame
     bool valid() const noexcept
     {
         return kind == GpuFrameKind::NativeD3D11Texture && nativeTexture != nullptr && frameLease
+            && sharedHandle && surfaceId != 0U
             && width > 0 && height > 0 && codedWidth >= width && codedHeight >= height && arraySize > 0
             && arraySlice < arraySize;
     }
@@ -95,6 +104,7 @@ struct HwDecodeTelemetry
     uint64_t adapterLuid{0};
     uint64_t cpuReadbackFrames{0};
     uint64_t deviceRemovedErrors{0};
+    uint64_t debugLayerIssues{};
     HwOutputPath activeOutputPath{HwOutputPath::Software};
 };
 

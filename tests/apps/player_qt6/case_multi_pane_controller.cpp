@@ -1000,6 +1000,8 @@ TEST_F(MultiPaneControllerTest, VideoItemKeepsFirstGpuPublicationUntilRenderOrDe
         frame.kind = GpuFrameKind::NativeD3D11Texture;
         frame.arraySize = 1U;
         frame.nativeTexture = lease.get();
+        frame.sharedHandle = lease.get();
+        frame.surfaceId = 1U;
         frame.frameLease = lease;
         item.submitGpuFrame(frame);
     }};

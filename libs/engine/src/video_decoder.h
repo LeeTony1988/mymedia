@@ -8,6 +8,8 @@
 
 namespace mymedia::engine
 {
+class SharedOutputPool;
+
 class VideoDecoder
 {
 public:
@@ -42,6 +44,7 @@ private:
     Codec m_codec{};
     HwDeviceContextPtr m_hwDevice{};
     AVBufferRefPtr m_hwFrames{};
+    std::shared_ptr<SharedOutputPool> m_outputs{};
     GpuInteropMode m_interop{GpuInteropMode::ZeroCopyD3D11};
     bool m_enableZeroCopyP010{true};
     HwDecodeTelemetry m_telemetry{};

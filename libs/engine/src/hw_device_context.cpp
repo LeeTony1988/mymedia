@@ -9,7 +9,8 @@ extern "C" {
 }
 
 #if defined(_WIN32)
-#include <d3d11.h>
+#include <mymedia/engine/d3d11_diagnostics.h>
+#include <cstdlib>
 #include <d3d10.h>
 #include <wrl/client.h>
 #include <cstring>
@@ -77,6 +78,15 @@ void unlockDeviceCallback(void* context)
 #endif
 } // namespace
 
+struct HwDeviceContext::D3D11State
+{
+#if defined(_WIN32)
+    ComPtr<ID3D11Device> m_device{};
+    ComPtr<ID3D11DeviceContext> m_context{};
+    ComPtr<ID3D11InfoQueue> m_queue{};
+#endif
+};
+
 HwDeviceContext::HwDeviceContext(uint32_t maxSessions) noexcept
     : m_maxSessions{std::max(maxSessions, kMinimumHardwareSessions)}
 {
@@ -92,15 +102,11 @@ void HwDeviceContext::releaseDevice() noexcept
 #if defined(_WIN32)
     std::lock_guard lock{m_deviceMutex};
     m_standaloneDevice.reset();
+    dumpDiagnostics();
     m_cachedTarget.reset();
     m_deviceLuid = 0U;
-    m_externalDevice = false;
-    if (m_hostContext)
-        static_cast<ID3D11DeviceContext*>(m_hostContext)->Release();
-    if (m_hostDevice)
-        static_cast<ID3D11Device*>(m_hostDevice)->Release();
-    m_hostContext = nullptr;
-    m_hostDevice = nullptr;
+    m_hostConfigured = false;
+    m_d3d.reset();
 #endif
 }
 
@@ -265,17 +271,11 @@ void HwDeviceContext::configureHostDevice(void* device, void* context, uint64_t 
         return;
     std::lock_guard lock{m_deviceMutex};
     releaseDevice();
-    m_externalDevice = true;
-    m_hostDevice = device;
-    m_hostContext = context;
-    static_cast<ID3D11Device*>(m_hostDevice)->AddRef();
-    static_cast<ID3D11DeviceContext*>(m_hostContext)->AddRef();
+    m_hostConfigured = true;
     m_deviceLuid = adapterLuid(device).value_or(adapterLuidValue);
     m_cachedTarget = m_deviceLuid;
     m_deviceRemoved = false;
-    ComPtr<ID3D10Multithread> multithread{};
-    if (SUCCEEDED(static_cast<ID3D11Device*>(m_hostDevice)->QueryInterface(IID_PPV_ARGS(multithread.GetAddressOf()))))
-        multithread->SetMultithreadProtected(TRUE);
+    ++m_generation;
 #else
     (void)device;
     (void)context;
@@ -283,13 +283,33 @@ void HwDeviceContext::configureHostDevice(void* device, void* context, uint64_t 
 #endif
 }
 
+void HwDeviceContext::invalidateHostDevice() noexcept
+{
+    std::lock_guard lock{m_deviceMutex};
+    // Reject late submissions and standalone hardware opens until a new host is bound.
+    m_deviceRemoved = true;
+    releaseDevice();
+}
+
 bool HwDeviceContext::hasHostDevice() const noexcept
 {
 #if defined(_WIN32)
     std::lock_guard lock{m_deviceMutex};
-    return m_externalDevice && m_hostDevice && m_hostContext;
+    return m_hostConfigured;
 #else
     return false;
+#endif
+}
+
+void HwDeviceContext::dumpDiagnostics() const noexcept
+{
+#if defined(_WIN32)
+    if (m_d3d && m_d3d->m_queue)
+    {
+        const UINT64 issues{d3d11::dumpDiagnostics(m_d3d->m_queue.Get(), "decoder")};
+        if (issues)
+            m_debugLayerIssues.fetch_add(issues, std::memory_order_relaxed);
+    }
 #endif
 }
 
@@ -297,9 +317,10 @@ bool HwDeviceContext::isDeviceRemoved() const noexcept
 {
 #if defined(_WIN32)
     std::lock_guard lock{m_deviceMutex};
-    if (!m_hostDevice)
+    if (!m_d3d)
         return m_deviceRemoved;
-    const HRESULT reason{static_cast<ID3D11Device*>(m_hostDevice)->GetDeviceRemovedReason()};
+    const HRESULT reason{m_d3d->m_device->GetDeviceRemovedReason()};
+    dumpDiagnostics();
     if (reason != S_OK)
         m_deviceRemoved = true;
     return m_deviceRemoved;
@@ -317,7 +338,9 @@ AVBufferRefPtr HwDeviceContext::createDevice(std::optional<uint64_t> target, Sta
         status = Status::Error(ErrorCode::OpenFailed, "D3D11 device was removed");
         return {};
     }
-    if (m_hostDevice && target && *target != m_deviceLuid)
+    if (m_hostConfigured && !target)
+        target = m_deviceLuid;
+    if ((m_hostConfigured || m_d3d) && target && *target != m_deviceLuid)
     {
         status = Status::Error(ErrorCode::OpenFailed, "D3D11 decoder adapter mismatch");
         return {};
@@ -328,7 +351,7 @@ AVBufferRefPtr HwDeviceContext::createDevice(std::optional<uint64_t> target, Sta
         status = ref ? Status::Ok() : Status::Error(ErrorCode::InternalError, "Device reference failed");
         return ref;
     }
-    if (!m_hostDevice)
+    if (!m_d3d)
     {
         status = Status::Error(ErrorCode::OpenFailed, "D3D11 adapter LUID unavailable");
         ComPtr<IDXGIFactory1> factory{};
@@ -351,9 +374,12 @@ AVBufferRefPtr HwDeviceContext::createDevice(std::optional<uint64_t> target, Sta
             }
         }
         constexpr UINT kDeviceFlags{D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT};
+        const char* debug{std::getenv("MYMEDIA_D3D11_DEBUG")};
+        const bool debugEnabled{debug && std::strcmp(debug, "1") == 0};
+        const UINT flags{debugEnabled ? kDeviceFlags | D3D11_CREATE_DEVICE_DEBUG : kDeviceFlags};
         ComPtr<ID3D11Device> device{};
         ComPtr<ID3D11DeviceContext> immediate{};
-        if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, kDeviceFlags, nullptr, 0,
+        if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0,
                                      D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, immediate.GetAddressOf())))
         {
             status = Status::Error(ErrorCode::OpenFailed, "D3D11 device unavailable");
@@ -366,9 +392,15 @@ AVBufferRefPtr HwDeviceContext::createDevice(std::optional<uint64_t> target, Sta
             return {};
         }
         multithread->SetMultithreadProtected(TRUE);
-        m_hostDevice = device.Detach();
-        m_hostContext = immediate.Detach();
-        m_deviceLuid = adapterLuid(m_hostDevice).value_or(0U);
+        m_d3d = std::make_unique<D3D11State>();
+        if (debugEnabled)
+        {
+            std::fprintf(stderr, "[D3D11_DEBUG] decoder=%p info_queue=%s\n", static_cast<void*>(device.Get()),
+                SUCCEEDED(device.As(&m_d3d->m_queue)) ? "available" : "unavailable");
+        }
+        m_deviceLuid = adapterLuid(device.Get()).value_or(0U);
+        m_d3d->m_device = std::move(device);
+        m_d3d->m_context = std::move(immediate);
         m_cachedTarget = target;
     }
     AVBufferRefPtr buffer{av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA)};
@@ -379,10 +411,8 @@ AVBufferRefPtr HwDeviceContext::createDevice(std::optional<uint64_t> target, Sta
     }
     AVHWDeviceContext* hw{reinterpret_cast<AVHWDeviceContext*>(buffer->data)};
     AVD3D11VADeviceContext* d3d{static_cast<AVD3D11VADeviceContext*>(hw->hwctx)};
-    d3d->device = static_cast<ID3D11Device*>(m_hostDevice);
-    d3d->device->AddRef();
-    d3d->device_context = static_cast<ID3D11DeviceContext*>(m_hostContext);
-    d3d->device_context->AddRef();
+    m_d3d->m_device.CopyTo(&d3d->device);
+    m_d3d->m_context.CopyTo(&d3d->device_context);
     d3d->lock = &lockDeviceCallback;
     d3d->unlock = &unlockDeviceCallback;
     d3d->lock_ctx = this;

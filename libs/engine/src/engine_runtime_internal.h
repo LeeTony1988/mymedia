@@ -100,6 +100,7 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
     std::vector<std::shared_ptr<PlaybackSession>> sessionSnapshot();
     void applyMemoryPressure(MemoryPressureLevel pressure);
     void scheduleBudgetUpdate() noexcept;
+    void retireVideoBuffer(std::shared_ptr<void> buffer) noexcept;
 
 private:
     void broadcastBudgetUpdate();

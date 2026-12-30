@@ -73,6 +73,9 @@ signals:
     void frameSizeChanged();
     void renderedFramesChanged();
     void gpuStateChanged();
+    void framePresented(quint64 epoch);
+    void graphicsDeviceLost();
+    void sharedImportFailed(quint64 epoch);
     void aboutToDetach();
 
 protected:

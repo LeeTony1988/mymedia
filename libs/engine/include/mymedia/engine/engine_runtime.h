@@ -85,6 +85,8 @@ public:
     void retireVideoBuffer(std::shared_ptr<void> buffer) noexcept;
     uint32_t outstandingLeases() const noexcept;
     void configureHostD3D11Device(void* device, void* context, uint64_t adapterLuid) noexcept;
+    void invalidateHostD3D11Device() noexcept;
+    bool hostD3D11DeviceDrained() const noexcept;
     AudioRouter* audioRouter() noexcept;
     base::Status attachAudioDevice(IAudioDevice* device);
     void detachAudioDevice() noexcept;
