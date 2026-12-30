@@ -43,6 +43,7 @@ struct PlaybackSessionStats
     double clockCorrectionSec{};
     double ringEmptyMs{};
     double clockLagMs{};
+    double playbackRate{kDefaultPlaybackRate};
 };
 
 struct PolledVideoFrame
@@ -75,6 +76,8 @@ public:
     base::Status pause();
     base::Status resume();
     base::Status replay();
+    base::Status setPlaybackRate(double rate);
+    double playbackRate() const noexcept;
     base::Status seek(double targetSec, SeekMode mode = SeekMode::Accurate);
     // Reentrant and worker callbacks request asynchronous close. Keep borrowed
     // outputs alive until Stopped or a subsequent non-worker close returns.

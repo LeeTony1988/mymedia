@@ -406,6 +406,8 @@ void SdlAudioOutput::fill(Uint8* stream, int len)
     std::size_t written{0};
     const std::size_t length{static_cast<std::size_t>(len)};
     double endPts{engine::kInvalidPts};
+    double mediaCopiedSec{0.0};
+    double lastRate{engine::kDefaultPlaybackRate};
     const double bytesPerSec{static_cast<double>(m_spec.bytesPerSec())};
 
     {
@@ -423,7 +425,11 @@ void SdlAudioOutput::fill(Uint8* stream, int len)
             std::memcpy(stream + written, frame.pcmData.data() + m_offset, bytes);
             m_offset += bytes;
             written += bytes;
-            endPts = frame.ptsSec + m_offset / bytesPerSec;
+            const double frameRate{engine::isValidPlaybackRate(frame.playbackRate)
+                ? frame.playbackRate : engine::kDefaultPlaybackRate};
+            mediaCopiedSec += (static_cast<double>(bytes) / bytesPerSec) * frameRate;
+            endPts = frame.ptsSec + (static_cast<double>(m_offset) / bytesPerSec) * frameRate;
+            lastRate = frameRate;
             if (m_offset == frame.pcmData.size())
             {
                 m_offset = 0;
@@ -456,7 +462,7 @@ void SdlAudioOutput::fill(Uint8* stream, int len)
             m_playedBytes += written;
             m_events->m_progress = true;
             if (engine::isValidPts(endPts))
-                m_events->publishClock(endPts - (length + written) / bytesPerSec);
+                m_events->publishClock(endPts - mediaCopiedSec - (static_cast<double>(length) / bytesPerSec) * lastRate);
         }
         else if (m_pendingPeriods)
         {
