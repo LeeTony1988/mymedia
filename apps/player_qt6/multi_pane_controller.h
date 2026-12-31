@@ -185,7 +185,7 @@ public:
     Q_INVOKABLE bool playPrevious();
     Q_INVOKABLE void cycleLoopMode();
     Q_INVOKABLE void attachPaneVideoItem(int index, VideoItem* item);
-    Q_INVOKABLE void detachPaneVideoItem(int index, VideoItem* item);
+    Q_INVOKABLE void detachPaneVideoItem(int index, VideoItem* item, bool destroying = false);
     Q_INVOKABLE void setPaneMuted(int index, bool muted);
     Q_INVOKABLE void setPaneSolo(int index, bool solo);
     Q_INVOKABLE void setPaneGain(int index, double gain);
@@ -275,7 +275,8 @@ private:
     void confirmPausedLanding(int index, quint64 epoch);
     void restorePausedFrame(Pane& pane);
     void clearPendingCapture(Pane& pane);
-    void checkGraphicsDevice();
+    void bindGraphicsSignals(int index);
+    void checkGraphicsDevice(qint32 reason = 0);
     void recoverGraphicsDevice();
     void finishGraphicsRecovery(bool wasVisible, int remainingChecks);
     void refreshOsd();
@@ -286,8 +287,8 @@ private:
     using AudioTargets = std::array<bool, kMaxMultiPanes>;
     AudioTargets audioTargets() const;
     void syncAudioTracks();
-    std::shared_ptr<mymedia::engine::EngineRuntime> m_runtime{};
     std::unique_ptr<mymedia::audio_sdl::SdlAudioDevice> m_audioDevice{};
+    std::shared_ptr<mymedia::engine::EngineRuntime> m_runtime{};
     mymedia::engine::EngineRuntimeStats m_runtimeStats{};
     mymedia::engine::AudioRouterStats m_audioStats{};
     VsyncScheduler* m_scheduler{};
@@ -296,6 +297,7 @@ private:
     QMetaObject::Connection m_sceneGraphInvalidatedConnection{};
     quint64 m_lostGeneration{};
     int m_deviceRecoveryAttempts{};
+    QElapsedTimer m_lastRecoverySuccessTimer{};
     bool m_deviceRecoveryPending{};
     bool m_forceSoftware{};
     void queuePaneEvent(int index, uint64_t generation, const mymedia::engine::PlayerEvent& event) noexcept;

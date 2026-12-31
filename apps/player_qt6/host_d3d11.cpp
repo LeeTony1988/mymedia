@@ -1,8 +1,8 @@
 #include "host_d3d11.h"
+#include <mymedia/base/log.h>
 #include <QQuickWindow>
 #include <QQuickGraphicsConfiguration>
-#include <mymedia/engine/d3d11_diagnostics.h>
-#include <QByteArray>
+#include "d3d11_diagnostics.h"
 #include <cstdio>
 
 #if defined(Q_OS_WIN)
@@ -17,11 +17,9 @@ namespace
 {
 #if defined(Q_OS_WIN)
 constexpr UINT kBaseDeviceFlags{D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT};
-constexpr char kDebugEnvironmentVariable[]{"MYMEDIA_D3D11_DEBUG"};
-
 bool d3d11DebugRequested() noexcept
 {
-    return qgetenv(kDebugEnvironmentVariable) == QByteArrayLiteral("1");
+    return mymedia::engine::d3d11::isD3D11DebugEnabled();
 }
 #endif
 } // namespace
@@ -67,8 +65,8 @@ bool HostD3D11Device::rebuild()
             nullptr, m_impl->m_context.GetAddressOf());
         if (FAILED(createResult))
         {
-            std::fprintf(stderr, "[D3D11_DEBUG] debug layer creation failed hr=0x%08lx; retrying without D3D11_CREATE_DEVICE_DEBUG\n",
-                static_cast<unsigned long>(createResult));
+            MYMEDIA_LOG_WARN("D3D11 debug layer creation failed hr=0x{:08x}; retrying without D3D11_CREATE_DEVICE_DEBUG",
+                static_cast<unsigned int>(createResult));
             m_impl->m_device.Reset();
             m_impl->m_context.Reset();
             deviceFlags = kBaseDeviceFlags;

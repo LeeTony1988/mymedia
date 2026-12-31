@@ -16,7 +16,7 @@
 #include <rhi/qrhi_platform.h>
 #include "d3d11_adapter.h"
 #include <d3d11_1.h>
-#include <mymedia/engine/d3d11_diagnostics.h>
+#include "d3d11_diagnostics.h"
 #endif
 #include "video_geometry.h"
 
@@ -25,6 +25,52 @@ using mymedia::engine::GpuVideoFrame;
 using mymedia::engine::NativePixelFormat;
 using mymedia::engine::VideoFrame;
 using VideoGeometry::VideoUniforms;
+
+#if defined(Q_OS_WIN)
+struct KeyedMutexGuard
+{
+    IDXGIKeyedMutex* m_mutex{};
+    UINT64 m_key{};
+    bool m_held{};
+    KeyedMutexGuard() = default;
+    KeyedMutexGuard(const KeyedMutexGuard&) = delete;
+    KeyedMutexGuard& operator=(const KeyedMutexGuard&) = delete;
+    KeyedMutexGuard(KeyedMutexGuard&&) = delete;
+    KeyedMutexGuard& operator=(KeyedMutexGuard&&) = delete;
+    void arm(IDXGIKeyedMutex* mutex, UINT64 key) noexcept
+    {
+        m_mutex = mutex;
+        m_key = key;
+        m_held = mutex != nullptr;
+    }
+    HRESULT release() noexcept
+    {
+        if (!m_held || !m_mutex)
+            return S_OK;
+        m_held = false;
+        return m_mutex->ReleaseSync(m_key);
+    }
+    ~KeyedMutexGuard() noexcept
+    {
+        if (m_held && m_mutex)
+            (void)m_mutex->ReleaseSync(m_key);
+    }
+};
+
+namespace mymedia::engine::d3d11
+{
+std::atomic<uint64_t>& qtDiagnosticIssues() noexcept
+{
+    static std::atomic<uint64_t> value{};
+    return value;
+}
+
+void resetQtDiagnosticIssues() noexcept
+{
+    qtDiagnosticIssues().store(0U, std::memory_order_relaxed);
+}
+}
+#endif
 
 namespace
 {
@@ -64,7 +110,8 @@ constexpr int kSingleSlice{1};
 constexpr int kBgraBytes{4};
 constexpr int kPlanarCount{3};
 constexpr int kSemiPlanarCount{2};
-constexpr std::size_t kMaxRetiredLeases{4U};
+constexpr uint32_t kMaxConsecutiveSyncFailures{3U};
+constexpr uint32_t kMaxPausedSyncTimeoutRetries{5U};
 constexpr int kInterleavedBytes{2};
 constexpr int kUniformBinding{0};
 constexpr int kTextureBindingBase{1};
@@ -143,14 +190,16 @@ const QRhiD3D11NativeHandles* d3dHandles(QRhi* rhi)
         ? static_cast<const QRhiD3D11NativeHandles*>(rhi->nativeHandles()) : nullptr;
 }
 
-bool deviceRemoved(QRhi* rhi)
+int32_t deviceRemovedReason(QRhi* rhi)
 {
     const QRhiD3D11NativeHandles* handles{d3dHandles(rhi)};
-    return handles && (!handles->dev || static_cast<ID3D11Device*>(handles->dev)->GetDeviceRemovedReason() != S_OK);
+    if (!handles || !handles->dev)
+        return 0;
+    return static_cast<int32_t>(static_cast<ID3D11Device*>(handles->dev)->GetDeviceRemovedReason());
 }
 
 #else
-bool deviceRemoved(QRhi*) { return false; }
+int32_t deviceRemovedReason(QRhi*) { return 0; }
 #endif
 
 void recycleFrameResources(VideoItem::FrameRecycler& recycler, VideoFrame& frame)
@@ -165,6 +214,39 @@ void recycleFrameResources(VideoItem::FrameRecycler& recycler, VideoFrame& frame
         recycler(std::const_pointer_cast<void>(lease));
     }
 }
+
+using LeaseHolder = VideoItem::SharedLeaseHolder;
+using Lease = std::shared_ptr<const void>;
+
+// A render call pins its own copy. Clearing or replacing the stored leases
+// never calls back into a renderer, even when the scene graph is suspended.
+struct RetiredLeases
+{
+    Lease m_active{};
+    Lease m_pending{};
+    std::shared_ptr<const VideoItem::FrameRecycler> m_recycler{};
+
+    void detachLocked(LeaseHolder& holder) noexcept
+    {
+        m_active = std::move(holder.m_activeLease);
+        m_pending = std::move(holder.m_pendingLease);
+        m_recycler = holder.m_recycler;
+    }
+
+    ~RetiredLeases() noexcept
+    {
+        if (!m_recycler || !*m_recycler)
+            return;
+        for (Lease* lease : {&m_active, &m_pending})
+        {
+            if (*lease)
+            {
+                try { (*m_recycler)(std::const_pointer_cast<void>(std::move(*lease))); }
+                catch (...) {} // Release locally if the recycler rejects the lease.
+            }
+        }
+    }
+};
 
 template<class Resource>
 void releaseRhiResource(std::unique_ptr<Resource>& resource)
@@ -193,8 +275,15 @@ class VideoItemRenderer final : public QObject, public QQuickRhiItemRenderer
 {
     Q_OBJECT
 public:
-    explicit VideoItemRenderer(VideoItem* item) : m_renderedFrames{item->m_renderedFrames}
+    explicit VideoItemRenderer(VideoItem* item) : m_renderedFrames{item->m_renderedFrames}, m_leaseHolder{item->m_leaseHolder}
     {
+        {
+            RetiredLeases retired{};
+            std::lock_guard lock{m_leaseHolder->m_mutex};
+            retired.detachLocked(*m_leaseHolder);
+            m_renderer = ++m_leaseHolder->m_rendererGeneration;
+            m_generation = ++m_leaseHolder->m_leaseGeneration;
+        }
         const auto updateBackend{[item](const QString& name) {
             if (item->m_backend == name)
                 return;
@@ -223,23 +312,46 @@ public:
             }
             emit item->framePresented(epoch);
         }, Qt::QueuedConnection);
-        connect(this, &VideoItemRenderer::sharedImportFailed, item, &VideoItem::sharedImportFailed, Qt::QueuedConnection);
-        connect(this, &VideoItemRenderer::graphicsDeviceLost, item, &VideoItem::graphicsDeviceLost, Qt::QueuedConnection);
+        const auto current{[holder = m_leaseHolder](quint64 renderer, quint64 generation) {
+            std::lock_guard lock{holder->m_mutex};
+            return holder->m_rendererGeneration == renderer && holder->m_leaseGeneration == generation;
+        }};
+        const auto currentRenderer{[holder = m_leaseHolder](quint64 renderer) {
+            std::lock_guard lock{holder->m_mutex};
+            return holder->m_rendererGeneration == renderer;
+        }};
+        connect(this, &VideoItemRenderer::sharedImportFailed, item,
+            [item, current](quint64 renderer, quint64 generation, quint64 epoch) {
+                if (current(renderer, generation))
+                    emit item->sharedImportFailed(epoch);
+            }, Qt::QueuedConnection);
+        connect(this, &VideoItemRenderer::graphicsDeviceLost, item,
+            [item, currentRenderer](quint64 renderer, qint32 reason) {
+                if (currentRenderer(renderer))
+                    emit item->graphicsDeviceLost(reason);
+            }, Qt::QueuedConnection);
     }
     ~VideoItemRenderer() override
     {
-        resetPipeline();
-        releaseRhiResource(m_vertices);
-        releaseRhiResource(m_uniforms);
-        releaseRhiResource(m_sampler);
+        try
+        {
+            resetPipeline();
+            releaseRhiResource(m_vertices);
+            releaseRhiResource(m_uniforms);
+            releaseRhiResource(m_sampler);
+        }
+        catch (...)
+        {
+            // The holder is independent of the QRhi cleanup path.
+        }
     }
 
 signals:
     void backendChanged(const QString& name);
     void renderStateChanged(quint64 revision, bool imported, quint64 rendered, bool released);
     void framePresented(quint64 revision, quint64 epoch);
-    void graphicsDeviceLost();
-    void sharedImportFailed(quint64 epoch);
+    void graphicsDeviceLost(quint64 rendererGeneration, qint32 reason);
+    void sharedImportFailed(quint64 rendererGeneration, quint64 leaseGeneration, quint64 epoch);
 
 private:
     void initialize(QRhiCommandBuffer* cb) override;
@@ -266,11 +378,16 @@ private:
     void releaseBindings();
     void resetPipeline();
     void onFrameSwapped();
-    void recycleFinalLeases();
-    void retireLease(std::shared_ptr<const void>& lease);
+    void dropLeases();
+    bool reportDeviceLoss();
     void updateUniforms(QRhiResourceUpdateBatch* updates, const QSize& viewport) const;
 
     QRhi* m_device{};
+    QRhi* m_cachedLuidRhi{};
+    uint64_t m_cachedAdapterLuid{};
+    bool m_cachedAdapterLuidValid{};
+    uint32_t m_consecutiveSyncFailures{};
+    uint32_t m_pausedTimeoutRetries{};
     QQuickWindow* m_window{};
     QMetaObject::Connection m_frameSwappedConnection{};
     quint64 m_revision{};
@@ -282,10 +399,9 @@ private:
     ComPtr<IDXGIKeyedMutex> m_sourceMutex{};
     ComPtr<ID3D11InfoQueue> m_debugQueue{};
 #endif
-    std::shared_ptr<const void> m_currentLease{};
-    using LeaseBatch = std::vector<std::shared_ptr<const void>>;
-    LeaseBatch m_retiredLeases{};
-    VideoItem::FrameRecycler m_recycleFrame{};
+    uint64_t m_renderer{};
+    uint64_t m_generation{};
+    bool m_skipped{};
     TextureInfo m_imported{};
     bool m_paused{};
     bool m_dirty{false};
@@ -305,6 +421,7 @@ private:
     std::array<QByteArray, kPlanarCount> m_packedPlanes{};
     std::unique_ptr<QRhiGraphicsPipeline> m_pipeline{};
     const std::shared_ptr<std::atomic<quint64>> m_renderedFrames;
+    const std::shared_ptr<VideoItem::SharedLeaseHolder> m_leaseHolder;
 };
 
 void VideoItemRenderer::releaseBindings()
@@ -325,11 +442,15 @@ void VideoItemRenderer::releaseBindings()
 
 void VideoItemRenderer::resetPipeline()
 {
+    dropLeases();
     disconnect(m_frameSwappedConnection);
     m_frameSwappedConnection = {};
     m_window = nullptr;
+    m_cachedLuidRhi = nullptr;
+    m_cachedAdapterLuid = 0U;
+    m_cachedAdapterLuidValid = false;
+    m_consecutiveSyncFailures = 0U;
     releaseBindings();
-    retireLease(m_frame.gpuFrame.frameLease);
     m_frame = {};
     m_slot.reset();
 #if defined(Q_OS_WIN)
@@ -338,8 +459,6 @@ void VideoItemRenderer::resetPipeline()
     m_sourceMutex.Reset();
 #endif
     m_clearPending = false;
-    retireLease(m_currentLease);
-    recycleFinalLeases();
 #if defined(Q_OS_WIN)
     mymedia::engine::d3d11::dumpDiagnostics(m_debugQueue.Get(), "qt-reset");
 #endif
@@ -351,29 +470,26 @@ void VideoItemRenderer::onFrameSwapped()
     m_captureTexture.Reset();
     mymedia::engine::d3d11::dumpDiagnostics(m_debugQueue.Get(), "qt-swap");
 #endif
-    recycleFinalLeases();
 }
 
-void VideoItemRenderer::recycleFinalLeases()
+void VideoItemRenderer::dropLeases()
 {
-    if (!m_recycleFrame || m_retiredLeases.empty())
-    {
-        m_retiredLeases.clear();
-        return;
-    }
-    auto batch{std::make_shared<LeaseBatch>()};
-    batch->swap(m_retiredLeases);
-    m_recycleFrame(std::move(batch));
+    RetiredLeases retired{};
+    std::lock_guard lock{m_leaseHolder->m_mutex};
+    if (m_renderer == m_leaseHolder->m_rendererGeneration && m_generation == m_leaseHolder->m_leaseGeneration)
+        retired.detachLocked(*m_leaseHolder);
 }
 
-void VideoItemRenderer::retireLease(std::shared_ptr<const void>& lease)
+bool VideoItemRenderer::reportDeviceLoss()
 {
-    if (!lease)
-        return;
-    // Bound the batch even if multiple synchronizations run before render().
-    if (m_retiredLeases.size() >= kMaxRetiredLeases)
-        recycleFinalLeases();
-    m_retiredLeases.push_back(std::move(lease));
+    const qint32 reason{deviceRemovedReason(rhi())};
+    if (!reason)
+        return false;
+#if defined(Q_OS_WIN)
+    mymedia::engine::d3d11::dumpDiagnostics(m_debugQueue.Get(), "qt-device-lost");
+#endif
+    emit graphicsDeviceLost(m_renderer, reason);
+    return true;
 }
 
 void VideoItemRenderer::initialize(QRhiCommandBuffer* cb)
@@ -395,22 +511,26 @@ void VideoItemRenderer::initialize(QRhiCommandBuffer* cb)
     if (m_device && m_device != rhi())
     {
         // A new RHI may follow synchronization of the first software frame.
+        {
+            RetiredLeases retired{};
+            std::lock_guard lock{m_leaseHolder->m_mutex};
+            retired.detachLocked(*m_leaseHolder);
+            m_renderer = ++m_leaseHolder->m_rendererGeneration;
+            m_generation = ++m_leaseHolder->m_leaseGeneration;
+        }
         releaseBindings();
-        if (!m_frame.gpuFrame.frameLease)
-            m_frame.gpuFrame = {};
-        retireLease(m_currentLease);
-        recycleFinalLeases();
+        m_consecutiveSyncFailures = 0U;
+        m_cachedLuidRhi = nullptr;
+        m_cachedAdapterLuid = 0U;
+        m_cachedAdapterLuidValid = false;
     }
     m_device = rhi();
-    if (deviceRemoved(m_device))
-    {
-        emit graphicsDeviceLost();
+    if (reportDeviceLoss())
         return;
-    }
 #if defined(Q_OS_WIN)
     const QRhiD3D11NativeHandles* handles{d3dHandles(m_device)};
     m_debugQueue.Reset();
-    if (handles && handles->dev && qEnvironmentVariableIntValue("MYMEDIA_D3D11_DEBUG") == 1)
+    if (handles && handles->dev && mymedia::engine::d3d11::isD3D11DebugEnabled())
     {
         ID3D11Device* device{static_cast<ID3D11Device*>(handles->dev)};
         device->QueryInterface(IID_PPV_ARGS(&m_debugQueue));
@@ -447,13 +567,23 @@ void VideoItemRenderer::synchronize(QQuickRhiItem* item)
         return;
     bool reset{};
     bool handled{};
+    RetiredLeases retired{};
     {
-        std::lock_guard lock{source->m_mutex};
+        std::scoped_lock lock{source->m_mutex, m_leaseHolder->m_mutex};
+        if (m_renderer != m_leaseHolder->m_rendererGeneration)
+            return;
+        if (m_generation != m_leaseHolder->m_leaseGeneration)
+        {
+            m_generation = m_leaseHolder->m_leaseGeneration;
+            m_consecutiveSyncFailures = 0U;
+            m_pausedTimeoutRetries = 0U;
+        }
         if (m_revision == source->m_revision && m_window)
             return;
         m_revision = source->m_revision;
+        m_pausedTimeoutRetries = 0U;
         m_paused = source->m_paused;
-        m_recycleFrame = source->m_recycleFrame;
+        m_skipped = false;
         if (!source->m_slot && !source->m_pendingFrame.valid())
         {
             if (!window->isExposed())
@@ -461,7 +591,6 @@ void VideoItemRenderer::synchronize(QQuickRhiItem* item)
             else
             {
                 // Defer cleanup of imported QRhi views to render(), outside GUI synchronization.
-                retireLease(m_currentLease);
                 m_clearPending = true;
             }
             handled = true;
@@ -479,13 +608,14 @@ void VideoItemRenderer::synchronize(QQuickRhiItem* item)
             if (source->m_pendingFrame.valid() || m_slot != source->m_slot)
             {
                 m_clearPending = false;
-                retireLease(m_frame.gpuFrame.frameLease);
+                retired.detachLocked(*m_leaseHolder);
                 m_frame = source->m_pendingFrame;
+                m_leaseHolder->m_pendingLease = std::move(m_frame.gpuFrame.frameLease);
                 source->m_pendingFrame.gpuFrame = {};
             }
             m_slot = source->m_slot;
             static const QMetaMethod gpuSignal{QMetaMethod::fromSignal(&VideoItem::gpuStateChanged)};
-            m_notifyLease = m_frame.gpuFrame.frameLease && source->isSignalConnected(gpuSignal);
+            m_notifyLease = m_leaseHolder->m_pendingLease && source->isSignalConnected(gpuSignal);
             m_notifyGpuState = source->m_gpuZeroCopyActive != static_cast<bool>(m_slot);
         }
     }
@@ -591,7 +721,7 @@ bool VideoItemRenderer::prepareGpuFrame()
     m_sourceTexture.Reset();
     m_sourceMutex.Reset();
     m_captureTexture.Reset();
-    if (gpu.sharedHandle && gpu.surfaceId && (gpu.valid() || m_currentLease))
+    if (gpu.sharedHandle && gpu.surfaceId)
     {
         // The cache belongs to this renderer's QRhi and is cleared on every device change.
         for (std::size_t index{}; index < m_views.size(); ++index)
@@ -610,9 +740,23 @@ bool VideoItemRenderer::prepareGpuFrame()
         if (!m_sourceTexture)
         {
             ComPtr<ID3D11Device1> importer{};
-            DXGI_ADAPTER_DESC desc{};
-            uint64_t luid{};
-            if (FAILED(D3D11Adapter::describe(device, desc, luid)) || luid != gpu.adapterLuid
+            if (m_cachedLuidRhi != m_device || !m_cachedAdapterLuidValid)
+            {
+                DXGI_ADAPTER_DESC desc{};
+                uint64_t luid{};
+                if (FAILED(D3D11Adapter::describe(device, desc, luid)))
+                    return false;
+                m_cachedLuidRhi = m_device;
+                m_cachedAdapterLuid = luid;
+                m_cachedAdapterLuidValid = true;
+                if (RenderTimingStore::m_enabled.load(std::memory_order_relaxed))
+                {
+                    RenderTimingStore& store{renderTimingStore()};
+                    std::lock_guard lock{store.m_mutex};
+                    ++store.m_telemetry.adapterDescribeCalls;
+                }
+            }
+            if (m_cachedAdapterLuid != gpu.adapterLuid
                 || FAILED(device->QueryInterface(IID_PPV_ARGS(&importer)))
                 || FAILED(importer->OpenSharedResource1(gpu.sharedHandle, IID_PPV_ARGS(&m_sourceTexture)))
                 || FAILED(m_sourceTexture.As(&m_sourceMutex)))
@@ -779,9 +923,8 @@ void VideoItemRenderer::updateUniforms(QRhiResourceUpdateBatch* updates, const Q
 void VideoItemRenderer::render(QRhiCommandBuffer* cb)
 {
     const QElapsedTimer renderTimer{startRenderTimer()};
-    if (deviceRemoved(rhi()))
+    if (reportDeviceLoss())
     {
-        emit graphicsDeviceLost();
         VideoFrame pendingCpu{};
         if (!m_slot)
             pendingCpu = std::move(m_frame);
@@ -796,8 +939,9 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
     if (m_clearPending)
     {
         m_clearPending = false;
+        m_pausedTimeoutRetries = 0U;
         releaseBindings();
-        retireLease(m_frame.gpuFrame.frameLease);
+        dropLeases();
         m_frame = {};
         m_slot.reset();
 #if defined(Q_OS_WIN)
@@ -808,38 +952,141 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
     }
     if (!m_vertices || m_device != rhi())
         initialize(cb);
-    const QSize size{renderTarget()->pixelSize()};
-    QRhiResourceUpdateBatch* updates{rhi()->nextResourceUpdateBatch()};
-    bool draw{m_pipeline && !m_dirty};
-    if (m_dirty && m_vertices)
-        draw = m_slot ? prepareGpuFrame() : m_frame.valid() && prepareCpuFrame(updates);
-    if (draw)
-        updateUniforms(updates, size);
+    if (m_skipped)
+        return;
 
     GpuVideoFrame& gpu{m_frame.gpuFrame};
+    const bool importing{m_slot && gpu.sharedHandle && gpu.surfaceId};
+    Lease renderLease{};
+    {
+        std::lock_guard lock{m_leaseHolder->m_mutex};
+        if (m_renderer != m_leaseHolder->m_rendererGeneration || m_generation != m_leaseHolder->m_leaseGeneration)
+            return;
+        renderLease = m_leaseHolder->m_pendingLease ? m_leaseHolder->m_pendingLease : m_leaseHolder->m_activeLease;
+    }
+    if (importing && !renderLease)
+        return;
+
+    const QSize size{renderTarget()->pixelSize()};
+    bool draw{m_pipeline && !m_dirty};
+    bool importFailed{};
+    if (m_dirty && m_vertices && m_slot)
+    {
+        draw = prepareGpuFrame();
+        importFailed = importing && !draw;
+    }
+    const auto rejectFrame{[this, &gpu, &renderLease, importFailed](bool syncFailure) {
+        if (syncFailure)
+        {
+            if (const auto poisoned{gpu.poisonFlag.lock()})
+                poisoned->store(true, std::memory_order_release);
+            ++m_consecutiveSyncFailures;
+        }
+        const bool lost{reportDeviceLoss()};
+        if (lost || importFailed || (m_paused && m_slot) || m_consecutiveSyncFailures >= kMaxConsecutiveSyncFailures)
+            emit sharedImportFailed(m_renderer, m_generation, m_frame.epoch);
+        renderLease.reset();
+        dropLeases();
+        m_frame = {};
+        m_slot.reset();
+        releaseBindings();
 #if defined(Q_OS_WIN)
-    const bool shared{draw && gpu.sharedHandle && m_sourceMutex};
+        m_sourceTexture.Reset();
+        m_sourceMutex.Reset();
+        m_captureTexture.Reset();
+#endif
+        m_skipped = true;
+        emit renderStateChanged(m_revision, false, 0U, true);
+    }};
+    if (importFailed)
+    {
+        rejectFrame(false);
+        return;
+    }
+#if defined(Q_OS_WIN)
+    const bool shared{draw && importing && m_sourceMutex};
     const bool capture{shared && m_paused && m_captureTexture};
+    KeyedMutexGuard mutexGuard{};
+    if (shared)
+    {
+        // Acquire before beginPass: a timeout must not clear the last image
+        // or leave a partially recorded QRhi pass. Keep a paused landing for retry.
+        const HRESULT acquire{m_sourceMutex->AcquireSync(gpu.mutexKey, kMaxReadWaitMs)};
+        if (acquire == WAIT_TIMEOUT)
+        {
+            if (m_paused)
+            {
+                ++m_pausedTimeoutRetries;
+                const bool deviceLost{reportDeviceLoss()};
+                if (deviceLost)
+                {
+                    rejectFrame(true);
+                    return;
+                }
+                if (m_pausedTimeoutRetries > kMaxPausedSyncTimeoutRetries)
+                {
+                    const quint64 epoch{m_frame.epoch};
+                    renderLease.reset();
+                    dropLeases();
+                    m_frame = {};
+                    m_slot.reset();
+#if defined(Q_OS_WIN)
+                    m_sourceTexture.Reset();
+                    m_sourceMutex.Reset();
+#endif
+                    m_pausedTimeoutRetries = 0U;
+                    m_skipped = true;
+                    emit sharedImportFailed(m_renderer, m_generation, epoch);
+                    emit renderStateChanged(m_revision, false, 0U, true);
+                    return;
+                }
+                update();
+            }
+            else
+            {
+                if (reportDeviceLoss())
+                {
+                    rejectFrame(true);
+                    return;
+                }
+                renderLease.reset();
+                dropLeases();
+                m_frame = {};
+                m_slot.reset();
+                m_dirty = false;
+                m_skipped = true;
+            }
+            emit renderStateChanged(m_revision, false, 0U, !m_paused);
+            return;
+        }
+        if (acquire != S_OK)
+        {
+            rejectFrame(true);
+            return;
+        }
+        mutexGuard.arm(m_sourceMutex.Get(), gpu.mutexKey);
+    }
 #else
     constexpr bool shared{false};
     constexpr bool capture{false};
 #endif
+    QRhiResourceUpdateBatch* updates{rhi()->nextResourceUpdateBatch()};
+    if (m_dirty && m_vertices && !m_slot)
+        draw = m_frame.valid() && prepareCpuFrame(updates);
+    if (draw)
+        updateUniforms(updates, size);
     QRhiCommandBuffer::BeginPassFlags flags{};
     if (shared)
         flags |= QRhiCommandBuffer::ExternalContent;
     cb->beginPass(renderTarget(), Qt::black, {kClearDepth, 0}, updates, flags);
 #if defined(Q_OS_WIN)
-    if (shared)
+    if (capture)
     {
         cb->beginExternal();
-        draw = m_sourceMutex->AcquireSync(gpu.mutexKey, kMaxReadWaitMs) == S_OK;
-        if (draw && capture)
-        {
-            const QElapsedTimer captureTimer{startRenderTimer()};
-            ID3D11DeviceContext* context{static_cast<ID3D11DeviceContext*>(d3dHandles(m_device)->context)};
-            context->CopyResource(m_captureTexture.Get(), m_sourceTexture.Get());
-            VideoItem::recordTiming(VideoItem::TimingKind::SnapshotCapture, captureTimer);
-        }
+        const QElapsedTimer captureTimer{startRenderTimer()};
+        ID3D11DeviceContext* context{static_cast<ID3D11DeviceContext*>(d3dHandles(m_device)->context)};
+        context->CopyResource(m_captureTexture.Get(), m_sourceTexture.Get());
+        VideoItem::recordTiming(VideoItem::TimingKind::SnapshotCapture, captureTimer);
         cb->endExternal();
     }
 #endif
@@ -854,48 +1101,44 @@ void VideoItemRenderer::render(QRhiCommandBuffer* cb)
         cb->draw(kVertexCount);
     }
 #if defined(Q_OS_WIN)
-    if (shared && draw)
+    if (shared)
     {
-        // beginExternal executes recorded QRhi commands, including Draw, on the immediate context.
+        // Execute Draw on the immediate context before returning the key.
         cb->beginExternal();
-        draw = m_sourceMutex->ReleaseSync(gpu.mutexKey) == S_OK;
+        const HRESULT released{mutexGuard.release()};
         cb->endExternal();
+        if (released != S_OK)
+        {
+            cb->endPass();
+            rejectFrame(true);
+            return;
+        }
+        m_consecutiveSyncFailures = 0U;
+        m_pausedTimeoutRetries = 0U;
     }
 #endif
     cb->endPass();
-
     if (draw)
+        m_pausedTimeoutRetries = 0U;
+    if (draw && shared && !capture)
     {
-        if (gpu.frameLease)
-        {
-            retireLease(m_currentLease);
-            m_currentLease = std::move(gpu.frameLease);
-        }
-        if (!shared || capture)
-        {
-            retireLease(m_currentLease);
-#if defined(Q_OS_WIN)
-            m_sourceTexture.Reset();
-            m_sourceMutex.Reset();
-#endif
-        }
-        if (capture)
-        {
-            gpu = {};
-            std::lock_guard lock{m_slot->m_mutex};
-            m_slot->m_frame = m_frame;
-            m_slot->m_info = m_imported;
-        }
+        std::lock_guard lock{m_leaseHolder->m_mutex};
+        if (m_generation == m_leaseHolder->m_leaseGeneration && m_leaseHolder->m_pendingLease == renderLease)
+            m_leaseHolder->m_activeLease = std::move(m_leaseHolder->m_pendingLease);
     }
-    else if (gpu.sharedHandle)
+    if (draw && capture)
     {
-        emit sharedImportFailed(m_frame.epoch);
-        retireLease(gpu.frameLease);
-        retireLease(m_currentLease);
         gpu = {};
-        releaseBindings();
+        renderLease.reset();
+        dropLeases();
+#if defined(Q_OS_WIN)
+        m_sourceTexture.Reset();
+        m_sourceMutex.Reset();
+#endif
+        std::lock_guard lock{m_slot->m_mutex};
+        m_slot->m_frame = m_frame;
+        m_slot->m_info = m_imported;
     }
-    recycleFinalLeases();
     const quint64 rendered{draw ? m_renderedFrames->fetch_add(1U, std::memory_order_relaxed) + 1U : 0U};
     if (m_notifyLease || m_notifyGpuState || (!draw && m_slot) || (draw && rendered % kRenderedSignalStride == 0U))
         emit renderStateChanged(m_revision, draw && m_imported.m_nativeTexture, rendered, m_notifyLease);
@@ -913,8 +1156,22 @@ VideoItem::VideoItem(QQuickItem* parent) : QQuickRhiItem{parent}
 VideoItem::~VideoItem()
 {
     // Stop the borrowed sink before the mailbox or QObject base is destroyed.
-    emit aboutToDetach();
-    recycleFrameResources(m_recycleFrame, m_pendingFrame);
+    try
+    {
+        emit aboutToDetach();
+    }
+    catch (...) {}
+    try
+    {
+        RetiredLeases retired{};
+        {
+            std::lock_guard lock{m_leaseHolder->m_mutex};
+            ++m_leaseHolder->m_leaseGeneration;
+            retired.detachLocked(*m_leaseHolder);
+        }
+        recycleFrameResources(m_recycleFrame, m_pendingFrame);
+    }
+    catch (...) {}
 }
 
 QQuickRhiItemRenderer* VideoItem::createRenderer()
@@ -1010,9 +1267,15 @@ void VideoItem::submitGpuFrame(const GpuVideoFrame& frame)
 
 void VideoItem::setFrameRecycler(FrameRecycler recycler)
 {
-    std::lock_guard lock{m_mutex};
-    m_recycleFrame = std::move(recycler);
-    ++m_revision;
+    {
+        std::lock_guard lock{m_mutex};
+        m_recycleFrame = recycler;
+        ++m_revision;
+    }
+    {
+        std::lock_guard lock{m_leaseHolder->m_mutex};
+        m_leaseHolder->m_recycler = std::make_shared<const FrameRecycler>(std::move(recycler));
+    }
 }
 
 void VideoItem::setPaneActive(bool active)
@@ -1147,8 +1410,11 @@ void VideoItem::clear()
     VideoFrame previous{};
     FrameRecycler recycler{};
     bool gpuStateWasActive{};
+    RetiredLeases retired{};
     {
-        std::lock_guard lock{m_mutex};
+        std::scoped_lock lock{m_mutex, m_leaseHolder->m_mutex};
+        ++m_leaseHolder->m_leaseGeneration;
+        retired.detachLocked(*m_leaseHolder);
         std::swap(previous, m_pendingFrame);
         recycler = m_recycleFrame;
         m_slot.reset();

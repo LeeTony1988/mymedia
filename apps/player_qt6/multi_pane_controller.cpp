@@ -37,6 +37,7 @@ constexpr int kForcePaused{3};
 constexpr double kBytesPerKiB{1024.0};
 constexpr double kBytesPerMiB{kBytesPerKiB * kBytesPerKiB};
 constexpr int kPercent{100};
+constexpr int kDeviceRecoveryCooldownMs{60000};
 constexpr int kCentiseconds{100};
 constexpr int kSecondsPerMinute{60};
 constexpr int kClockDigits{2};
@@ -116,11 +117,17 @@ struct MultiPaneController::PaneObserver final : mymedia::engine::IPlayerObserve
     uint64_t m_generation{};
     void onEvent(const mymedia::engine::PlayerEvent& event) noexcept override
     {
-        if (const std::shared_ptr<QObject> target{m_queue.lock()})
-            QMetaObject::invokeMethod(target.get(), [owner = m_owner, index = m_index, generation = m_generation, event] {
-                if (owner)
-                    owner->queuePaneEvent(index, generation, event);
-            }, Qt::QueuedConnection);
+        try
+        {
+            if (const std::shared_ptr<QObject> target{m_queue.lock()})
+                QMetaObject::invokeMethod(target.get(), [owner = m_owner, index = m_index, generation = m_generation, event] {
+                    if (owner)
+                        owner->queuePaneEvent(index, generation, event);
+                }, Qt::QueuedConnection);
+        }
+        catch (...)
+        {
+        }
     }
 };
 
@@ -420,6 +427,7 @@ void MultiPaneController::finishAsyncOpen(int index, uint64_t requestId, const m
         std::lock_guard lock{m_sessionMutex};
         pane.m_session = std::move(session);
     }
+    bindGraphicsSignals(index);
     pane.m_capabilities = capabilities;
     if (capabilities.isLive)
     {
@@ -548,13 +556,46 @@ void MultiPaneController::setPanePaused(int index, bool paused)
         emit focusedPaneChanged();
 }
 
+void MultiPaneController::bindGraphicsSignals(int index)
+{
+    Pane& pane{m_panes[static_cast<std::size_t>(index)]};
+    VideoItem* item{pane.m_item};
+    if (!item)
+        return;
+    disconnect(pane.m_deviceLostConnection);
+    disconnect(pane.m_importFailureConnection);
+    const quint64 generation{m_hostDevice ? m_hostDevice->generation() : 0U};
+    pane.m_deviceLostConnection = connect(item, &VideoItem::graphicsDeviceLost, this,
+        [this, index, item, generation](qint32 reason) {
+            if (m_panes[index].m_item == item && m_hostDevice && generation == m_hostDevice->generation())
+                checkGraphicsDevice(reason);
+        });
+    const uint64_t sessionGeneration{pane.m_sessionGeneration};
+    pane.m_importFailureConnection = connect(item, &VideoItem::sharedImportFailed, this,
+        [this, index, item, sessionGeneration, generation](quint64 epoch) {
+            Pane& failed{m_panes[static_cast<std::size_t>(index)]};
+            if (m_shutdown || m_deviceRecoveryPending || (m_hostDevice && generation != m_hostDevice->generation())
+                || failed.m_item != item || failed.m_sessionGeneration != sessionGeneration
+                || !failed.m_session || failed.m_session->stats().streamEpoch != epoch)
+                return;
+            failed.m_session->setHwDecodePreference(mymedia::engine::HwDecodePreference::Disabled);
+            if (failed.m_object->seekable())
+                seekPane(failed, failed.m_object->positionSec(), mymedia::engine::SeekMode::Accurate);
+        });
+}
+
 void MultiPaneController::attachPaneVideoItem(int index, VideoItem* item)
 {
     if (index < 0 || index >= kMaxMultiPanes)
         return;
     Pane& pane{m_panes[static_cast<std::size_t>(index)]};
+    const bool replacedItem{pane.m_item && pane.m_item != item};
     if (pane.m_item && pane.m_item != item)
+    {
         savePausedFrame(pane);
+        pane.m_item->setPaneActive(false);
+        pane.m_item->clear();
+    }
     disconnect(pane.m_detachConnection);
     disconnect(pane.m_framePresentedConnection);
     disconnect(pane.m_deviceLostConnection);
@@ -563,21 +604,11 @@ void MultiPaneController::attachPaneVideoItem(int index, VideoItem* item)
     if (item)
     {
         pane.m_detachConnection = connect(item, &VideoItem::aboutToDetach, this, [this, index, item] {
-            detachPaneVideoItem(index, item);
+            detachPaneVideoItem(index, item, true);
         });
         pane.m_framePresentedConnection = connect(item, &VideoItem::framePresented, this,
             [this, index](quint64 epoch) { confirmPausedLanding(index, epoch); });
-        pane.m_deviceLostConnection = connect(item, &VideoItem::graphicsDeviceLost, this,
-            &MultiPaneController::checkGraphicsDevice);
-        pane.m_importFailureConnection = connect(item, &VideoItem::sharedImportFailed, this,
-            [this, index, item](quint64 epoch) {
-                Pane& failed{m_panes[static_cast<std::size_t>(index)]};
-                if (failed.m_item != item || !failed.m_session || failed.m_session->stats().streamEpoch != epoch)
-                    return;
-                failed.m_session->setHwDecodePreference(mymedia::engine::HwDecodePreference::Disabled);
-                if (failed.m_object->seekable())
-                    seekPane(failed, failed.m_object->positionSec(), mymedia::engine::SeekMode::Accurate);
-            });
+        bindGraphicsSignals(index);
         pane.m_rendered = item->renderedFrames();
         item->setFrameRecycler([runtime = std::weak_ptr<mymedia::engine::EngineRuntime>{m_runtime}](std::shared_ptr<void> buffer) {
             if (const std::shared_ptr<mymedia::engine::EngineRuntime> engine{runtime.lock()})
@@ -586,7 +617,11 @@ void MultiPaneController::attachPaneVideoItem(int index, VideoItem* item)
         item->setPaneActive(pane.m_visible && !m_windowSuspended && !m_deviceRecoveryPending);
         item->setPausedSnapshot(pane.m_paused);
         if (pane.m_paused && pane.m_waitForLanding)
+        {
             item->preparePausedSeekFrame();
+            if (replacedItem && pane.m_object->seekable())
+                seekPane(pane, pane.m_object->positionSec(), mymedia::engine::SeekMode::Accurate);
+        }
         else if (pane.m_paused && pane.m_visible && !m_windowSuspended)
         {
             restorePausedFrame(pane);
@@ -597,14 +632,22 @@ void MultiPaneController::attachPaneVideoItem(int index, VideoItem* item)
     updateScheduling(index);
 }
 
-void MultiPaneController::detachPaneVideoItem(int index, VideoItem* item)
+void MultiPaneController::detachPaneVideoItem(int index, VideoItem* item, bool destroying)
 {
     if (index < 0 || index >= kMaxMultiPanes)
         return;
     Pane& pane{m_panes[static_cast<std::size_t>(index)]};
     if (!item || pane.m_item == item)
     {
-        savePausedFrame(pane);
+        if (!destroying)
+        {
+            savePausedFrame(pane);
+            if (pane.m_item)
+            {
+                pane.m_item->setPaneActive(false);
+                pane.m_item->clear();
+            }
+        }
         disconnect(pane.m_detachConnection);
         disconnect(pane.m_framePresentedConnection);
         disconnect(pane.m_deviceLostConnection);
@@ -1142,7 +1185,7 @@ void MultiPaneController::attachWindow(QQuickWindow* window)
     // The callback runs on the GUI thread, even when swapchain creation fails
     // before any VideoItem can render. Recheck the currently bound device.
     m_sceneGraphInvalidatedConnection = connect(window, &QQuickWindow::sceneGraphInvalidated,
-        this, &MultiPaneController::checkGraphicsDevice, Qt::QueuedConnection);
+        this, [this] { checkGraphicsDevice(); }, Qt::QueuedConnection);
     if (!window->isSceneGraphInitialized() && !m_hostDevice->configureWindow(window))
         checkGraphicsDevice();
 }
@@ -1152,10 +1195,16 @@ bool MultiPaneController::graphicsRecoveryActive() const noexcept
     return m_deviceRecoveryPending;
 }
 
-void MultiPaneController::checkGraphicsDevice()
+void MultiPaneController::checkGraphicsDevice(qint32 reason)
 {
-    if (!m_shutdown && !m_deviceRecoveryPending && m_hostDevice && !m_forceSoftware)
-        notifyGraphicsDeviceLost(m_hostDevice->generation(), m_hostDevice->deviceRemovedReason());
+    if (m_shutdown || m_deviceRecoveryPending || m_forceSoftware || !m_hostDevice)
+        return;
+    if (reason == 0)
+        reason = static_cast<qint32>(m_runtime ? m_runtime->decodeDeviceRemovedReason() : 0);
+    if (reason == 0)
+        reason = m_hostDevice->deviceRemovedReason();
+    if (reason != 0)
+        notifyGraphicsDeviceLost(m_hostDevice->generation(), reason);
 }
 
 void MultiPaneController::notifyGraphicsDeviceLost(quint64 generation, qint32 reason)
@@ -1165,6 +1214,9 @@ void MultiPaneController::notifyGraphicsDeviceLost(quint64 generation, qint32 re
     if (!reason || m_shutdown || m_deviceRecoveryPending || m_forceSoftware || !m_hostDevice
         || generation != m_hostDevice->generation() || generation == m_lostGeneration)
         return;
+    if (m_lastRecoverySuccessTimer.isValid()
+        && m_lastRecoverySuccessTimer.elapsed() >= kDeviceRecoveryCooldownMs)
+        m_deviceRecoveryAttempts = 0;
     m_lostGeneration = generation;
     m_deviceRecoveryPending = true;
     qWarning() << "D3D11 device lost, generation" << generation << "HRESULT"
@@ -1197,6 +1249,8 @@ void MultiPaneController::finishGraphicsRecovery(bool wasVisible, int remainingC
 {
     if (m_shutdown || !m_deviceRecoveryPending)
         return;
+    if (remainingChecks == kDeviceDrainChecks)
+        (void)m_runtime->drainRetiredVideoBuffers(std::chrono::milliseconds{0});
     const bool drained{m_runtime->hostD3D11DeviceDrained()};
     if (!drained && remainingChecks > 0)
     {
@@ -1213,6 +1267,7 @@ void MultiPaneController::finishGraphicsRecovery(bool wasVisible, int remainingC
     }
     if (restored)
     {
+        m_lastRecoverySuccessTimer.start();
         m_runtime->configureHostD3D11Device(m_hostDevice->nativeDevice(), m_hostDevice->nativeContext(),
             m_hostDevice->adapterLuid());
         qInfo() << "Restored D3D11 device, generation" << m_hostDevice->generation();
@@ -1225,16 +1280,23 @@ void MultiPaneController::finishGraphicsRecovery(bool wasVisible, int remainingC
         qWarning() << "Switching to software decode and Qt-owned graphics, drained" << drained;
     }
     m_scheduler->setWindow(m_window);
-    if (!wasVisible && m_window)
+    const bool currentlyVisible{m_window && m_window->isVisible() && m_window->isExposed()
+        && m_window->visibility() != QWindow::Hidden && m_window->visibility() != QWindow::Minimized};
+    if (!currentlyVisible && m_window)
         m_scheduler->setWindowSuspended(true);
+    else if (currentlyVisible)
+        m_scheduler->setWindowSuspended(false);
     m_windowSuspended = m_scheduler->isWindowSuspended();
     m_deviceRecoveryPending = false;
     for (Pane& pane : m_panes)
     {
+        bindGraphicsSignals(pane.m_object->paneIndex());
         if (!pane.m_session)
             continue;
         if (m_forceSoftware)
             pane.m_session->setHwDecodePreference(mymedia::engine::HwDecodePreference::Disabled);
+        else if (restored)
+            pane.m_session->setHwDecodePreference(engineHwPreference(pane.m_hwPreference));
         setPaneActive(pane, pane.m_visible && !m_windowSuspended);
     }
 }
@@ -1717,6 +1779,7 @@ void MultiPaneController::saveWindowSize(int width, int height)
 }
 
 void MultiPaneController::queuePaneEvent(int index, uint64_t generation, const mymedia::engine::PlayerEvent& event) noexcept
+try
 {
     QMetaObject::invokeMethod(this, [this, index, generation, event] {
         if (index < 0 || index >= kMaxMultiPanes || m_shutdown)
@@ -1790,6 +1853,9 @@ void MultiPaneController::queuePaneEvent(int index, uint64_t generation, const m
         }
         default: break;
         } }, Qt::AutoConnection);
+}
+catch (...)
+{
 }
 
 bool MultiPaneController::protocolBackendAvailable() const noexcept

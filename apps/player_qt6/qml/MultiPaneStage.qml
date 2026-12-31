@@ -60,7 +60,7 @@ Item {
                 anchors.margins: pane.border.width
                 visible: pane.dataSource.hasVideo && !pane.statusVisible
                 Component.onCompleted: root.controller.attachPaneVideoItem(pane.index, this)
-                Component.onDestruction: root.controller.detachPaneVideoItem(pane.index, this)
+                Component.onDestruction: root.controller.detachPaneVideoItem(pane.index, this, true)
             }
             // Keep background gestures behind interactive card controls.
             Item {

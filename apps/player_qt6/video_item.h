@@ -28,6 +28,7 @@ public:
         std::vector<std::int64_t> synchronizeUs{};
         std::vector<std::int64_t> snapshotCaptureUs{};
         std::vector<std::int64_t> renderUs{};
+        uint64_t adapterDescribeCalls{};
     };
     struct SnapshotSlot;
     struct PausedFrame
@@ -48,6 +49,15 @@ public:
     void onVideoFrame(mymedia::engine::VideoFrame frame) override;
     void submitGpuFrame(const mymedia::engine::GpuVideoFrame& frame);
     using FrameRecycler = std::function<void(std::shared_ptr<void>)>;
+    struct SharedLeaseHolder
+    {
+        std::mutex m_mutex{};
+        std::shared_ptr<const void> m_activeLease{};
+        std::shared_ptr<const void> m_pendingLease{};
+        std::shared_ptr<const FrameRecycler> m_recycler{};
+        uint64_t m_leaseGeneration{};
+        uint64_t m_rendererGeneration{};
+    };
     void setFrameRecycler(FrameRecycler recycler);
     Q_INVOKABLE void setPaneActive(bool active);
     Q_INVOKABLE void setPausedSnapshot(bool paused);
@@ -74,7 +84,7 @@ signals:
     void renderedFramesChanged();
     void gpuStateChanged();
     void framePresented(quint64 epoch);
-    void graphicsDeviceLost();
+    void graphicsDeviceLost(qint32 reason);
     void sharedImportFailed(quint64 epoch);
     void aboutToDetach();
 
@@ -106,5 +116,6 @@ private:
     QString m_backend{};
     // A scene graph renderer may outlive its GUI item.
     const std::shared_ptr<std::atomic<quint64>> m_renderedFrames{std::make_shared<std::atomic<quint64>>(0U)};
+    const std::shared_ptr<SharedLeaseHolder> m_leaseHolder{std::make_shared<SharedLeaseHolder>()};
 };
 #endif
