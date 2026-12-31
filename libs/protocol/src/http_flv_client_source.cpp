@@ -66,18 +66,9 @@ public:
                     return m_transport.unauthorized(line);
                 if (code != kSuccess)
                     return Status::Error(ErrorCode::OpenFailed, "HTTP stream request rejected");
-                if (lower(headerValue(line, "transfer-encoding")).find("chunked") != std::string::npos)
-                    m_state = State::Chunk;
-                else
-                {
-                    m_state = State::Raw;
-                    const View length{headerValue(line, "content-length")};
-                    m_closeDelimited = length.empty();
-                    if (!m_closeDelimited && !parseInteger(length, m_remaining))
-                        return invalid("Invalid HTTP content length");
-                    if (!m_remaining)
-                        return endOfBody();
-                }
+                const Status framing{parseFraming(line)};
+                if (!framing.ok())
+                    return framing;
             }
             else if (m_state == State::BodyEnd)
             {
@@ -109,6 +100,49 @@ public:
     }
 
 private:
+    Status parseFraming(View headers)
+    {
+        take(headers, '\n');
+        bool chunked{};
+        bool hasLength{};
+        while (!headers.empty())
+        {
+            View field{take(headers, '\n')};
+            const std::string key{lower(take(field, ':'))};
+            if (trim(key) != key)
+                return invalid("Invalid HTTP field name");
+            field = trim(field);
+            if (key == "transfer-encoding")
+            {
+                // No transfer decoder other than chunked is installed. Reject
+                // unknown, repeated and non-final codings, including split fields.
+                for (;;)
+                {
+                    const bool last{field.find(',') == View::npos};
+                    const std::string coding{lower(trim(take(field, ',')))};
+                    if (chunked || coding != "chunked")
+                        return invalid("Unsupported HTTP transfer encoding");
+                    chunked = true;
+                    if (last)
+                        break;
+                }
+            }
+            else if (key == "content-length")
+            {
+                std::size_t length{};
+                if (!parseInteger(field, length) || (hasLength && length != m_remaining))
+                    return invalid("Invalid HTTP content length");
+                hasLength = true;
+                m_remaining = length;
+            }
+        }
+        if (chunked && hasLength)
+            return invalid("Conflicting HTTP body framing");
+        m_state = chunked ? State::Chunk : State::Raw;
+        m_closeDelimited = !chunked && !hasLength;
+        return hasLength && !m_remaining ? endOfBody() : Status{};
+    }
+
     Status endOfBody() const
     {
         if (!m_flv.atTagBoundary())

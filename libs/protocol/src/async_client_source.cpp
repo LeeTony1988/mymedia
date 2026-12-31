@@ -25,6 +25,7 @@ using Context = asio::io_context;
 using Strand = asio::strand<Context::executor_type>;
 using Millis = std::chrono::milliseconds;
 constexpr std::size_t kReadBlock{32U * 1024U};
+constexpr std::chrono::seconds kStableMediaWindow{1};
 constexpr uint32_t kTeardownReplyTimeoutMs{250U};
 
 struct Connection
@@ -54,10 +55,12 @@ using Link = std::shared_ptr<Connection>;
 // Only the strand mutates wire state. The callback gate protects the borrowed
 // sink across detach, including detach from inside a callback. Pending socket
 // operations retain their buffers and only a weak reference to the session.
-struct Session final : Transport, std::enable_shared_from_this<Session>
+struct Session final : Transport, PoolClient, std::enable_shared_from_this<Session>
 {
-    Session(std::shared_ptr<Context> context, ParsedUrl url, ReconnectPolicy policy, engine::IMediaPacketSink* sink, engine::StreamEpoch epoch)
-        : m_context{std::move(context)}, m_strand{asio::make_strand(*m_context)}, m_retry{m_strand}, m_url{std::move(url)}, m_policy{policy}, m_sink{sink}, m_epoch{epoch}, m_delay{static_cast<double>(std::min(policy.initialDelayMs, policy.maxDelayMs))} {}
+    Session(std::shared_ptr<Context> context, ParsedUrl url, ReconnectPolicy policy, engine::IMediaPacketSink* sink,
+            engine::StreamEpoch epoch)
+        : m_context{std::move(context)}, m_strand{asio::make_strand(*m_context)}, m_retry{m_strand}, m_url{std::move(url)}, m_policy{policy},
+          m_sink{sink}, m_epoch{epoch}, m_delay{static_cast<double>(std::min(policy.initialDelayMs, policy.maxDelayMs))} {}
 
     ~Session() override
     {
@@ -107,7 +110,6 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         std::lock_guard lock{m_gate};
         if (!m_sink)
             return;
-        healthy();
         // The FLV parser accumulates sequence headers per connection. A
         // reconnect may announce video before audio. Wait for the first
         // packet before committing a removal, avoiding a transient track loss.
@@ -159,7 +161,19 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         // SDP can arrive before a challenged SETUP or PLAY. Only media
         // confirms progress through the entire handshake.
         m_auth.authenticated();
-        healthy();
+        const std::chrono::steady_clock::time_point now{std::chrono::steady_clock::now()};
+        if (!m_firstMedia)
+        {
+            m_firstMedia = now;
+            if (m_stats.packetsEmitted)
+            {
+                m_sink->onDiscontinuity();
+                if (!m_sink)
+                    return;
+            }
+        }
+        if (m_url.protocol != ProtocolType::Rtsp || now - *m_firstMedia >= kStableMediaWindow)
+            healthy();
         if (m_pendingConfig)
         {
             publishConfig(std::move(*m_pendingConfig));
@@ -173,23 +187,45 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         m_sink->onPacket(std::move(packet));
     }
 
-    void cancel()
+    void poolStopping() override
+    {
+        // Keep all terminal callbacks on the strand, including when stop()
+        // originates inside a packet callback. An explicit detach still wins.
+        asio::post(m_strand, [weak = weak_from_this()] {
+            const std::shared_ptr<Session> self{weak.lock()};
+            if (!self)
+                return;
+            self->closeTransport();
+            std::lock_guard lock{self->m_gate};
+            if (self->m_cancelled.exchange(true))
+                return;
+            self->m_stats.connected = false;
+            self->m_stats.lastError = Status::Error(ErrorCode::Aborted, "I/O pool stopped");
+            if (engine::IMediaPacketSink* sink{std::exchange(self->m_sink, nullptr)})
+                sink->onSourceError(self->m_stats.lastError, self->m_epoch);
+        });
+    }
+
+    void closeTransport()
+    {
+        m_retry.cancel();
+        if (m_link)
+            std::exchange(m_link, {})->close();
+        m_wire.reset();
+    }
+
+    void cancel(engine::IMediaPacketSink* expected = nullptr)
     {
         {
             std::lock_guard lock{m_gate};
-            if (m_cancelled.exchange(true))
+            if ((expected && m_sink != expected) || m_cancelled.exchange(true))
                 return;
             m_sink = nullptr;
             m_stats.connected = false;
         }
         asio::post(m_strand, [weak = weak_from_this()] {
             if (const std::shared_ptr<Session> self{weak.lock()})
-            {
-                self->m_retry.cancel();
-                if (self->m_link)
-                    std::exchange(self->m_link, {})->close();
-                self->m_wire.reset();
-            }
+                self->closeTransport();
         });
     }
 
@@ -237,7 +273,10 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
                 return;
             }
             m_stats.lastError = status;
-            if (authResult == AuthResult::TerminalFailure || !m_policy.enabled
+            const bool permanentHttpError{m_url.protocol == ProtocolType::HttpFlv
+                && (status.code == ErrorCode::InvalidArgument || status.code == ErrorCode::NotSupported
+                    || status.code == ErrorCode::ResourceExhausted)};
+            if (permanentHttpError || authResult == AuthResult::TerminalFailure || !m_policy.enabled
                 || (m_policy.maxRetries && m_consecutiveFailures >= m_policy.maxRetries))
             {
                 engine::IMediaPacketSink* sink{std::exchange(m_sink, nullptr)};
@@ -290,6 +329,7 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
         const auto link{std::make_shared<Connection>(m_strand, m_policy)};
         m_link = link;
         m_healthy = false;
+        m_firstMedia.reset();
         deadline(link, m_policy.connectTimeoutMs);
         link->m_resolver.async_resolve(m_url.host, std::to_string(m_url.port), [weak = weak_from_this(), link](const Error& ec, Tcp::resolver::results_type results) {
             const std::shared_ptr<Session> self{weak.lock()};
@@ -420,6 +460,7 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
     uint64_t m_timerGeneration{};
     uint32_t m_consecutiveFailures{};
     bool m_healthy{};
+    std::optional<std::chrono::steady_clock::time_point> m_firstMedia{};
     std::atomic<bool> m_cancelled{};
     ClientAuth m_auth{};
     AuthResult m_authResult{AuthResult::None};
@@ -486,7 +527,9 @@ Status AsyncClientSource::attachSink(engine::IMediaPacketSink* sink, engine::Str
     std::shared_ptr<Context> context{PoolAccess::context(*m_impl->m_pool)};
     if (!context)
         return Status::Error(ErrorCode::Aborted, "I/O pool stopped");
-    auto session{std::make_shared<Session>(std::move(context), m_impl->m_url, policy, sink, epoch)};
+    auto session{std::make_shared<Session>(context, m_impl->m_url, policy, sink, epoch)};
+    if (!PoolAccess::registerClient(*m_impl->m_pool, context, session))
+        return Status::Error(ErrorCode::Aborted, "I/O pool generation retired");
     m_impl->m_session = session;
     asio::post(session->m_strand, [weak = session->weak_from_this()] {
         if (const std::shared_ptr<Session> self{weak.lock()})
@@ -499,10 +542,14 @@ void AsyncClientSource::detachSink() noexcept
     cancel();
 }
 void AsyncClientSource::cancel() noexcept
+{
+    detachSinkIf(nullptr);
+}
+void AsyncClientSource::detachSinkIf(engine::IMediaPacketSink* expected) noexcept
 try
 {
     if (const std::shared_ptr<Session> session{m_impl->current()})
-        session->cancel();
+        session->cancel(expected);
 }
 catch (...)
 {

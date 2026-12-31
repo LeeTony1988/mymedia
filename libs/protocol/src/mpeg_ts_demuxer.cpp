@@ -1,5 +1,6 @@
 #include "common.h"
 #include "sps_parser.h"
+#include <optional>
 
 namespace mymedia::protocol
 {
@@ -24,6 +25,9 @@ constexpr std::size_t kPtsSize{5};
 constexpr std::size_t kAdtsHeader{7};
 constexpr uint8_t kPtsFlag{0x80};
 constexpr uint8_t kDtsFlag{0x40};
+constexpr uint8_t kContinuityMask{0x0f};
+constexpr uint8_t kDiscontinuity{0x80};
+constexpr uint8_t kTransportError{0x80};
 constexpr uint8_t kPayloadStart{0x40};
 constexpr uint8_t kPayload{0x10};
 constexpr uint8_t kAdaptation{0x20};
@@ -45,6 +49,26 @@ struct Elementary
     Bytes m_pes{};
     Timestamp<33> m_pts{};
     Timestamp<33> m_dts{};
+    std::optional<uint8_t> m_continuity{};
+
+    void interrupt()
+    {
+        m_pes.clear();
+        m_continuity.reset();
+    }
+
+    bool accept(uint8_t counter, bool start)
+    {
+        if (m_continuity)
+        {
+            if (*m_continuity == counter)
+                return false;
+            if (((*m_continuity + 1U) & kContinuityMask) != counter)
+                m_pes.clear();
+        }
+        m_continuity = counter;
+        return start || !m_pes.empty();
+    }
 };
 
 std::size_t nextStart(const Bytes& data, std::size_t start)
@@ -302,31 +326,47 @@ struct MpegTsDemuxer::Impl
     Status packet(const uint8_t* p)
     {
         const unsigned pid{static_cast<unsigned>(read16(p + 1) & kNullPid)};
-        if (pid == kNullPid || (p[1] & 0x80) || !(p[3] & kPayload))
+        if (pid == kNullPid)
             return {};
+        Elementary* selected{pid == m_video.m_pid ? &m_video : pid == m_audio.m_pid ? &m_audio : nullptr};
+        if (p[1] & kTransportError)
+        {
+            if (selected)
+                selected->interrupt();
+            return {};
+        }
         const bool start{(p[1] & kPayloadStart) != 0};
+        const uint8_t continuity{static_cast<uint8_t>(p[3] & kContinuityMask)};
         std::size_t offset{kPacketHeader};
         if (p[3] & kAdaptation)
-            offset += 1 + p[offset];
-        if (offset > kTsPacketSize)
-            return invalid("Invalid TS adaptation length");
-        if (offset == kTsPacketSize)
+        {
+            const std::size_t length{p[offset++]};
+            if (length > kTsPacketSize - offset)
+            {
+                if (selected)
+                    selected->interrupt();
+                return invalid("Invalid TS adaptation length");
+            }
+            if (selected && length && (p[offset] & kDiscontinuity))
+                selected->interrupt();
+            offset += length;
+        }
+        // Adaptation-only packets may signal a break but never advance CC.
+        if (!(p[3] & kPayload) || offset == kTsPacketSize)
             return {};
         const std::size_t size{kTsPacketSize - offset};
         p += offset;
         if (pid == kPat || pid == m_pmtPid)
             return psi(pid == kPat ? m_pat : m_pmt, pid == kPat, start, p, size);
-        if (pid != m_video.m_pid && pid != m_audio.m_pid)
+        if (!selected || !selected->accept(continuity, start))
             return {};
-        Elementary& stream{pid == m_video.m_pid ? m_video : m_audio};
+        Elementary& stream{*selected};
         if (start)
         {
             const Status status{finish(stream)};
             if (!status.ok())
                 return status;
         }
-        else if (stream.m_pes.empty())
-            return {};
         if (size > m_limit - stream.m_pes.size())
         {
             stream.m_pes.clear();

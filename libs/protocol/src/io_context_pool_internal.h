@@ -6,9 +6,17 @@
 
 namespace mymedia::protocol
 {
+struct PoolClient
+{
+    virtual ~PoolClient() = default;
+    virtual void poolStopping() = 0;
+};
+
 struct PoolAccess
 {
     static std::shared_ptr<boost::asio::io_context> context(IoContextPool& pool);
+    static bool registerClient(IoContextPool& pool, const std::shared_ptr<boost::asio::io_context>& context,
+                               const std::shared_ptr<PoolClient>& client);
 };
 } // namespace mymedia::protocol
 

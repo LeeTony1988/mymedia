@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <mutex>
 #include <optional>
+#include <vector>
 #include <utility>
 #include "io_context_pool_internal.h"
 
@@ -37,6 +38,7 @@ struct Run
     std::mutex m_mutex{};
     std::condition_variable m_done{};
     std::size_t m_active{};
+    std::vector<std::weak_ptr<PoolClient>> m_clients{};
 
     void workerDone() noexcept
     {
@@ -69,8 +71,19 @@ struct Run
 
     void stop(bool onWorker) noexcept
     {
+        // The run is detached under the pool lock. New registrations cannot
+        // race this walk, and callbacks can start a fresh generation.
+        for (const std::weak_ptr<PoolClient>& weak : m_clients)
+        {
+            if (const std::shared_ptr<PoolClient> client{weak.lock()})
+            {
+                try { client->poolStopping(); }
+                catch (...) { std::fputs("Protocol shutdown callback failed\n", stderr); }
+            }
+        }
+        // Let the strands close sockets and drain cancellation handlers. A
+        // hard context stop here would strand those handlers and their links.
         m_guard.reset();
-        m_context->stop();
         if (!onWorker)
         {
             std::unique_lock lock{m_mutex};
@@ -195,5 +208,19 @@ std::shared_ptr<Context> PoolAccess::context(IoContextPool& pool)
 {
     std::lock_guard lock{pool.m_impl->m_mutex};
     return pool.m_impl->m_run ? pool.m_impl->m_run->m_context : nullptr;
+}
+
+bool PoolAccess::registerClient(IoContextPool& pool, const std::shared_ptr<Context>& context,
+                                const std::shared_ptr<PoolClient>& client)
+{
+    std::lock_guard lock{pool.m_impl->m_mutex};
+    const std::shared_ptr<Run>& run{pool.m_impl->m_run};
+    if (!run || run->m_context != context)
+        return false;
+    auto& clients{run->m_clients};
+    clients.erase(std::remove_if(clients.begin(), clients.end(),
+        [](const std::weak_ptr<PoolClient>& entry) { return entry.expired(); }), clients.end());
+    clients.emplace_back(client);
+    return true;
 }
 } // namespace mymedia::protocol

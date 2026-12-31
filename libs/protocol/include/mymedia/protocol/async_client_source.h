@@ -16,6 +16,7 @@ public:
     engine::MediaInfo mediaInfo() const override;
     base::Status attachSink(engine::IMediaPacketSink* sink, engine::StreamEpoch epoch) override;
     void detachSink() noexcept override;
+    void detachSinkIf(engine::IMediaPacketSink* expected) noexcept override;
     void cancel() noexcept override;
     void setDemandActive(bool active) noexcept override;
     base::Status pullBatch(std::size_t, engine::StreamEpoch, bool& eof) override;

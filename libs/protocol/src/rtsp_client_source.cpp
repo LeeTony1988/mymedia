@@ -1,5 +1,7 @@
 #include <mymedia/protocol/rtsp_client_source.h>
 #include <array>
+#include <cmath>
+#include <optional>
 #include <algorithm>
 #include <string_view>
 #include "client_internal.h"
@@ -35,6 +37,14 @@ constexpr unsigned kRtcpVersionShift{6U};
 constexpr unsigned kRtcpVersion{2U};
 constexpr std::size_t kRtcpTypeOffset{1U};
 constexpr uint8_t kRtcpByePacketType{203U};
+constexpr uint8_t kSenderReportType{200U};
+constexpr std::size_t kSenderReportBytes{28U};
+constexpr std::size_t kNtpSecondsOffset{8U};
+constexpr std::size_t kNtpFractionOffset{12U};
+constexpr std::size_t kReportTimestampOffset{16U};
+constexpr double kTimestampPeriod{4294967296.0};
+constexpr double kMaxClockStepSec{0.002};
+using Clock = std::chrono::steady_clock;
 enum class Step
 {
     Options,
@@ -49,6 +59,17 @@ struct Track
     std::string m_uri{};
     unsigned m_channel{};
     std::unique_ptr<RtpDepacketizer> m_parser{};
+    uint32_t m_rate{};
+    std::optional<uint32_t> m_playTimestamp{};
+    std::optional<double> m_offset{};
+    std::optional<double> m_lastSource{};
+    std::optional<double> m_targetOffset{};
+
+    // Resolve a 32-bit reference against the depacketizer's extended clock.
+    double reference(uint32_t raw, double source) const
+    {
+        return source + std::remainder(double(raw) - source * m_rate, kTimestampPeriod) / m_rate;
+    }
 };
 
 class Rtsp final : public WireProtocol
@@ -90,11 +111,13 @@ public:
                     // Only the tracks whose SETUP has completed own channels.
                     for (std::size_t index{}; index < m_index; ++index)
                     {
-                        const Track& track{m_tracks[index]};
+                        Track& track{m_tracks[index]};
                         if (channel == track.m_channel + kRtcpChannelOffset && length >= kRtcpHeaderBytes
                             && (payload[0] >> kRtcpVersionShift) == kRtcpVersion
                             && payload[kRtcpTypeOffset] == kRtcpByePacketType)
                             return Status::Error(ErrorCode::EndOfFile, "RTSP stream ended");
+                        if (channel == track.m_channel + kRtcpChannelOffset && track.m_rate)
+                            readReports(track, payload, length);
                         if (channel == track.m_channel)
                         {
                             const Status status{track.m_parser->feed(payload, length)};
@@ -234,6 +257,79 @@ private:
         }
         return result.append(suffix);
     }
+    void readPlayInfo(View entries)
+    {
+        while (!entries.empty())
+        {
+            View entry{take(entries, ',')};
+            std::string uri{};
+            std::optional<uint32_t> timestamp{};
+            while (!entry.empty())
+            {
+                View option{trim(take(entry, ';'))};
+                const std::string name{lower(trim(take(option, '=')))};
+                uint32_t raw{};
+                if (name == "url")
+                    uri = resolve(trim(option));
+                else if (name == "rtptime" && parseInteger(trim(option), raw))
+                    timestamp = raw;
+            }
+            for (Track& track : m_tracks)
+                if (track.m_rate && (track.m_uri == uri || (uri.empty() && m_tracks.size() == 1U)))
+                    track.m_playTimestamp = timestamp;
+        }
+    }
+
+    void readReports(Track& track, const uint8_t* data, std::size_t size)
+    {
+        while (size >= kRtcpHeaderBytes && (data[0] >> kRtcpVersionShift) == kRtcpVersion)
+        {
+            const std::size_t bytes{(std::size_t{read16(data + sizeof(uint16_t))} + 1U) * sizeof(uint32_t)};
+            if (bytes > size)
+                return;
+            if (data[kRtcpTypeOffset] == kSenderReportType && bytes >= kSenderReportBytes)
+            {
+                const double ntp{double(read32(data + kNtpSecondsOffset))
+                    + double(read32(data + kNtpFractionOffset)) / kTimestampPeriod};
+                const uint32_t timestamp{read32(data + kReportTimestampOffset)};
+                const double reference{track.reference(timestamp, track.m_lastSource.value_or(double(timestamp) / track.m_rate))};
+                if (!m_ntpOrigin)
+                {
+                    const double baseline{track.m_offset.value_or(track.m_playTimestamp
+                        ? -track.reference(*track.m_playTimestamp, reference) : -reference)};
+                    m_ntpOrigin = ntp - (reference + baseline);
+                }
+                track.m_targetOffset = ntp - *m_ntpOrigin - reference;
+            }
+            data += bytes;
+            size -= bytes;
+        }
+    }
+
+    void mapTime(Track& track, engine::MediaPacket& packet)
+    {
+        const Clock::time_point arrival{Clock::now()};
+        if (!m_firstArrival)
+            m_firstArrival = arrival;
+        const double source{packet.ptsSec};
+        if (!track.m_offset)
+        {
+            const double elapsed{std::chrono::duration<double>{arrival - *m_firstArrival}.count()};
+            if (track.m_targetOffset)
+            {
+                const double period{kTimestampPeriod / track.m_rate};
+                *track.m_targetOffset -= std::round((source + *track.m_targetOffset - elapsed) / period) * period;
+            }
+            track.m_offset = track.m_playTimestamp ? -track.reference(*track.m_playTimestamp, source)
+                : track.m_targetOffset.value_or(elapsed - source);
+        }
+        if (track.m_targetOffset && track.m_lastSource && *track.m_lastSource != source)
+            *track.m_offset += std::clamp(*track.m_targetOffset - *track.m_offset, -kMaxClockStepSec, kMaxClockStepSec);
+        track.m_lastSource = source;
+        packet.ptsSec += *track.m_offset;
+        packet.dtsSec += *track.m_offset;
+    }
+
     Status describe(View headers, View body)
     {
         RtspSdpInfo sdp{};
@@ -261,6 +357,11 @@ private:
             StreamParserCallbacks callbacks{m_transport.callbacks()};
             if (!info.isMp2t)
             {
+                track.m_rate = info.clockRate;
+                callbacks.onPacket = [this, index = m_tracks.size()](engine::MediaPacket packet) {
+                    mapTime(m_tracks[index], packet);
+                    m_transport.packet(std::move(packet));
+                };
                 callbacks.onConfig = [this](const engine::MediaInfo& update, uint64_t) {
                     if (update.hasVideo())
                         m_info.video = update.video;
@@ -376,6 +477,7 @@ private:
             return setup();
         }
         case Step::Play:
+            readPlayInfo(headerValue(headers, "rtp-info"));
             m_step = Step::Streaming;
             scheduleKeepAlive();
             break;
@@ -385,6 +487,8 @@ private:
         return {};
     }
 
+    std::optional<Clock::time_point> m_firstArrival{};
+    std::optional<double> m_ntpOrigin{};
     engine::MediaInfo m_info{};
     Step m_step{Step::Options};
     std::string m_base{}, m_uri{}, m_input{}, m_session{};
