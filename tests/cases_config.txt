@@ -36,3 +36,4 @@ StageCLiveFanoutTest.*
 ThreadManagerTest.*
 DemuxElasticGroupTest.*
 ResourceMonitorTest.*
+FullscreenControlsTest.*
