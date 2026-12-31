@@ -10,6 +10,11 @@
 
 namespace mymedia::engine
 {
+namespace
+{
+constexpr std::chrono::milliseconds kMinFinalDrainMs{100};
+}
+
 struct RuntimeDispatcher::State
 {
     struct Job
@@ -99,25 +104,70 @@ void RuntimeDispatcher::State::run()
     }
 }
 
-void RuntimeDispatcher::shutdown(std::chrono::milliseconds timeout) noexcept
+bool RuntimeDispatcher::drain(std::chrono::milliseconds timeout) noexcept
+{
+    struct FenceState
+    {
+        std::mutex m_mutex{};
+        std::condition_variable m_done{};
+        bool m_complete{};
+    };
+    try
+    {
+        {
+            std::lock_guard lock{m_state->m_mutex};
+            if (m_state->m_runner == std::this_thread::get_id() || m_state->m_stopping)
+                return false;
+        }
+        const std::shared_ptr<FenceState> fence{std::make_shared<FenceState>()};
+        if (!post(this, [fence] {
+                {
+                    std::lock_guard lock{fence->m_mutex};
+                    fence->m_complete = true;
+                }
+                fence->m_done.notify_all();
+            }))
+            return false;
+        std::unique_lock lock{fence->m_mutex};
+        return fence->m_done.wait_for(lock, timeout, [fence] { return fence->m_complete; });
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool RuntimeDispatcher::shutdown(std::chrono::milliseconds timeout) noexcept
+try
 {
     std::unique_lock lock{m_state->m_mutex};
     m_state->m_stopping = true;
-    if (m_state->m_runner != std::this_thread::get_id()
-        && !m_state->m_drained.wait_for(lock, timeout, [this] { return !m_state->m_scheduled; }))
-        std::fputs("Runtime dispatcher drain timed out\n", stderr);
+    if (m_state->m_runner == std::this_thread::get_id())
+        return m_state->m_jobs.empty();
+    return m_state->m_drained.wait_for(lock, timeout, [this] { return !m_state->m_scheduled; });
+}
+catch (...)
+{
+    return false;
 }
 
-std::vector<std::shared_ptr<PlaybackSession>> EngineRuntimeInternal::sessionSnapshot()
+std::vector<std::shared_ptr<PlaybackSession>> EngineRuntimeInternal::sessionSnapshot() noexcept
 {
     std::vector<std::shared_ptr<PlaybackSession>> active{};
-    std::lock_guard lock{m_mutex};
-    m_sessions.erase(std::remove_if(m_sessions.begin(), m_sessions.end(),
-        [](const std::weak_ptr<PlaybackSession>& item) { return item.expired(); }), m_sessions.end());
-    active.reserve(m_sessions.size());
-    for (const std::weak_ptr<PlaybackSession>& weak : m_sessions)
-        if (std::shared_ptr<PlaybackSession> session{weak.lock()})
-            active.push_back(std::move(session));
+    try
+    {
+        std::lock_guard lock{m_mutex};
+        m_sessions.erase(std::remove_if(m_sessions.begin(), m_sessions.end(),
+            [](const std::weak_ptr<PlaybackSession>& item) { return item.expired(); }), m_sessions.end());
+        active.reserve(m_sessions.size());
+        for (const std::weak_ptr<PlaybackSession>& weak : m_sessions)
+            if (std::shared_ptr<PlaybackSession> session{weak.lock()})
+                active.push_back(std::move(session));
+    }
+    catch (...)
+    {
+        active.clear();
+    }
     return active;
 }
 
@@ -175,7 +225,7 @@ std::shared_ptr<PlaybackSession> EngineRuntime::createSession()
         std::optional<uint64_t> adapterLuid{};
         {
             std::lock_guard lock{state.m_mutex};
-            if (state.m_shutdown)
+            if (state.m_shuttingDown)
                 return {};
             adapterLuid = state.m_config.adapterLuid;
         }
@@ -184,7 +234,7 @@ std::shared_ptr<PlaybackSession> EngineRuntime::createSession()
         if (pressure != MemoryPressureLevel::Critical)
         {
             std::lock_guard lock{state.m_mutex};
-            if (state.m_shutdown)
+            if (state.m_shuttingDown)
                 return {};
             session = std::make_shared<PlaybackSession>(m_impl->m_state);
             state.m_sessions.emplace_back(session);
@@ -199,7 +249,7 @@ std::shared_ptr<StreamRecorder> EngineRuntime::createRecorder(StreamRecorderOpti
 {
     EngineRuntimeInternal& state{*m_impl->m_state};
     std::lock_guard lock{state.m_mutex};
-    if (state.m_shutdown)
+    if (state.m_shuttingDown)
         return {};
     auto recorder{std::make_shared<StreamRecorder>(options)};
     recorder->bindRuntime(state.m_threads);
@@ -214,7 +264,7 @@ void EngineRuntime::configureMaxStreams(std::size_t maxStreams) noexcept
 {
     EngineRuntimeInternal& state{*m_impl->m_state};
     std::lock_guard lock{state.m_mutex};
-    if (state.m_shutdown || !maxStreams)
+    if (state.m_shuttingDown || !maxStreams)
         return;
     state.m_config.maxStreams = maxStreams;
     state.m_threads->setDemuxMaxWorkers(maxStreams + kDemuxReclaimHeadroom);
@@ -225,7 +275,7 @@ bool EngineRuntime::submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFla
     const std::shared_ptr<EngineRuntimeInternal> state{m_impl->m_state};
     {
         std::lock_guard lock{state->m_mutex};
-        if (state->m_shutdown)
+        if (state->m_shuttingDown)
             return false;
     }
     return state->m_demuxGroup.submitOpen(std::move(cancelFlag), std::move(work));
@@ -236,7 +286,7 @@ try
 {
     EngineRuntimeInternal& state{*m_impl->m_state};
     std::lock_guard lock{state.m_mutex};
-    if (!count || state.m_shutdown)
+    if (!count || state.m_shuttingDown)
         return false;
     std::size_t registered{};
     for (const EngineRuntimeInternal::ProtocolIoStopper& entry : state.m_protocolIoStoppers)
@@ -257,7 +307,7 @@ try
 {
     EngineRuntimeInternal& state{*m_impl->m_state};
     std::lock_guard lock{state.m_mutex};
-    return !state.m_shutdown && state.m_threads->submit(ThreadRole::ProtocolIo, std::move(task));
+    return !state.m_shuttingDown && state.m_threads->submit(ThreadRole::ProtocolIo, std::move(task));
 }
 catch (...)
 {
@@ -275,7 +325,7 @@ try
 {
     EngineRuntimeInternal& state{*m_impl->m_state};
     std::lock_guard lock{state.m_mutex};
-    if (!stopper || state.m_shutdown || !state.m_nextProtocolIoStopper)
+    if (!stopper || state.m_shuttingDown || !state.m_nextProtocolIoStopper)
         return 0U;
     const uint64_t token{state.m_nextProtocolIoStopper++};
     state.m_protocolIoStoppers.push_back({token, workers, std::move(stopper)});
@@ -312,6 +362,34 @@ void EngineRuntimeInternal::retireVideoBuffer(std::shared_ptr<void> buffer) noex
 {
     if (buffer)
         m_closeDispatcher.post(this, [owner = std::move(buffer)]() mutable { owner.reset(); });
+}
+
+bool EngineRuntime::drainRetiredVideoBuffers(std::chrono::milliseconds timeout) noexcept
+try
+{
+    if (!m_impl || !m_impl->m_state || EngineRuntimeInternal::inCallback())
+        return false;
+    EngineRuntimeInternal& state{*m_impl->m_state};
+    {
+        std::lock_guard lock{state.m_mutex};
+        if (state.m_shuttingDown)
+            return false;
+    }
+    return state.m_closeDispatcher.drain(timeout);
+}
+catch (...)
+{
+    return false;
+}
+
+int32_t EngineRuntime::decodeDeviceRemovedReason() const noexcept
+{
+    return m_impl && m_impl->m_state ? m_impl->m_state->m_hwDevice->deviceRemovedReason() : 0;
+}
+
+uint64_t EngineRuntime::decodeDeviceGeneration() const noexcept
+{
+    return m_impl && m_impl->m_state ? m_impl->m_state->m_hwDevice->generation() : 0U;
 }
 
 uint32_t EngineRuntime::outstandingLeases() const noexcept
@@ -365,73 +443,124 @@ EngineRuntimeStats EngineRuntime::stats() const
 
 void EngineRuntime::shutdown() noexcept
 {
-    if (!m_impl || !m_impl->m_state)
-        return;
-    const std::shared_ptr<EngineRuntimeInternal> state{m_impl->m_state};
-    std::vector<std::weak_ptr<PlaybackSession>> sessions{};
-    std::vector<std::weak_ptr<StreamRecorder>> recorders{};
+    try
     {
-        std::lock_guard lock{state->m_mutex};
-        if (state->m_shutdown)
+        if (!m_impl || !m_impl->m_state)
             return;
-        state->m_shutdown = true;
-        sessions.swap(state->m_sessions);
-        recorders.swap(state->m_recorders);
-    }
-    for (const std::weak_ptr<PlaybackSession>& weak : sessions)
-    {
-        if (std::shared_ptr<PlaybackSession> session{weak.lock()})
-            session->close();
-    }
-    for (const std::weak_ptr<StreamRecorder>& weak : recorders)
-        if (const std::shared_ptr<StreamRecorder> recorder{weak.lock()})
-            recorder->retireRuntime();
-    const auto finish{[state] {
-        using Clock = std::chrono::steady_clock;
-        const Clock::time_point deadline{Clock::now() + kDefaultShutdownTimeoutMs};
-        const auto remaining{[deadline] {
-            return std::max(std::chrono::milliseconds::zero(),
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
-        }};
-        state->m_demuxGroup.shutdown(remaining());
-        std::vector<EngineRuntimeInternal::ProtocolIoStopper> stoppers{};
+        const std::shared_ptr<EngineRuntimeInternal> state{m_impl->m_state};
+        std::vector<std::weak_ptr<PlaybackSession>> sessions{};
+        std::vector<std::weak_ptr<StreamRecorder>> recorders{};
+        {
+            std::unique_lock lock{state->m_mutex};
+            if (state->m_shutdownComplete)
+                return;
+            if (state->m_shuttingDown)
+            {
+                if (state->m_shutdownThread == std::this_thread::get_id() || EngineRuntimeInternal::inCallback())
+                    return;
+                if (!state->m_shutdownDone.wait_for(lock, kDefaultShutdownTimeoutMs + kMinFinalDrainMs,
+                        [state] { return state->m_shutdownComplete; }))
+                {
+                    lock.unlock();
+                    state->m_audioRouter->detachDevice();
+                }
+                return;
+            }
+            state->m_shuttingDown = true;
+            state->m_shutdownThread = std::this_thread::get_id();
+            sessions.swap(state->m_sessions);
+            recorders.swap(state->m_recorders);
+        }
+        const std::chrono::steady_clock::time_point shutdownDeadline{
+            std::chrono::steady_clock::now() + kDefaultShutdownTimeoutMs};
+        for (const std::weak_ptr<PlaybackSession>& weak : sessions)
+            if (std::shared_ptr<PlaybackSession> session{weak.lock()})
+                session->close();
+        for (const std::weak_ptr<StreamRecorder>& weak : recorders)
+            if (const std::shared_ptr<StreamRecorder> recorder{weak.lock()})
+                recorder->retireRuntime();
+        const auto finish{[state, shutdownDeadline] {
+        try
+        {
+            {
+                std::lock_guard lock{state->m_mutex};
+                state->m_shutdownThread = std::this_thread::get_id();
+            }
+        bool allStopped{true};
+        try
+        {
+            auto deadline{shutdownDeadline};
+            const auto remaining{[&deadline] {
+                return std::max(std::chrono::milliseconds::zero(),
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
+            }};
+            allStopped = state->m_demuxGroup.shutdown(remaining());
+            std::vector<EngineRuntimeInternal::ProtocolIoStopper> stoppers{};
+            {
+                std::lock_guard lock{state->m_mutex};
+                stoppers.swap(state->m_protocolIoStoppers);
+            }
+            for (const EngineRuntimeInternal::ProtocolIoStopper& entry : stoppers)
+            {
+                try
+                {
+                    entry.m_stop();
+                }
+                catch (...)
+                {
+                    allStopped = false;
+                    std::fputs("Protocol I/O stop callback failed\n", stderr);
+                }
+            }
+            // Share a single grace period across all remaining phases.
+            deadline = std::max(deadline, std::chrono::steady_clock::now() + kMinFinalDrainMs);
+            allStopped = state->m_threads->shutdownGroup(ThreadRole::ProtocolIo, remaining()) && allStopped;
+            allStopped = state->m_decodeScheduler.shutdown(remaining()) && allStopped;
+            allStopped = state->m_legacyAudio.shutdown(remaining()) && allStopped;
+            allStopped = state->m_closeDispatcher.shutdown(remaining()) && allStopped;
+            allStopped = state->m_threads->shutdownGroup(ThreadRole::Control, remaining()) && allStopped;
+            allStopped = state->m_threads->shutdownAll(remaining()) && allStopped;
+        }
+        catch (...)
+        {
+            allStopped = false;
+        }
+        state->m_audioRouter->stop();
+        if (allStopped)
+            state->m_hwDevice->releaseDevice();
+        else
+            std::fputs("Incomplete engine shutdown, deferring D3D11 device release\n", stderr);
         {
             std::lock_guard lock{state->m_mutex};
-            stoppers.swap(state->m_protocolIoStoppers);
+            state->m_shutdownComplete = true;
+            state->m_shutdownThread = {};
         }
-        for (const EngineRuntimeInternal::ProtocolIoStopper& entry : stoppers)
+        state->m_shutdownDone.notify_all();
+        }
+        catch (...)
         {
-            try
-            {
-                entry.m_stop();
-            }
-            catch (...)
-            {
-                std::fputs("Protocol I/O stop callback failed\n", stderr);
-            }
+            std::lock_guard lock{state->m_mutex};
+            state->m_shutdownComplete = true;
+            state->m_shutdownThread = {};
+            state->m_shutdownDone.notify_all();
         }
-        state->m_threads->shutdownGroup(ThreadRole::ProtocolIo, remaining());
-        state->m_decodeScheduler.shutdown(remaining());
-        state->m_legacyAudio.shutdown(remaining());
-        if (state->m_audioRouter)
-            state->m_audioRouter->stop();
-        state->m_closeDispatcher.shutdown(remaining());
-        state->m_threads->shutdownGroup(ThreadRole::Control, remaining());
-        state->m_threads->shutdownAll(remaining());
-        state->m_hwDevice->releaseDevice();
     }};
     // A queued close may itself be waiting for this callback to return.
     // Drain it before retiring the workers, keeping the services alive.
     if (EngineRuntimeInternal::inCallback() && state->m_closeDispatcher.post(state.get(), finish))
         return;
-    finish();
+        finish();
+    }
+    catch (...)
+    {
+    }
 }
 
 void EngineRuntime::configureHostD3D11Device(void* device, void* context, uint64_t adapterLuid) noexcept
 {
     EngineRuntimeInternal& runtime{*m_impl->m_state};
     std::lock_guard lock{runtime.m_mutex};
-    if (runtime.m_shutdown || !device || !context)
+    if (runtime.m_shuttingDown || !device || !context)
         return;
     runtime.m_hwDevice->configureHostDevice(device, context, adapterLuid);
     if (runtime.m_hwDevice->hasHostDevice())
@@ -442,14 +571,23 @@ void EngineRuntime::configureHostD3D11Device(void* device, void* context, uint64
 }
 
 void EngineRuntime::invalidateHostD3D11Device() noexcept
+try
 {
     EngineRuntimeInternal& runtime{*m_impl->m_state};
-    std::lock_guard lock{runtime.m_mutex};
-    if (runtime.m_shutdown)
-        return;
-    runtime.m_hwDevice->invalidateHostDevice();
-    runtime.m_config.adapterLuid.reset();
-    runtime.m_config.enableZeroCopy = false;
+    {
+        std::lock_guard lock{runtime.m_mutex};
+        if (runtime.m_shuttingDown)
+            return;
+        runtime.m_hwDevice->invalidateHostDevice();
+        runtime.m_config.adapterLuid.reset();
+        runtime.m_config.enableZeroCopy = false;
+    }
+    for (const std::shared_ptr<PlaybackSession>& session : runtime.sessionSnapshot())
+        session->notifyDeviceLost();
+}
+catch (...)
+{
+    std::fputs("Unable to wake sessions after device loss\n", stderr);
 }
 
 bool EngineRuntime::hostD3D11DeviceDrained() const noexcept
@@ -474,5 +612,20 @@ void EngineRuntime::detachAudioDevice() noexcept
 {
     if (m_impl && m_impl->m_state && m_impl->m_state->m_audioRouter)
         m_impl->m_state->m_audioRouter->detachDevice();
+}
+
+bool EngineRuntime::isShutdownComplete() const noexcept
+{
+    try
+    {
+        if (!m_impl || !m_impl->m_state)
+            return true;
+        std::lock_guard lock{m_impl->m_state->m_mutex};
+        return m_impl->m_state->m_shutdownComplete;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 } // namespace mymedia::engine

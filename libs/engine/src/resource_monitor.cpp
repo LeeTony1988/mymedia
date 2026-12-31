@@ -22,7 +22,6 @@ constexpr std::size_t kCriticalDivisor{2U};
 constexpr int kSingleThread{1};
 constexpr int kSingleRouteThreads{4};
 constexpr int kMultiRouteThreads{2};
-constexpr std::size_t kSmallRingDepth{6U};
 constexpr std::size_t kMediumRingDepth{4U};
 constexpr std::size_t kLargeRingDepth{3U};
 constexpr std::size_t kStressRingDepth{2U};
@@ -172,7 +171,7 @@ base::PacketQueueLimits ResourceMonitor::criticalPacketQueueLimits(base::PacketQ
 std::size_t ResourceMonitor::frameRingDepth(std::size_t visibleRoutes) noexcept
 {
     if (visibleRoutes <= base::kFourRoutes)
-        return kSmallRingDepth;
+        return kMaxFrameRingDepth;
     if (visibleRoutes <= base::kEightRoutes)
         return kMediumRingDepth;
     return visibleRoutes <= base::kSixteenRoutes ? kLargeRingDepth : kStressRingDepth;

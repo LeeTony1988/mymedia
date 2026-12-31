@@ -36,6 +36,7 @@ public:
     static int codecThreadCount(std::size_t visibleRoutes, bool hardwareDecode) noexcept;
     static base::PacketQueueLimits packetQueueLimits(std::size_t visibleRoutes) noexcept;
     static base::PacketQueueLimits criticalPacketQueueLimits(base::PacketQueueLimits limits) noexcept;
+    static constexpr std::size_t kMaxFrameRingDepth{6U};
     static std::size_t frameRingDepth(std::size_t visibleRoutes) noexcept;
 
 private:

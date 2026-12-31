@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "decode_scheduler.h"
@@ -42,7 +43,8 @@ public:
         }
     }
     bool cancelQueued(const void* owner);
-    void shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
+    bool shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
+    bool drain(std::chrono::milliseconds timeout) noexcept;
 
 private:
     bool enqueue(const void* owner, std::function<void()> work);
@@ -55,6 +57,7 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
 {
     explicit EngineRuntimeInternal(const EngineRuntimeConfig& config)
         : m_config{config},
+          m_hwDevice{std::make_shared<HwDeviceContext>(config.maxHwDecodeSessions)},
           m_threads{std::make_shared<ThreadManager>(
               ElasticGroupConfig{config.minDemuxWorkers, config.maxStreams + kDemuxReclaimHeadroom},
               std::max(kSingleWorker, config.maxStreams))},
@@ -63,7 +66,6 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
           m_legacyAudio{m_threads},
           m_closeDispatcher{m_threads},
           m_resourceMonitor{config.softMemoryBudgetBytes, config.hardMemoryBudgetBytes},
-          m_hwDevice{std::make_shared<HwDeviceContext>(config.maxHwDecodeSessions)},
           m_audioRouter{std::make_unique<AudioRouter>()}
     {
         m_threads->configureFixed(ThreadRole::Control, {kControlLanes});
@@ -71,9 +73,14 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
     static constexpr std::size_t kControlLanes{2U};
     static bool inCallback() noexcept;
     EngineRuntimeConfig m_config{};
+    // Declared before worker groups so it is destroyed after all groups stop.
+    HwDeviceContextPtr m_hwDevice{};
     std::mutex m_admissionMutex{};
     mutable std::mutex m_mutex{};
-    bool m_shutdown{false};
+    std::condition_variable m_shutdownDone{};
+    bool m_shuttingDown{false};
+    bool m_shutdownComplete{false};
+    std::thread::id m_shutdownThread{};
     std::vector<std::weak_ptr<PlaybackSession>> m_sessions{};
     std::vector<std::weak_ptr<StreamRecorder>> m_recorders{};
     std::shared_ptr<ThreadManager> m_threads;
@@ -83,10 +90,10 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
     RuntimeDispatcher m_legacyAudio;
     RuntimeDispatcher m_closeDispatcher;
     ResourceMonitor m_resourceMonitor;
-    HwDeviceContextPtr m_hwDevice{};
     std::unique_ptr<AudioRouter> m_audioRouter{};
     std::atomic<std::size_t> m_activeSessions{};
     std::atomic<std::size_t> m_visiblePlayingSessions{0U};
+    std::atomic<std::size_t> m_openingVisibleSessions{0U};
     std::atomic<bool> m_budgetBroadcastPending{};
     struct ProtocolIoStopper
     {
@@ -97,7 +104,7 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
     static constexpr uint64_t kInitialProtocolIoStopperToken{1U};
     uint64_t m_nextProtocolIoStopper{kInitialProtocolIoStopperToken};
     std::vector<ProtocolIoStopper> m_protocolIoStoppers{};
-    std::vector<std::shared_ptr<PlaybackSession>> sessionSnapshot();
+    std::vector<std::shared_ptr<PlaybackSession>> sessionSnapshot() noexcept;
     void applyMemoryPressure(MemoryPressureLevel pressure);
     void scheduleBudgetUpdate() noexcept;
     void retireVideoBuffer(std::shared_ptr<void> buffer) noexcept;

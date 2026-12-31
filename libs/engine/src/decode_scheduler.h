@@ -97,7 +97,7 @@ public:
     double hwQueueWaitP95Ms() const;
     bool watchAudio(const std::shared_ptr<DecodeStrand>& strand, std::function<void()> check) noexcept;
     void unwatchAudio(const std::shared_ptr<DecodeStrand>& strand) noexcept;
-    void shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
+    bool shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
 
 private:
     struct State;

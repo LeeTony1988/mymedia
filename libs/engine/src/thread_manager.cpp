@@ -202,6 +202,8 @@ struct ThreadManager::State
             }
             else
                 group.m_ready.wait(lock, ready);
+            if (role == ThreadRole::Demux && (m_stopping || group.m_stopping))
+                break;
             if (group.m_jobs.empty())
             {
                 if (group.m_stopping)
@@ -288,29 +290,47 @@ struct ThreadManager::State
     // role before waiting so a dependent worker can still finish in time.
     void requestStop(ThreadRole role) noexcept
     {
-        std::deque<Job> discarded{};
-        std::lock_guard lock{m_mutex};
-        Group& group{m_groups[indexOf(role)]};
-        group.m_stopping = true;
+        {
+            std::lock_guard lock{m_mutex};
+            Group& group{m_groups[indexOf(role)]};
+            group.m_stopping = true;
+            if (role == ThreadRole::Demux)
+            {
+                for (Worker& worker : m_workers)
+                {
+                    if (worker.m_role != role || !worker.m_active)
+                        continue;
+                    if (worker.m_cancel)
+                        worker.m_cancel->store(true, std::memory_order_release);
+                    worker.m_reclaiming = true;
+                    inspect(worker, true);
+                }
+                for (const Job& job : group.m_jobs)
+                    if (job.m_cancel)
+                        job.m_cancel->store(true, std::memory_order_release);
+            }
+            group.m_ready.notify_all();
+            m_changed.notify_one();
+        }
         if (role == ThreadRole::Demux)
         {
-            discarded.swap(group.m_jobs);
-            group.m_pendingCalls.store(0U);
-            for (const Job& job : discarded)
-                if (job.m_cancel)
-                    job.m_cancel->store(true, std::memory_order_release);
-            for (Worker& worker : m_workers)
+            for (;;)
             {
-                if (worker.m_role != role || !worker.m_active)
-                    continue;
-                if (worker.m_cancel)
-                    worker.m_cancel->store(true, std::memory_order_release);
-                worker.m_reclaiming = true;
-                inspect(worker, true);
+                Job job{};
+                {
+                    std::unique_lock lock{m_mutex};
+                    Group& group{m_groups[indexOf(role)]};
+                    if (group.m_jobs.empty())
+                        break;
+                    job = std::move(group.m_jobs.front());
+                    group.m_jobs.pop_front();
+                    if (!job.m_ticket)
+                        group.m_pendingCalls.fetch_sub(1U, std::memory_order_relaxed);
+                }
+                // Destroy user closures after releasing m_mutex. A closure may
+                // synchronously query the runtime and acquire this mutex.
             }
         }
-        group.m_ready.notify_all();
-        m_changed.notify_one();
     }
 
     bool waitForExit(ThreadRole role, Clock::time_point deadline) noexcept

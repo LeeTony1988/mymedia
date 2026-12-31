@@ -11,11 +11,13 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <chrono>
 
 namespace mymedia::engine
 {
 inline constexpr std::size_t kMinDemuxWorkers{2U};
 inline constexpr std::size_t kDefaultStreamCount{8U};
+inline constexpr std::chrono::milliseconds kDefaultRetirementDrainTimeoutMs{1000};
 
 struct EngineRuntimeConfig
 {
@@ -83,13 +85,24 @@ public:
     uint64_t registerProtocolIoStopper(std::function<void()> stopper, std::size_t workers = 0U) noexcept;
     void unregisterProtocolIoStopper(uint64_t token) noexcept;
     void retireVideoBuffer(std::shared_ptr<void> buffer) noexcept;
+    // Video frame leases are retired asynchronously on the Control thread.
+    // setVisible(false) and closeAsync() do not wait for reclamation. This
+    // fence covers only jobs already enqueued, not leases held by consumers.
+    // Returns false on timeout, during shutdown or from an engine callback.
+    bool drainRetiredVideoBuffers(std::chrono::milliseconds timeout = kDefaultRetirementDrainTimeoutMs) noexcept;
+    int32_t decodeDeviceRemovedReason() const noexcept;
+    uint64_t decodeDeviceGeneration() const noexcept;
     uint32_t outstandingLeases() const noexcept;
     void configureHostD3D11Device(void* device, void* context, uint64_t adapterLuid) noexcept;
     void invalidateHostD3D11Device() noexcept;
     bool hostD3D11DeviceDrained() const noexcept;
+    // attachAudioDevice borrows the caller-owned device until detachAudioDevice
+    // completes. Keep the device alive across shutdown and asynchronous audio
+    // callbacks, then detach after shutdown has completed.
     AudioRouter* audioRouter() noexcept;
     base::Status attachAudioDevice(IAudioDevice* device);
     void detachAudioDevice() noexcept;
+    bool isShutdownComplete() const noexcept;
     // Matches the active-session accounting in stats() without sampling the OS.
     std::size_t activeSessionCount() const noexcept;
     std::size_t visibleSessionCount() const noexcept;

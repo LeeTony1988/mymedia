@@ -24,7 +24,7 @@ public:
     void wake(const std::shared_ptr<FFmpegFileSource>& source) noexcept;
     bool enqueueSeek(const std::shared_ptr<FFmpegFileSource>& source, double targetSec,
                      SeekMode mode, StreamEpoch newEpoch) noexcept;
-    void shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
+    bool shutdown(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
 
 private:
     struct State;

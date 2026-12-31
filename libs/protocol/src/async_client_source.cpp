@@ -61,8 +61,15 @@ struct Session final : Transport, std::enable_shared_from_this<Session>
 
     ~Session() override
     {
-        if (m_link)
-            asio::dispatch(m_strand, [link = std::move(m_link)] { link->close(); });
+        try
+        {
+            if (m_link)
+                asio::dispatch(m_strand, [link = std::move(m_link)] { link->close(); });
+        }
+        catch (...)
+        {
+            // Outstanding operations own their buffers until the context exits.
+        }
     }
     const ParsedUrl& url() const override
     {
@@ -492,9 +499,15 @@ void AsyncClientSource::detachSink() noexcept
     cancel();
 }
 void AsyncClientSource::cancel() noexcept
+try
 {
     if (const std::shared_ptr<Session> session{m_impl->current()})
         session->cancel();
+}
+catch (...)
+{
+    // Session::cancel revokes the sink before posting strand cleanup. A failed
+    // post leaves the transport owned by the session until its destructor.
 }
 void AsyncClientSource::setDemandActive(bool) noexcept {}
 engine::MediaInfo AsyncClientSource::mediaInfo() const

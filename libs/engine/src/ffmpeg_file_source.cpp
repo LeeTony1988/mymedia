@@ -162,7 +162,6 @@ base::Status FFmpegFileSource::pullBatch(std::size_t maxPackets, StreamEpoch epo
             return Status::Error(ErrorCode::InvalidArgument, "Source has no sink");
         m_ioActive = true;
     }
-    ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock, m_cancelFlag};
     const Status status{readBatch(maxPackets, epoch, reachedEof)};
     return finishIo(status, reachedEof);
 }
@@ -188,7 +187,13 @@ base::Status FFmpegFileSource::readBatch(std::size_t maxPackets, StreamEpoch epo
         else
         {
             DemuxPacket packet{};
-            const Status status{m_demuxer.readPacket(packet)};
+            // Only a blocked read needs a compensating worker. Packet-sink
+            // callbacks may contend on session locks but do not perform I/O.
+            Status status{};
+            {
+                ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock, m_cancelFlag};
+                status = m_demuxer.readPacket(packet);
+            }
             if (!status.ok())
             {
                 IMediaPacketSink* sink{beginCallback(epoch)};
@@ -247,7 +252,6 @@ base::Status FFmpegFileSource::requestSeek(double targetSec, SeekMode, StreamEpo
         m_ioActive = true;
     }
     bool reachedEof{};
-    ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock, m_cancelFlag};
     return finishIo(Status::Ok(), reachedEof);
 }
 
@@ -261,7 +265,10 @@ base::Status FFmpegFileSource::finishIo(Status status, bool& reachedEof)
         const PendingSeek request{*m_pendingSeek};
         m_pendingSeek.reset();
         lock.unlock();
-        status = m_demuxer.seek(request.m_target);
+        {
+            ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock, m_cancelFlag};
+            status = m_demuxer.seek(request.m_target);
+        }
         reachedEof = false;
         lock.lock();
         if (status.ok())

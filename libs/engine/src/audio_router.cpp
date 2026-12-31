@@ -4,8 +4,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace mymedia::engine
 {
@@ -203,6 +205,39 @@ struct AudioRouter::Impl
     std::atomic<std::size_t> m_timingIndex{};
     std::atomic<double> m_latencySec{};
     bool m_started{false};
+    bool m_stopping{false};
+    std::thread::id m_stoppingThread{};
+    bool m_detachPending{false};
+    std::condition_variable m_stopComplete{};
+
+    void stopLocked(std::unique_lock<std::mutex>& lock) noexcept
+    {
+        if (m_stopping)
+        {
+            if (m_stoppingThread == std::this_thread::get_id())
+                return;
+            m_stopComplete.wait(lock, [this] { return !m_stopping; });
+            return;
+        }
+        if (!m_device || !std::exchange(m_started, false))
+            return;
+        m_stopping = true;
+        m_stoppingThread = std::this_thread::get_id();
+        m_detachPending = false;
+        IAudioDevice* device{m_device};
+        lock.unlock();
+        try { device->stop(); } catch (...) {}
+        try { device->close(); } catch (...) {}
+        lock.lock();
+        m_stopping = false;
+        m_stoppingThread = {};
+        if (m_detachPending)
+        {
+            m_device = nullptr;
+            m_detachPending = false;
+        }
+        m_stopComplete.notify_all();
+    }
 
     template<class Update>
     void updateTrack(AudioTrackId id, Update update) noexcept
@@ -431,7 +466,13 @@ base::Status AudioRouter::attachDevice(IAudioDevice* device)
 {
     if (!device)
         return base::Status::Error(base::ErrorCode::InvalidArgument, "Missing audio device");
-    std::lock_guard lock{m_impl->m_controlMutex};
+    std::unique_lock lock{m_impl->m_controlMutex};
+    if (m_impl->m_stopping)
+    {
+        if (m_impl->m_stoppingThread == std::this_thread::get_id())
+            return base::Status::Error(base::ErrorCode::InvalidArgument, "Audio router is stopping");
+        m_impl->m_stopComplete.wait(lock, [this] { return !m_impl->m_stopping; });
+    }
     if (m_impl->m_started)
         return base::Status::Error(base::ErrorCode::InvalidArgument, "Audio router is running");
     m_impl->m_device = device;
@@ -440,15 +481,28 @@ base::Status AudioRouter::attachDevice(IAudioDevice* device)
 
 void AudioRouter::detachDevice() noexcept
 {
-    std::lock_guard lock{m_impl->m_controlMutex};
-    if (m_impl->m_started)
+    std::unique_lock lock{m_impl->m_controlMutex};
+    if (m_impl->m_stopping && m_impl->m_stoppingThread == std::this_thread::get_id())
+    {
+        m_impl->m_detachPending = true;
         return;
-    m_impl->m_device = nullptr;
+    }
+    IAudioDevice* const target{m_impl->m_device};
+    while (m_impl->m_device == target && (m_impl->m_stopping || m_impl->m_started))
+        m_impl->stopLocked(lock);
+    if (m_impl->m_device == target && !m_impl->m_started)
+        m_impl->m_device = nullptr;
 }
 
 base::Status AudioRouter::start()
 {
-    std::lock_guard lock{m_impl->m_controlMutex};
+    std::unique_lock lock{m_impl->m_controlMutex};
+    if (m_impl->m_stopping)
+    {
+        if (m_impl->m_stoppingThread == std::this_thread::get_id())
+            return base::Status::Error(base::ErrorCode::InvalidArgument, "Audio router is stopping");
+        m_impl->m_stopComplete.wait(lock, [this] { return !m_impl->m_stopping; });
+    }
     if (!m_impl->m_device)
         return base::Status::Error(base::ErrorCode::InvalidArgument, "Audio device is not attached");
     if (m_impl->m_started)
@@ -474,13 +528,8 @@ base::Status AudioRouter::start()
 
 void AudioRouter::stop() noexcept
 {
-    std::lock_guard lock{m_impl->m_controlMutex};
-    if (m_impl->m_device && m_impl->m_started)
-    {
-        m_impl->m_device->stop();
-        m_impl->m_device->close();
-    }
-    m_impl->m_started = false;
+    std::unique_lock lock{m_impl->m_controlMutex};
+    m_impl->stopLocked(lock);
 }
 
 AudioTrackId AudioRouter::registerTrack(IAudioOutput::ClockUpdateCallback callback)

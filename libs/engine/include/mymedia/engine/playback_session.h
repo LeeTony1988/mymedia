@@ -102,11 +102,12 @@ public:
 private:
     friend class Player;
     friend class EngineRuntime;
+    void notifyDeviceLost() noexcept;
     friend struct EngineRuntimeInternal;
     void reclaimMemory(MemoryPressureLevel pressure);
     void closeImpl(bool detachPlayer) noexcept;
     void addRuntimeStats(EngineRuntimeStats& result) const;
-    bool prepareOpen();
+    bool prepareOpen(uint64_t& observedCloseEpoch);
     base::Status openSource(std::shared_ptr<IMediaSource> source, const std::string* url,
                             IAudioOutput* audioOutput, const std::shared_ptr<IPlayerObserver>& observer,
                             bool requireOutputs, bool hasVideoSink);

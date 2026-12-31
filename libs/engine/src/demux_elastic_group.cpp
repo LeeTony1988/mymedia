@@ -302,16 +302,15 @@ catch (...)
     return false;
 }
 
-void DemuxElasticGroup::shutdown(std::chrono::milliseconds timeout) noexcept
+bool DemuxElasticGroup::shutdown(std::chrono::milliseconds timeout) noexcept
 {
     {
         std::lock_guard lock{m_state->m_mutex};
-        if (std::exchange(m_state->m_stopping, true))
-            return;
+        m_state->m_stopping = true;
         m_state->m_seekQueue.clear();
         m_state->m_readQueue.clear();
         m_state->m_scheduled.clear();
     }
-    m_state->m_group.shutdown(timeout);
+    return m_state->m_group.shutdown(timeout);
 }
 } // namespace mymedia::engine

@@ -14,7 +14,9 @@ namespace
 constexpr std::chrono::milliseconds kAudioPollInterval{5};
 constexpr std::size_t kNoDemuxWorkers{0U};
 constexpr std::size_t kMinimumSoftwareWorkers{2U};
-constexpr std::size_t kMaxDefaultSoftwareWorkers{8U};
+// Leave room for the driver threads on both the decode and presentation
+// devices. An explicit software worker count still takes precedence.
+constexpr std::size_t kMaxDefaultSoftwareWorkers{6U};
 constexpr std::size_t kHighQueueQuota{4U};
 constexpr std::size_t kNormalQueueQuota{2U};
 constexpr std::size_t kLowQueueQuota{1U};
@@ -229,6 +231,7 @@ struct DecodeScheduler::State final : ThreadManager::GroupHandle::Ticket, std::e
         std::mutex m_mutex{};
         std::deque<WorkItem> m_items{};
         WaitSamples m_waitSamples{};
+        bool m_servedUrgentFocus{};
     };
 
     struct AudioWatch
@@ -343,7 +346,8 @@ double DecodeScheduler::hwQueueWaitP95Ms() const
     return m_state->m_hardware.m_waitSamples.p95Ms();
 }
 
-void DecodeScheduler::shutdown(std::chrono::milliseconds timeout) noexcept
+bool DecodeScheduler::shutdown(std::chrono::milliseconds timeout) noexcept
+try
 {
     const Clock::time_point deadline{Clock::now() + timeout};
     std::deque<State::WorkItem> hardware{};
@@ -352,8 +356,7 @@ void DecodeScheduler::shutdown(std::chrono::milliseconds timeout) noexcept
     std::vector<std::shared_ptr<State::AudioWatch>> watches{};
     {
         std::scoped_lock lock{m_state->m_hardware.m_mutex, m_state->m_software.m_mutex, m_state->m_audioMutex};
-        if (m_state->m_stopping.exchange(true))
-            return;
+        m_state->m_stopping.store(true);
         hardware.swap(m_state->m_hardware.m_items);
         software.swap(m_state->m_software.m_items);
         audio.swap(m_state->m_audioQueue);
@@ -373,15 +376,27 @@ void DecodeScheduler::shutdown(std::chrono::milliseconds timeout) noexcept
         return std::max(std::chrono::milliseconds::zero(),
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
     }};
+    bool stopped{true};
     for (const ThreadRole role : {ThreadRole::DecodeHw, ThreadRole::DecodeSw, ThreadRole::DecodeAudio})
-        m_state->m_threads->shutdownGroup(role, remaining());
+        stopped = m_state->m_threads->shutdownGroup(role, remaining()) && stopped;
     if (m_state->m_ownsThreads)
-        m_state->m_threads->shutdownAll(remaining());
+        stopped = m_state->m_threads->shutdownAll(remaining()) && stopped;
+    return stopped;
+}
+catch (...)
+{
+    return false;
 }
 
 bool DecodeScheduler::enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain)
+try
 {
     return m_state->enqueue(strand, domain);
+}
+catch (...)
+{
+    // Let schedule() restore Idle after a queue allocation failure.
+    return false;
 }
 
 bool DecodeScheduler::State::enqueue(const std::shared_ptr<DecodeStrand>& strand, DecodeDomain domain)
@@ -474,7 +489,18 @@ DecodeScheduler::State::Iterator DecodeScheduler::State::selectLocked(VideoQueue
     const double ageMs{std::chrono::duration<double, std::milli>{now - queue.m_items.front().m_enqueuedAt}.count()};
     const double thresholdMs{hardware ? kHwAgingThresholdMs : kSwAgingThresholdMs};
     if ((hardware || urgent != end) && ageMs >= thresholdMs)
+    {
+        // Bound both directions of starvation: while the oldest item is
+        // overdue, every other pick still serves an empty focus route.
+        if (urgent != end && urgentPriority == DecodePriority::High && !queue.m_servedUrgentFocus)
+        {
+            queue.m_servedUrgentFocus = true;
+            return urgent;
+        }
+        queue.m_servedUrgentFocus = false;
         return queue.m_items.begin();
+    }
+    queue.m_servedUrgentFocus = false;
     if (urgent != end)
         return urgent;
     if (hardware)
