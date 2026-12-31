@@ -6,6 +6,7 @@ Item {
     id: root
     required property MultiPaneController controller
     property bool drawerOpen: false
+    property real controlsInset: Theme.controlBarHeight
     readonly property real drawerInset: root.drawerOpen ? Theme.drawerWidth + Theme.space3 : 0
     readonly property int count: root.controller.layoutCount
     readonly property int columns: root.count === Theme.wideLayout ? Theme.wideColumns : Math.ceil(Math.sqrt(root.count))
@@ -18,11 +19,12 @@ Item {
     signal pointerMoved()
     signal contextMenuRequested(real x, real y)
 
-    HoverHandler { onPointChanged: root.pointerMoved() }
     WheelHandler {
         target: null
         onWheel: function(event: WheelEvent): void {
             const delta = event.angleDelta.y || event.pixelDelta.y
+            if (delta === 0)
+                return
             root.controller.adjustVolume(Math.sign(delta) * Theme.volumeStep)
             root.pointerMoved()
         }
@@ -92,8 +94,9 @@ Item {
             }
             Item {
                 id: centerArea
+                objectName: "paneCenter_" + pane.index
                 anchors.fill: parent
-                anchors.bottomMargin: pane.single || pane.enlarged ? Theme.controlBarHeight : 0
+                anchors.bottomMargin: pane.single || pane.enlarged ? root.controlsInset : Theme.noControlInset
                 anchors.rightMargin: pane.single ? root.drawerInset : 0
                 Loader {
                     active: pane.single && !pane.statusVisible && !pane.dataSource.hasMedia
@@ -186,6 +189,7 @@ Item {
     }
     OsdPanel {
         id: osd
+        objectName: "osdPanel"
         visible: root.controller.osdVisible
         summary: root.controller.osdSummary
         anchors.top: parent.top
@@ -193,6 +197,6 @@ Item {
         anchors.topMargin: Theme.space3
         anchors.rightMargin: root.drawerInset + Theme.space3
         width: Math.min(Theme.osdWidth, Math.max(0, root.width - root.drawerInset - Theme.space6))
-        height: Math.min(osd.implicitHeight, Math.max(0, root.height - Theme.controlBarHeight - Theme.space6))
+        height: Math.min(osd.implicitHeight, Math.max(Theme.noControlInset, root.height - root.controlsInset - Theme.space6))
     }
 }

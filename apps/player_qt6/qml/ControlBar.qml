@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
+import QtQuick.Templates as T
 import MyMedia.Player
 
 FocusScope {
@@ -10,25 +11,40 @@ FocusScope {
     required property bool fullscreen
     required property bool controlsVisible
     required property bool drawerOpen
-    readonly property bool speedPopupOpen: speedPopup.opened
-    readonly property bool interacting: hover.hovered || progress.pressed || volume.pressed || bar.activeFocus || bar.speedPopupOpen
+    property bool pointerInside: false
+    readonly property T.Control focusedControl: bar.Window.activeFocusItem as T.Control
+    readonly property bool keyboardNavigating: bar.activeFocus && bar.focusedControl !== null
+                                               && bar.focusedControl.visualFocus
+    readonly property bool speedPopupOpen: speedPopup.visible || speedPopup.opened
+    readonly property bool dragging: progress.pressed || progress.seeking || volume.pressed
+    readonly property bool interacting: (bar.controlsVisible && bar.pointerInside)
+                                        || barPress.active || bar.dragging
+                                        || bar.keyboardNavigating || bar.speedPopupOpen
     signal openRequested()
     signal playlistRequested()
     signal fullscreenRequested()
+    signal pointerInteraction()
 
     height: Theme.controlBarHeight
-    opacity: bar.controlsVisible ? Theme.fullOpacity : Theme.hiddenOpacity
-    visible: opacity > Theme.hiddenOpacity
-    Behavior on opacity {
+    property real fadeOpacity: bar.controlsVisible ? Theme.fullOpacity : Theme.hiddenOpacity
+    Behavior on fadeOpacity {
+        enabled: bar.fullscreen
         NumberAnimation { duration: Theme.animNormalMs; easing.type: Easing.OutCubic }
     }
-    transform: Translate {
-        y: bar.controlsVisible ? 0 : Theme.controlBarLift
-        Behavior on y {
-            NumberAnimation { duration: Theme.animNormalMs; easing.type: Easing.OutCubic }
+    opacity: bar.fullscreen ? bar.fadeOpacity : Theme.fullOpacity
+    visible: bar.controlsVisible || bar.opacity > Theme.hiddenOpacity
+    enabled: bar.controlsVisible
+
+    function focusBoundary(backwards: bool): void {
+        if (backwards) {
+            fullscreenButton.forceActiveFocus(Qt.BacktabFocusReason)
+            return
         }
+        if (progress.enabled)
+            progress.forceActiveFocus(Qt.TabFocusReason)
+        else
+            playButton.forceActiveFocus(Qt.TabFocusReason)
     }
-    HoverHandler { id: hover }
 
     Rectangle {
         anchors.fill: parent
@@ -39,9 +55,11 @@ FocusScope {
         TapHandler {
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             gesturePolicy: TapHandler.WithinBounds
+            enabled: bar.controlsVisible
         }
         WheelHandler {
             target: null
+            enabled: bar.controlsVisible
             onWheel: function(event: WheelEvent): void {
                 const delta = event.angleDelta.y || event.pixelDelta.y
                 if (delta !== 0)
@@ -55,6 +73,9 @@ FocusScope {
         icon.color: barButton.enabled ? barButton.foreground : Theme.secondary
         icon.width: Theme.iconSizeBar
         icon.height: Theme.iconSizeBar
+        hoverEnabled: bar.controlsVisible
+        ToolTip.visible: bar.controlsVisible && barButton.hovered && !barButton.down
+                         && barButton.tooltipText.length > 0
     }
 
     component TimeLabel: Text {
@@ -75,6 +96,7 @@ FocusScope {
         anchors.leftMargin: Theme.timelineInset
         anchors.rightMargin: Theme.timelineInset
         height: Theme.progressHeight
+        hoverEnabled: bar.controlsVisible
         from: 0
         to: Math.max(0, bar.controller.durationSec)
         enabled: bar.controller.seekable && !bar.controller.isLive && !bar.controller.opening && progress.to > 0
@@ -158,6 +180,7 @@ FocusScope {
                         Math.min((parent.width - width) / 2, playbackOptions.x - width - Theme.space2))
             spacing: Theme.space1
             BarButton {
+                id: playButton
                 objectName: "btnPlay"
                 icon.source: Theme.playbackIcon(bar.controller.playing)
                 tooltipText: bar.controller.playing ? qsTr("Pause") : qsTr("Play")
@@ -205,6 +228,7 @@ FocusScope {
             CinemaSlider {
                 id: volume
                 objectName: "volumeSlider"
+                hoverEnabled: bar.controlsVisible
                 // Reserve room for centered transport controls down to the minimum window width.
                 Layout.preferredWidth: Math.min(Theme.volumeWidth, Theme.controlHeight
                                                 + Math.max(0, bar.width - Theme.minimumWindowWidth) / 2)
@@ -213,6 +237,8 @@ FocusScope {
                 stepSize: Theme.volumeStep
                 opacity: bar.controller.muted ? Theme.dimOpacity : Theme.fullOpacity
                 Accessible.name: qsTr("Volume")
+                Keys.onLeftPressed: bar.controller.adjustVolume(-Theme.volumeStep)
+                Keys.onRightPressed: bar.controller.adjustVolume(Theme.volumeStep)
                 Binding {
                     target: volume
                     property: "value"
@@ -241,6 +267,7 @@ FocusScope {
                 }
             }
             BarButton {
+                objectName: "btnLoop"
                 icon.source: Theme.iconUrl("loop")
                 activeHighlight: bar.controller.loopMode !== Theme.stopAtEnd
                 tooltipText: Theme.loopLabel(bar.controller.loopMode)
@@ -274,6 +301,8 @@ FocusScope {
                 onClicked: bar.playlistRequested()
             }
             BarButton {
+                id: fullscreenButton
+                objectName: "btnFullscreen"
                 icon.source: Theme.iconUrl(bar.fullscreen ? "exit" : "fullscreen")
                 tooltipText: bar.fullscreen ? qsTr("Exit full screen") : qsTr("Full screen")
                 onClicked: bar.fullscreenRequested()
@@ -341,10 +370,12 @@ FocusScope {
 
     Rectangle {
         id: bubble
+        objectName: "progressBubble"
         readonly property real pointerX: progress.x
                                          + (progress.pressed ? progress.thumbCenter : progress.hoveredPosX)
-        opacity: progress.enabled && (progress.hovered || progress.pressed) ? Theme.fullOpacity : Theme.hiddenOpacity
-        visible: opacity > Theme.hiddenOpacity
+        opacity: bar.controlsVisible && progress.enabled && (progress.hovered || progress.pressed)
+                 ? Theme.fullOpacity : Theme.hiddenOpacity
+        visible: bar.controlsVisible && bubble.opacity > Theme.hiddenOpacity
         Behavior on opacity { NumberAnimation { duration: Theme.animFastMs } }
         x: Math.max(Theme.space1, Math.min(bar.width - width - Theme.space1, bubble.pointerX - width / 2))
         y: progress.y - height - Theme.space1
@@ -359,6 +390,20 @@ FocusScope {
             anchors.centerIn: parent
             text: Theme.formatTime(progress.pressed ? progress.value : progress.hoverRatio * progress.to)
             font.pixelSize: Theme.fontSizeSm
+        }
+    }
+
+    Item {
+        anchors.fill: parent
+        PointHandler {
+            id: barPress
+            target: null
+            enabled: bar.controlsVisible
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onActiveChanged: {
+                if (barPress.active)
+                    bar.pointerInteraction()
+            }
         }
     }
 }

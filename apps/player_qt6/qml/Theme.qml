@@ -49,7 +49,7 @@ QtObject {
     readonly property int titleBarHeight: 38
     readonly property int titleButtonSize: 28
     readonly property int controlBarHeight: 68
-    readonly property int controlBarLift: 12
+    readonly property int noControlInset: 0
     readonly property int progressHeight: 16
     readonly property int timelineInset: 6
     readonly property int drawerWidth: 336
@@ -90,6 +90,7 @@ QtObject {
     readonly property int percentage: 100
     readonly property string playingState: "Playing"
     readonly property string pausedState: "Paused"
+    readonly property string offscreenPlatform: "offscreen"
     readonly property int mixAll: 1
     readonly property int focusOnly: 0
     readonly property int consoleDivider: 2
