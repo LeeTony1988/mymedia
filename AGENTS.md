@@ -17,8 +17,10 @@
   - 真实桌面 D3D11 定向测试：`pwsh -File scripts/run_desktop_tests.ps1 -Filter "D3D11ZeroCopyTest.*"`
   - 开启 D3D11 Debug Layer + InfoQueue 诊断：`pwsh -File scripts/run_desktop_tests.ps1 -Filter "D3D11ZeroCopyTest.DesktopContinuousPlaybackSeekCapturesDebugLayerDiagnostics" -D3D11Debug`
   - 离屏快速单测：`pwsh -File scripts/run_desktop_tests.ps1 -Platform offscreen -Backend null -Filter "EpochFenceTest.*"`
-  - 运行完整 Qt UI 门禁套件：`pwsh -File scripts/run_desktop_tests.ps1 -UiSuite`（等价于 `ctest --test-dir build/mingw64-laptop -C Debug -L ui --output-on-failure`）
+  - 运行完整 Qt UI 门禁套件：`pwsh -File scripts/run_desktop_tests.ps1 -UiSuite`（等价于 `ctest --test-dir build/mingw64-laptop -C Debug -L ui --output-on-failure --no-tests=error`）
   - 如使用非默认构建目录或 Release 配置，可附加 `-BuildDir <path> -Config Release`；其余参数会透传给 `mymedia_tests.exe`（或 `ctest`）
+  - 运行完整桌面 D3D11 回归套件：`pwsh -File scripts/run_desktop_tests.ps1 -D3D11Suite`；追加 `-D3D11Debug` 可开启 Debug Layer。
+  - 两个套件开关互斥，不能与 `-Filter`、`-Platform`、`-Backend` 混用。真实桌面测试需保持 Windows 桌面解锁。连续 seek 用例需要 `MYMEDIA_D3D11_SEEK_MEDIA` 或 `build/core-jank-media/jank_1080p30_h264.mp4`，运行后应核对跳过项。
 
 # git
 - commit 信息使用中文，且需要符合 commit 规范

@@ -1,5 +1,7 @@
 # MyMedia 演进路线图与架构基线
 
+> 2026-12-31 更新。并发重构已覆盖 Phase 0–7，当前渲染基线为双设备共享纹理。
+
 ## 技术栈基线（已确认）
 
 - **仓库**：独立 Git 仓库，根目录路径由本地工作区决定
@@ -25,14 +27,22 @@
 | **M1：最小可播原型** | 已完成 | 单路本地文件解封装 + 软解音视频 + 最简音画同步 + SDL2 画面与声音输出 |
 | **M2：完整单路点播** | 已完成 | 已实现暂停/恢复、Seek、代次（Epoch）控制、队列刷新与时钟重置，完成 `PlayerControl` / `PlayerPipeline` / `Player` 三模块拆分，提供 `mymedia_player_sdl_core`，101+ 项测试通过 |
 | **M3：音频后端解耦与 Qt6/QML 界面（提前落地）** | 已完成 | 已提炼 `libs/backends/audio_sdl`（补齐音量/静音），清理 `apps/player_sdl`；完成 Qt6.9 Quick/RHI（`YUV420P`/`NV12` GPU Shader）深灰简约模块化 QML 界面、本地播放列表、3 态循环、OSD 与中英多语言（详见 [architecture_qt6_ui.md](architecture_qt6_ui.md)） |
-| **M4：硬解零拷贝与字幕** | 已落地（现行实现） | 已落地 D3D11VA 硬件解码、共享帧导入、P010/NV12 路径与软解回退，并有 GPU/CPU 对照测试；字幕解析与渲染尚未纳入现行实现 |
+| **M4：硬解共享输出与字幕** | 已落地（现行实现） | 已落地 D3D11VA 硬件解码、共享帧导入、P010/NV12 路径与软解回退，并有 GPU/CPU 对照测试；字幕解析与渲染尚未纳入现行实现 |
 | **M5：多路与实时混音** | 已落地（现行实现） | 已落地 `EngineRuntime` / `PlaybackSession` 多实例会话、1/4/9/16/32/64 路窗格、`AudioRouter` RT-Safe 混音、焦点音频与无头多流测试 |
 | **M6：网络流与直播** | 已落地（现行实现） | 已落地 `SourceManager` 单飞复用、`LiveStreamHub` 1→N 扇出、FFmpeg 网络源取消与重连策略、无转码直录接口及集成测试 |
-| **M7：自研协议（可选）** | 已落地（现行实现） | 已落地可选 `libs/protocol` Boost.Asio `IoContextPool`、RTMP/RTSP/HTTP-FLV 客户端与协议源工厂回退路径，并覆盖解析器和 loopback 集成测试 |
+| **M7：自研协议（默认构建）** | 已落地（现行实现） | 已落地可选 `libs/protocol` Boost.Asio `IoContextPool`、RTMP/RTSP/HTTP-FLV 客户端与协议源工厂回退路径，并覆盖解析器和 loopback 集成测试 |
 
-当前主线已转入 [architecture_concurrency_refactor.md](architecture_concurrency_refactor.md) 定义的并发、渲染与控制面重构计划（Phase 0–6）。上表记录的是 M4–M7 在重构开始前的现行实现基线，后续阶段将按该架构文档收敛线程、渲染和控制面，避免继续扩展旧的双轨实现。
+## 并发重构进展
 
-Phase 3 已移除全局自动降档。只读 `ResourceMonitor` 按需采样进程 CPU、工作集和本地显存，内存压力达到 Critical 时拒绝新会话并收紧包队列。各路按可见会话数分配缓冲和软解线程，焦点路优先获得硬解席位。Auto 模式下，仅本路时钟落后超过 200 ms 且持续 1 秒时跳过非参考帧，落后低于 40 ms 即恢复完整解码。
+[架构决策与实现](architecture_concurrency_refactor.md) 记录各阶段的验收条件。下表记录已落地的功能。
+
+| 阶段 | 状态 | 现行实现 |
+| --- | --- | --- |
+| Phase 4 | 已落地 | ADR-CR-06 于 2026-12-31 修订。解码与 Qt 渲染各用独立设备，常规播放每帧一次 GPU 拷贝、零 CPU 回读，`IDXGIKeyedMutex` 同步。按每路 DPB（最少表面数加 4，限 8–64）和最多 12 个共享槽估算显存，暂停快照另计。 |
+| Phase 6 | 已落地 | 协议 I/O 由运行时托管，默认构建协议模块，压测记录线程、播放进度与内存。 |
+| Phase 7 | 已落地 | 桌面交互与 D3D11 分别使用 `-UiSuite` 和 `-D3D11Suite`，与离屏 fast 回归分开验收。 |
+
+Phase 3 已移除全局自动降档。只读 `ResourceMonitor` 按需采样进程 CPU、工作集和本地显存，内存压力达到 Critical 时拒绝新会话并收紧包队列。各路按可见会话数分配缓冲，软解线程预算使用可见在播会话数与正在打开的可见会话数中的较大值，避免隐藏对象挤压稳态可见路。焦点路优先获得硬解席位。Auto 模式下，仅本路时钟落后超过 200 ms 且持续 1 秒时跳过非参考帧，落后低于 40 ms 即恢复完整解码。
 
 
 ## M1 实现与验证

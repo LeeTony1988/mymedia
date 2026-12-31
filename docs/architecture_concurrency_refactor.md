@@ -1,7 +1,7 @@
 # MyMedia 并发、渲染与控制面重构架构设计（ADR 与分阶段改造计划）
 
-> **状态**：已拍板定稿（待按阶段实施）  
-> **日期**：2026-12-29  
+> **当前基线（2026-12-31）**　Phase 4、6、7 的实现已落地。下文门禁列出验收要求，实际结果以各轮测试日志为准。
+> ADR-CR-06 的同设备方案已由双设备修订取代，现行渲染链路见 §4.4。
 > **适用范围**：`libs/engine`、`libs/protocol`、`apps/player_qt6`、`tests/` 及构建预设  
 > **配套背景**：`.scratch/architecture-review/` 架构评审与代码审计结论  
 > **核心纪律**：**彻底清理老旧实现，不兼容旧双轨代码，保持方案与代码简洁。**
@@ -13,7 +13,7 @@
 ### 1.1 产品与工程目标
 
 1. **产品定位**：面向 **日常 1–8 路高质量播放** 的桌面多画面播放器；同时最大路数 **`N` 支持灵活配置**（如 16 / 32 / 64），用于压力测试与极限验证。**不再为假想的“64 路监控墙”牺牲 1–8 路日常播放的画质、流畅度与代码简洁性。**
-2. **渲染与播放质量**：1–8 路（含 4K / 60 fps / 10-bit P010）实现 **同设备 D3D11VA 真 0 拷贝**，无花屏、无绿边、无莫名其妙的全局连坐降帧。
+2. **渲染与播放质量**：1–8 路（含 4K / 60 fps / 10-bit P010）实现 **D3D11VA 双设备共享输出，常规播放每帧一次 GPU 拷贝、零 CPU 回读**，无花屏、无绿边、无莫名其妙的全局连坐降帧。
 3. **乐观 UI（Optimistic UI）交互**：所有用户操作（打开/切源、关闭/全关、播放/暂停、拖进度条 Seek、切布局、音量/焦点切换）GUI 线程 **0 阻塞即时响应**，通过全链路代次栅栏防止异步乱序与滑块回弹。
 4. **统一可控的并发底座**：全引擎物理 OS 线程由唯一 `ThreadManager` 托管，禁用裸 `std::thread`；默认开启 `libs/protocol` 异步直播栈；用只读 `ResourceMonitor` 替代脆弱的全局自动降档控制环。
 
@@ -39,7 +39,7 @@
 | **ADR-CR-03** | **Demux 改为 Chromium 风格弹性阻塞组（`DemuxElasticGroup`）** | 固定 2 线程 `FileDemuxPool`；或每路永久独占线程 | 挂在 `ThreadManager` 下，支持 `MayBlock` 阻塞超阈值动态补偿扩线程 + 空闲缩容 + 卡死异步 `Reclaiming`；每源 Strand 串行；Seek 独立队列配额防插队；UI `m_openPool` 一并收口；**彻底删除 `FileDemuxPool`**。 |
 | **ADR-CR-04** | **`MYMEDIA_BUILD_PROTOCOL=ON` 默认开启，直播主路直走异步 Reactor + `LiveStreamHub`** | 默认 `OFF` 让 FFmpeg 直播进本地池 | RTMP/RTSP/HTTP-FLV 默认走 `libs/protocol`（`IoContextPool` 纳入 `ThreadManager`）+ `LiveStreamHub`；补齐 Digest、Aggregate、终止语义与 HTTPS/HLS 回落 FFmpeg（走 `DemuxElasticGroup`）。 |
 | **ADR-CR-05** | **保留 `DecodeScheduler` 三域隔离，worker 收归 `ThreadManager` 并升级调度** | 改为每路独立视频/音频解码线程 | 保持 `DecodeHw` / `DecodeSw`（惰性启动）/ `DecodeAudio`（高优）三域物理隔离；升级为“低帧水位/欠载优先 + 焦点优先 + HW 老化阈值降至 16–20 ms”；`DecodeStrand::closeAsync()` 全异步化。 |
-| **ADR-CR-06** | **GPU 渲染改为 Chromium 风格“同设备真 0 拷贝”，不保留跨设备双拷贝兜底** | 保留 `D3D11SharedFrameRing` 双轨；或跨设备单拷贝 | 宿主 D3D11 设备开启 `VIDEO_SUPPORT + MultithreadProtected` 注入引擎；`BIND_DECODER \| BIND_SHADER_RESOURCE` + `TextureArray` + `uvScale` 裁剪 + 延迟 1 个 `frameSwapped` 归还 `AVFrame` lease；硬件不支持直接由 `getHardwareFormat` 回落软解；**彻底删除 `D3D11SharedFrameRing` / `SharedFrameConsumer` / KeyedMutex / Flush**。 |
+| **ADR-CR-06** | **2026-12-31 双设备修订已取代同设备方案** | 直接采样解码数组、旧式双拷贝共享环 | 解码设备与 Qt RHI 设备匹配 LUID。解码切片拷贝到单片共享纹理后立即归还 DPB，Qt 通过 NT 句柄导入，双方使用 `IDXGIKeyedMutex`。 |
 | **ADR-CR-07** | **彻底移除 `ResourceGovernor`，新增 Chromium 风格只读 `ResourceMonitor`** | 保留全局自动降档并微调阈值 | 删除全局滞回降档状态机与 100 ms 全局采样锁；新增只读 `ResourceMonitor`（热路径原子计数 + 按需低频 CPU/RAM/VRAM 采样 + `MemoryPressure` 准入）；缓冲按 `visibleActiveSessions` 查表；仅单路持续严重 lag 时本路自救。 |
 | **ADR-CR-08** | **GUI 控制面全面贯彻“乐观 UI + 代次栅栏”** | 保留同步 `close()`/`setVisible()` 仅做小修 | 所有引擎控制接口对 GUI 线程 O(1) 非阻塞；全链路 `sessionGeneration` + `StreamEpoch` 防乱序与回弹；修 `VsyncScheduler` 兜底（≥33 ms）与最小化停视频保音频；打通暂停 Seek 预览。 |
 | **ADR-CR-09** | **彻底清理原则：不保留老旧兼容层与双轨代码** | 新旧路径共存加开关切换 | 同步删除废弃类、废弃配置字段、废弃旧测试断言并同步刷新 `docs/roadmap.md`，确保代码库单一事实来源。 |
@@ -55,7 +55,7 @@ flowchart TD
     subgraph UI["Qt6 乐观 UI 控制面与合成层（GUI 线程 0 阻塞）"]
         MPC["MultiPaneController（乐观更新 + sessionGeneration 栅栏）"]
         VS["VsyncScheduler（frameSwapped 驱动 + >=33ms 兜底 + 最小化挂起）"]
-        VI["VideoItemRenderer（同设备 QRhi TextureArray 真 0 拷贝 + 延迟 1 帧释放 Lease）"]
+        VI["VideoItemRenderer（QRhi 导入共享纹理，持租约完成绘制）"]
     end
 
     subgraph Engine["EngineRuntime 逻辑执行层（无裸 std::thread）"]
@@ -70,13 +70,13 @@ flowchart TD
 
     subgraph Base["统一物理线程与设备底座"]
         TM["ThreadManager（唯一 OS 线程工厂 · 命名/优先级/热复用/Reclaiming/分阶段关闭）"]
-        HOST["HostD3D11Device（VIDEO_SUPPORT + MultithreadProtected 注入共享）"]
+        HOST["HostD3D11Device（适配器选择与健康探针）"]
     end
 
     MPC -- "O(1) 异步控制 (openAsync/closeAsync/seek/setVisible)" --> PS
     VS -- "到期帧拉取 (pollDueFrame)" --> PS
-    PS -- "NativeD3D11Texture + AVFrame Lease" --> VI
-    VI -. "下一次 frameSwapped 后归还 Lease" .-> PS
+    PS -- "NativeD3D11Texture + 共享输出槽租约" --> VI
+    VI -. "绘制结束后经异步回收器交由 Control 线程归还租约" .-> PS
 
     PS --> SM
     SM -- "RTMP/RTSP/HTTP-FLV" --> PROTO
@@ -89,8 +89,9 @@ flowchart TD
     PROTO --> TM
     DS --> TM
     PS -- "closeAsync 后台收尾" --> TM
-    DS -- "D3D11VA 解码 (同设备)" --> HOST
-    VI -- "QRhi 直接采样 (同设备)" --> HOST
+    HOST -- "LUID" --> HWDEV["HwDeviceContext 独立解码设备"]
+    DS -- "D3D11VA 解码" --> HWDEV
+    VI -- "按 LUID 校验并导入" --> QTDEV["Qt RHI 自有设备"]
 ```
 
 ### 3.2 彻底清理清单（不双轨、不留遗留）
@@ -102,8 +103,7 @@ flowchart TD
 3. **删除跨设备双拷贝 GPU 链路**：
    - 删除 `libs/engine/src/d3d11_shared_frame_ring.h/.cpp`；
    - 删除 `apps/player_qt6/shared_frame_consumer.h/.cpp`；
-   - 删除 `gpu_interop.h` 中的 `SharedFrameRingHandle`、`SharedTextureSlotLease`、`GpuCopy` / `SharedRingSlot` / `KeyedMutex` 常量与遥测字段；
-   - 删除 `HwDeviceContext` 独立创建第二颗 D3D11 设备的逻辑（改为接收宿主设备注入）。
+   - 旧共享环由按需分配的单片共享输出池替代。`HwDeviceContext` 独立创建设备，保留跨设备互斥同步。
 4. **删除分散的裸线程与私有线程池**：
    - 删除 `RuntimeDispatcher` 私有线程实现（改为 `ThreadManager` 的 `Control` 组）；
    - 删除 `MultiPaneController::m_openPool`（`QThreadPool` 打开池合并进引擎 `DemuxElasticGroup`）；
@@ -129,9 +129,9 @@ flowchart TD
 | `Demux` | **弹性阻塞组（`ElasticGroup`）** | 常驻 `kMinDemuxWorkers = 2`；上限 `maxStreams + kDemuxReclaimHeadroom`（默认 `8 + 8 = 16`，压测随 `N` 自动放大） | Normal | 托管本地文件与 FFmpeg 网络源的 `open`/`read`/`seek`，允许阻塞补偿与卡死 `Reclaiming` |
 | `ProtocolIo` | **固定事件循环组（`FixedGroup`）** | `kProtocolIoWorkers = 2`（可配 2–4） | Normal | 承载 `libs/protocol` 的 Boost.Asio `io_context` |
 | `DecodeHw` | **固定计算组（`FixedGroup`）** | `kDefaultHwDecodeWorkers = 2`（可配 2–4，惰性启动） | AboveNormal | D3D11VA 轻量提交 |
-| `DecodeSw` | **固定计算组（`FixedGroup`）** | 上限 `min(8, max(2, cores - 2))`（**完全惰性启动**，纯硬解时 0 线程） | Normal | CPU 软解与像素格式转换 |
+| `DecodeSw` | **固定计算组（`FixedGroup`）** | 上限 `min(6, max(2, cores - 2))`（**完全惰性启动**，纯硬解时 0 线程） | Normal | CPU 软解与像素格式转换 |
 | `DecodeAudio` | **固定单线程（`FixedGroup(1)`）** | 固定 1 条（惰性启动） | AboveNormal | 按需音频解码与重采样 |
-| `Control` | **串行组（`FixedGroup(1)`）** | 固定 1 条（惰性启动） | Normal | 承载 `closeAsync()` 后台收尾与回调防自锁分派 |
+| `Control` | **两个串行执行器** | 最多 2 条（惰性启动，旧音频调用与关闭队列隔离） | Normal | 承载 `closeAsync()` 后台收尾与回调防自锁分派 |
 | `Recorder` | **独占租约（`DedicatedLease`）** | 按需借用，停录归还热池 | Normal | 磁盘无转码直录写盘 |
 
 - **关键机制**：
@@ -170,7 +170,7 @@ flowchart TD
 
 1. **线程全交 `ThreadManager`**：移除 `DecodeScheduler` 内部的 `std::thread` 成员，改为从 `ThreadManager` 获取 `DecodeHw`、`DecodeSw`、`DecodeAudio` 三组托管 worker；其中 **`DecodeSw` 惰性启动**，1–8 路全硬解时零软解线程占用。
 2. **调度升级（面向 1–8 路全员丝滑 + 压测可控）**：
-   - **急需帧水位优先（防饿死）**：在 `DecodeStrand` 附带轻量原子标志 `m_urgent`（当本路帧环 `bufferedFrames == 0` 且处于可见播放态时置 `true`）；调度器优先服务 `m_urgent` 的可见路，再按 `High(焦点) > Normal > Low` 排程——彻底杜绝“焦点囤满 4 帧还插队，旁路帧环见底掉帧”的现象；
+   - **优先补充低水位帧环**。可见播放路的帧环为空时置 `m_urgent`，焦点路提前一帧发出补充请求。最老任务已超时且焦点路仍待补充时，交替服务两者，避免连续老化提升让焦点路断帧。
    - **缩短 HW 老化阈值**：`kHwAgingThresholdMs` 从 `60.0 ms` 降至 **`16.0 ms`**（匹配 60 fps 帧间隔），保护非焦点高帧率路；
    - **控制命令高优保留**：Flush / Seek 首帧解码继续保留 `m_controlBoost`。
 3. **异步关闭**：新增 `DecodeStrand::closeAsync(onClosed)`，GUI 线程只置 `m_closing = true` 立刻返回，不阻塞在 `m_inFlightCondition`；若当前有在途量子，由 `Control` 线程或最后一个量子结束回调完成资源释放。
@@ -178,47 +178,33 @@ flowchart TD
 
 ---
 
-### 4.4 同设备 D3D11VA 真 0 拷贝渲染链路（Chromium 风格，单轨简洁）
+### 4.4 双设备 D3D11VA 共享输出（ADR-CR-06，2026-12-31）
 
-彻底抛弃“双设备 + 4 槽共享环 + KeyedMutex + 私有纹理二次拷贝 + 每帧 `Flush()`”，改为单一、干净的 **同设备真 0 拷贝**：
+Intel Arc 140T 实机在旧方案下记录了 Debug Layer 设备移除码 `0x887A0020`。现行架构将 FFmpeg 解码与 Qt 绘制分离，`HostD3D11Device` 负责选卡与健康探测。解码器独立创建设备，Qt 拥有渲染设备。两者须匹配适配器 LUID。
 
 ```mermaid
 sequenceDiagram
-    participant Host as HostD3D11Device (唯一 D3D11 设备)
-    participant Dec as DecodeHw Worker (FFmpeg D3D11VA)
-    participant Sess as PlaybackSession (帧环)
-    participant Render as VideoItemRenderer (QRhi 渲染线程)
-    participant Win as QQuickWindow (frameSwapped)
-
-    Note over Host: VIDEO_SUPPORT | BGRA_SUPPORT<br/>SetMultithreadProtected(TRUE)
-    Host->>Dec: 注入同一 ID3D11Device / Context
-    Dec->>Dec: avcodec_send/receive (轻锁保护提交)<br/>输出 Texture2DArray (BIND_DECODER | SRV)
-    Dec->>Sess: 推送 NativeD3D11Frame (含 AVFrame Lease)
-    Render->>Sess: pollDueFrame() 取出帧
-    Render->>Render: QRhiTexture::createFrom(TextureArray)<br/>Shader 按 slice + uvScale(visible/coded) 直接采样绘制
-    Note over Render: 保留上一帧 Lease，绝不在 Draw 后立刻释放！
-    Win->>Render: 下一次 frameSwapped 信号到达
-    Render->>Dec: 释放上一帧 AVFrame Lease -> 归还 DPB 切片
+    participant Dec as VideoDecoder
+    participant Pool as SharedOutputPool
+    participant GUI as VideoItem
+    participant Render as VideoItemRenderer
+    participant Ctrl as Control
+    Dec->>Pool: 锁外获取空槽，短时持设备锁复制 DPB 切片并释放 key
+    Pool-->>Dec: NT 句柄、surfaceId、租约
+    Dec->>Dec: 立即归还 FFmpeg DPB 帧
+    Dec->>GUI: 通过会话帧环发布
+    GUI->>Render: 同步元数据和共享租约
+    Render->>Render: 校验 LUID，AcquireSync，绘制，ReleaseSync
+    GUI->>Ctrl: 清屏或隐藏时摘除并异步归还租约
 ```
 
-#### 关键实现契约（4 条防花屏硬约束）
+- 同一渲染器按 QRhi 缓存 LUID，按 surfaceId 缓存导入视图。绘制期间的局部强引用覆盖完整互斥区。暂停时额外复制到 Qt 私有快照并释放共享槽。清屏无需窗口可见、下一帧或 `frameSwapped`。
+- 共享池满或写锁超时会丢弃已消费帧并继续接收。读锁超时保留已有画面，暂停落帧继续重试。消费端同步错误标毒，生产端在下次扫描时淘汰槽位。普通播放连续 3 次同步失败或导入失败触发软解回退，暂停落帧单次致命失败或超过 5 次超时主动通知控制器终止/重取。
+- Qt RHI、解码设备或探针报告设备丢失后按代际去重。控制器挂起视频，非阻塞检查硬件会话及租约归零，再按用户偏好恢复。成功后满 60 秒重置两次尝试预算。Control 栅栏仅保证已排队的回收工作完成，外部仍持有的帧另行计数。
 
-1. **唯一宿主设备注入**：
-   - `HostD3D11Device::initialize()` 创建带 `D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT` 的设备，并强制调用 `ID3D11Multithread::SetMultithreadProtected(TRUE)`；
-   - `EngineRuntime::configureHostD3D11Device(void* device, void* context, uint64_t luid)` 接收宿主设备，`HwDeviceContext` 直接 `AddRef` 复用（不再自建独立设备）；
-   - `HwDeviceContext::DeviceLock` 仅包裹轻量的 FFmpeg `avcodec_send_packet / avcodec_receive_frame` 提交（彻底移除锁内等槽与锁内 CPU 回读，持锁时长压缩至亚毫秒～1 ms 级）。
-2. **表面池与绑定标志**：
-   - `AVD3D11VAFramesContext::BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE`；
-   - `initial_pool_size` 必须覆盖：`DPB(16) + reorder(4) + displayInFlight(2) + deferredRelease(2) + margin(2) = 26`；
-   - 支持 `DXGI_FORMAT_NV12`（8-bit）与 `DXGI_FORMAT_P010`（10-bit）；若某流编码/驱动在 `getHardwareFormat` 阶段探测 SRV 不支持，直接干净回落软解（无中间拷贝双轨）。
-3. **Qt6 `QRhiTexture` 数组切片与 UV 裁剪**：
-   - `GpuVideoFrame` 精简为纯原生描述符：
-     - `nativeTexture`（`ID3D11Texture2D*`，由 `frameLease` 保活）、`arraySlice`、`arraySize`、`codedWidth / codedHeight`、`visibleWidth / visibleHeight`、`nativeFormat`（`Nv12` / `P010`）、`std::shared_ptr<const void> frameLease`（持有 `AVFrame` 引用）；
-   - `VideoItemRenderer` 用 `QRhiTexture::TextureArray` 导入 `nativeTexture`（Y 平面 `R8`/`R16`，UV 平面 `RG8`/`RG16`），Shader 改为 `sampler2DArray`，传入 `uniform float uSlice` 与 `uniform vec2 uUvScale = (visibleW / codedW, visibleH / codedH)`，彻底消除 1088 宏块对齐底部绿边；同时透传色域（BT.601/BT.709）与全/限幅范围。
-4. **延迟归还 Lease 与暂停快照**：
-   - `VideoItemRenderer` 维护 `m_currentLease` 与 `m_retiredLeases`：新帧上屏后把旧帧 Lease 移入 `m_retiredLeases`，**等到下一次 `QQuickWindow::frameSwapped` 回调触发后再清空 `m_retiredLeases`**，保证同设备 Immediate Context 上 3D 渲染命令严格排在解码器覆写同一切片之前，杜绝 DPB 花屏；
-   - 暂停时立刻将当前可见画面拷贝到一张私有 2D 纹理快照并释放 `AVFrame` lease，确保暂停窗格不占用硬解表面池；
-   - 检测到 `GetDeviceRemovedReason() != S_OK` 时标记硬解失效并优雅降级软解。
+#### 显存估算
+
+共享路径的 DPB 容量为 `clamp(codecMinSurfaces + 4, 8, 64)`，输出池每路按需创建最多 12 个单片纹理。旧的 26/64 公式仍用于兼容接口与非共享路径。按编码尺寸估算，纹理字节数约为 `路数 × 宽 × 高 × 每像素字节数 × (DPB + 已分配输出槽 + 暂停快照)`。NV12 每像素 1.5 字节，P010 为 3 字节。以 3840×2160、DPB 20、12 个槽、无快照为例，单路约 380 / 759 MiB，四路约 1.48 / 2.97 GiB。对齐、缓存和旧代在途纹理会增加峰值。容量遥测与实际驻留分开看，准入使用 DXGI 报告的总用量和预算。
 
 ---
 
@@ -236,12 +222,12 @@ sequenceDiagram
      - `None`：正常播放，绝不干预画质；
      - `Moderate`（RAM > 软阈值或 VRAM > 80% Budget）：仅通知空闲/隐藏会话释放多余预读缓存，**不降可见路帧率**；
      - `Critical`（RAM > 硬阈值或 VRAM > 95% Budget）：`createSession()` 拒绝新建防 OOM，并收紧包队列至最小安全档。
-2. **简洁静态预算表（按 `visibleActiveSessions` 计算）**：
+2. **简洁静态预算表（按可见在播会话数与正在打开的可见会话数计算）**：
    - 队列容量、帧环深度、软解 `codecThreadCount` 全部按 **当前可见且在播的路数（`visibleActiveSessions`）** 查表，隐藏路不计入可见档位：
      - `1–4` 路：包队列 `128 包 / 16 MiB / 3.0 s`，帧环 `6` 帧，软解 `4/2` 线程；
      - `5–8` 路：包队列 `96 包 / 8 MiB / 2.0 s`，帧环 `4` 帧，软解 `2` 线程；
      - `9–16` 路（压测）：包队列 `48 包 / 4 MiB / 1.5 s`，帧环 `3` 帧，软解 `1` 线程；
-     - `≥17` 路（大 N 压测）：包队列 `24 包 / 1 MiB / 0.8 s`，帧环 `2` 帧，软解 `1` 线程。
+   - `≥17` 路（大 N 压测）：包队列 `24 包 / 1 MiB / 0.8 s`，帧环 `2` 帧，软解 `1` 线程。正在打开的可见会话仅用于限制并发建流期间的线程峰值，建流完成后由可见在播会话数决定稳态档位。
    - **硬解席位焦点优先**：默认 `maxHwDecodeSessions = 8`（日常 1–8 路全硬解）；压测 `N > 8` 时，切焦点到软解窗格可抢占非焦点硬解席位（在下一 IDR 切换）。
 3. **本路局部自救（零跨路连坐）**：
    - 第一层：呈现端 `pollDueFrame` 按时钟跳过过期帧；
@@ -322,18 +308,10 @@ sequenceDiagram
   - 注入 1 路重负载/音频欠载，断言其余 7 路 `decodeTier` 始终为 `Full`（零连坐）；
   - 32 路切回 4 路可见后，断言 4 路包队列上限恢复到 4 路档位；VRAM/RAM 指标可正常读取。
 
-### Phase 4：同设备 D3D11VA 真 0 拷贝（彻底删除跨设备共享环）（4–5 天）
-- **改动**：
-  - `HostD3D11Device` 开启 `VIDEO_SUPPORT | BGRA_SUPPORT` + `SetMultithreadProtected(TRUE)` 并注入 `EngineRuntime`；
-  - `HwDeviceContext` 复用宿主设备，移除独立设备创建，收缩 `DeviceLock` 仅包 `send/receive`；
-  - `VideoDecoder` 配置 `BIND_DECODER | BIND_SHADER_RESOURCE` 与 `initial_pool_size = 26`，输出精简 `NativeD3D11Texture` + `AVFrame` Lease（不支持则回落软解）；
-  - `VideoItemRenderer` 改用 `QRhiTexture::TextureArray` + `sampler2DArray` + `uSlice` + `uUvScale` + 延迟至下一次 `frameSwapped` 归还 Lease + 暂停快照；
-  - **彻底删除** `d3d11_shared_frame_ring.*`、`shared_frame_consumer.*` 及相关 KeyedMutex/SharedHandle 代码。
-- **门禁**：
-  - 真机验证 1/4/8 路 1080p60、4/8 路 4K30、4 路 HEVC Main10（P010）：
-    - 0 GPU 拷贝、0 CPU 回读、0 花屏/0 底部绿边（截图/像素精度对比）；
-    - 关闭/切源后 `outstandingLeases == 0`；
-    - 连续 3 min Loop（`Hevc10BitLoop180s`）全绿，p99 稳定、0 降档、0 欠载。
+### Phase 4　双设备共享纹理与恢复（已落地）
+
+- 按 §4.4 验证一次 GPU 拷贝、零 CPU 回读、NV12/P010 裁剪、暂停快照、共享池耗尽、隐藏窗口与设备恢复。关闭、切源后检查租约归零。
+- 在真实 Windows 桌面运行 `pwsh -File scripts/run_desktop_tests.ps1 -D3D11Suite -D3D11Debug`。检查 Debug Layer 是否可用，并单列缺素材或不支持硬件导致的跳过项。
 
 ### Phase 5：乐观 UI 控制面与呈现节拍重构（3–4 天）
 - **改动**：
@@ -346,7 +324,7 @@ sequenceDiagram
   - 控制面延迟测试：8 路及压测 32 路播放中，高频执行 `setLayout` / `closeAllPanes` / `openPane(replace)` / 连续 Seek，断言 GUI 主线程单次调用耗时 `< 4 ms`，无窗口冻结；
   - `tick / swap` 比率稳定在 `1.0 ± 0.1`；暂停拖 Seek 截图验证画面实时更新；最小化后解码帧率降为 0、音频持续无欠载。
 
-### Phase 6：`libs/protocol` 默认转正与全量回归压测（3–4 天）
+### Phase 6　协议线程收口与回归压测（已落地）
 - **改动**：
   - CMake 与全部 Presets 将 `MYMEDIA_BUILD_PROTOCOL` 默认设为 `ON`，`IoContextPool` 接入 `ThreadManager(ProtocolIo)`；
   - 补齐协议栈生产缺口：RTSP/HTTP Digest 鉴权、RTMP Aggregate(22)、EOF/正常关闭与异常断线区分、HTTPS/HLS 自动回落 FFmpeg（走 `DemuxElasticGroup`）、Linux loopback 编译兼容；
@@ -356,7 +334,7 @@ sequenceDiagram
   - 8 路高质量场景（本地 4K/HEVC10 + 同源/多源直播）长稳通过；
   - 可配 `N = 16 / 32 / 64` 压测报告输出真实 FPS、线程峰值、RAM/VRAM 曲线，无死锁、无泄漏。
 
-### Phase 7：界面可视化交互功能与卡顿阻塞自动化测试（1–2 天）
+### Phase 7　真实桌面交互与卡顿门禁（已落地）
 - **改动**：
   - 新增真实完整 QML 可视窗口交互自动化测试套件 `tests/apps/player_qt6/case_ui_visual_interaction.cpp`（独立目标 `mymedia_qt6_ui_visual_tests`，接入 CTest 并打上独立 `ui` 标签，支持一键 `ctest -L ui` 回归，同时不拖慢离屏 `fast` 套件）；
   - 直接加载完整 `Main.qml` 真实 D3D11 窗口，通过稳定 `objectName` 查找真实控件，使用 `QTest` 注入真实鼠标点击、进度条与音量滑块连续拖拽、键盘快捷键、宫格布局切换（1/4/9/16）、双击缩放、打开/切源/单关/全关、最小化与还原等操作；
