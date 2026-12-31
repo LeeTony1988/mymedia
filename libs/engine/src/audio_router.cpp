@@ -111,8 +111,36 @@ struct AudioRouter::Impl
         bool m_currentValid{false};
         std::size_t m_fadeRemaining{};
 
+        void publishClock(const AudioPcmChunk& chunk, double latency, bool invokeCallbacks) noexcept
+        {
+            const double realDurationSec{static_cast<double>(chunk.frameCount) / kDefaultAudioSampleRate};
+            const bool hasMediaRange{isValidPts(chunk.startMediaPtsSec) && isValidPts(chunk.endMediaPtsSec)
+                && chunk.endMediaPtsSec > chunk.startMediaPtsSec && realDurationSec > 0.0};
+            const double effectiveRate{hasMediaRange
+                ? (chunk.endMediaPtsSec - chunk.startMediaPtsSec) / realDurationSec : kDefaultPlaybackRate};
+            const double endPts{hasMediaRange ? chunk.endMediaPtsSec : chunk.startMediaPtsSec + realDurationSec};
+            const double clockPts{endPts - latency * effectiveRate};
+            const uint64_t audioGeneration{chunk.audioGeneration};
+            const StreamEpoch epoch{chunk.streamEpoch};
+            const uint64_t sequence{m_clockSequence.load(std::memory_order_relaxed)};
+            m_clockSequence.store(sequence + 1U, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+            m_clockPts.store(clockPts, std::memory_order_relaxed);
+            m_clockEpoch.store(epoch, std::memory_order_relaxed);
+            m_clockGeneration.store(audioGeneration, std::memory_order_relaxed);
+            const bool valid{audioGeneration >= m_minGeneration.load(std::memory_order_acquire)};
+            m_clockValid.store(valid, std::memory_order_relaxed);
+            m_clockSequence.store(sequence + 2U, std::memory_order_release);
+            if (valid && invokeCallbacks && active() && m_onClockUpdate
+                && audioGeneration >= m_minGeneration.load(std::memory_order_acquire)
+                && epoch >= m_minEpoch.load(std::memory_order_acquire))
+            {
+                m_onClockUpdate(clockPts, epoch);
+            }
+        }
+
         // Unselected tracks advance at device rate without contributing to the mix.
-        void consumeSilence(std::size_t frames) noexcept
+        void consumeSilence(std::size_t frames, double latency) noexcept
         {
             while (frames && active() && !m_paused.load(std::memory_order_relaxed))
             {
@@ -134,6 +162,7 @@ struct AudioRouter::Impl
                 if (step == available)
                 {
                     m_currentValid = false;
+                    publishClock(m_chunks[index], latency, false);
                     advanceTail((index + 1U) % kChunkRingCapacity);
                 }
             }
@@ -350,7 +379,7 @@ struct AudioRouter::Impl
             }
             else
             {
-                track.consumeSilence(frames);
+                track.consumeSilence(frames, latency);
                 track.release(track.m_consuming);
             }
         }
@@ -408,34 +437,9 @@ struct AudioRouter::Impl
                 track.m_currentSampleOffset += kDefaultAudioChannels;
                 if (track.m_currentOffset == chunk.frameCount)
                 {
-                    const double realDurationSec{static_cast<double>(chunk.frameCount) / kDefaultAudioSampleRate};
-                    const bool hasMediaRange{isValidPts(chunk.startMediaPtsSec) && isValidPts(chunk.endMediaPtsSec)
-                        && chunk.endMediaPtsSec > chunk.startMediaPtsSec && realDurationSec > 0.0};
-                    const double effectiveRate{hasMediaRange
-                        ? (chunk.endMediaPtsSec - chunk.startMediaPtsSec) / realDurationSec : kDefaultPlaybackRate};
-                    const double endPts{hasMediaRange ? chunk.endMediaPtsSec : chunk.startMediaPtsSec + realDurationSec};
-                    const double clockPts{endPts - latency * effectiveRate};
-                    const uint64_t audioGeneration{chunk.audioGeneration};
-                    const StreamEpoch epoch{chunk.streamEpoch};
+                    track.publishClock(chunk, latency, invokeCallbacks);
                     track.m_currentValid = false;
                     track.advanceTail((track.m_currentIndex + 1U) % kChunkRingCapacity);
-                    const uint64_t sequence{track.m_clockSequence.load(std::memory_order_relaxed)};
-                    track.m_clockSequence.store(sequence + 1U, std::memory_order_relaxed);
-                    std::atomic_thread_fence(std::memory_order_release);
-                    track.m_clockPts.store(clockPts, std::memory_order_relaxed);
-                    track.m_clockEpoch.store(epoch, std::memory_order_relaxed);
-                    track.m_clockGeneration.store(audioGeneration, std::memory_order_relaxed);
-                    const bool valid{audioGeneration >= track.m_minGeneration.load(std::memory_order_acquire)};
-                    track.m_clockValid.store(valid, std::memory_order_relaxed);
-                    track.m_clockSequence.store(sequence + 2U, std::memory_order_release);
-                    if (valid && invokeCallbacks && track.active() && track.m_onClockUpdate
-                        && audioGeneration >= track.m_minGeneration.load(std::memory_order_acquire)
-                        && epoch >= track.m_minEpoch.load(std::memory_order_acquire))
-                    {
-                        track.m_onClockUpdate(clockPts, epoch);
-                        if (!track.active())
-                            break;
-                    }
                 }
             }
             track.release(track.m_consuming);
@@ -814,7 +818,8 @@ AudioClockSnapshot AudioRouter::readTrackClockSnapshot(AudioTrackId id) const no
         {
             result.ptsSec = pts;
             result.streamEpoch = epoch;
-            result.valid = valid && audioGeneration >= track.m_minGeneration.load(std::memory_order_acquire);
+            result.valid = valid && epoch >= track.m_minEpoch.load(std::memory_order_acquire)
+                && audioGeneration >= track.m_minGeneration.load(std::memory_order_acquire);
             result.sequence = second;
             return result;
         }

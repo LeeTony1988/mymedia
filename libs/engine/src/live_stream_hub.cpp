@@ -40,10 +40,12 @@ struct Run final : IMediaPacketSink, std::enable_shared_from_this<Run>
     explicit Run(LiveHubOptions options) : m_options{options} {}
 
     // Lock order is always slot then registry. Never wait on a slot under m_gate.
-    void remove(Slot& slot)
+    void remove(Slot& slot, IMediaPacketSink* expected = nullptr)
     {
         std::lock_guard callbackLock{slot.m_callbackMutex};
         std::lock_guard lock{m_gate};
+        if (expected && slot.m_sink != expected)
+            return;
         slot.m_sink = nullptr;
         slot.m_removed = true;
         m_slots.erase(std::remove_if(m_slots.begin(), m_slots.end(), [&slot](const std::shared_ptr<Slot>& current) { return current.get() == &slot; }), m_slots.end());
@@ -159,6 +161,26 @@ struct Run final : IMediaPacketSink, std::enable_shared_from_this<Run>
         slot.m_video = info.hasVideo();
         slot.m_waitForKey = slot.m_video;
         slot.m_sink->onConfigTransition(info, epoch);
+    }
+
+    void onDiscontinuity() noexcept override
+    {
+        const std::shared_ptr<Run> keepAlive{shared_from_this()};
+        std::vector<std::shared_ptr<Slot>> slots{};
+        {
+            std::lock_guard lock{m_gate};
+            if (!m_stats.running)
+                return;
+            clearGop();
+            slots = m_slots;
+        }
+        for (const std::shared_ptr<Slot>& slot : slots)
+        {
+            std::lock_guard lock{slot->m_callbackMutex};
+            slot->m_waitForKey = slot->m_video;
+            if (slot->m_sink)
+                slot->m_sink->onDiscontinuity();
+        }
     }
 
     void onConfigTransition(const MediaInfo& info, uint64_t epoch) noexcept override
@@ -288,6 +310,11 @@ public:
     void detachSink() noexcept override
     {
         m_run->remove(*m_slot);
+    }
+
+    void detachSinkIf(IMediaPacketSink* expected) noexcept override
+    {
+        m_run->remove(*m_slot, expected);
     }
 
     void cancel() noexcept override

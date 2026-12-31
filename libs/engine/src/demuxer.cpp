@@ -2,6 +2,7 @@
 #include "thread_manager.h"
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 namespace mymedia::engine
 {
@@ -105,10 +106,31 @@ Status Demuxer::open(const std::string& url, const DemuxerOpenOptions& options)
     }
 
     MediaInfo info{};
-    if (ctx->duration != AV_NOPTS_VALUE)
-        info.durationSec = ctx->duration / double(AV_TIME_BASE);
     if (ctx->start_time != AV_NOPTS_VALUE)
         info.startSec = ctx->start_time / double(AV_TIME_BASE);
+    if (ctx->duration != AV_NOPTS_VALUE)
+    {
+        double durationSec{ctx->duration / double(AV_TIME_BASE)};
+        // Matroska 的 Segment Duration 从 0 起点计时，非零正起点且无单流时长覆盖时需扣除起点偏移
+        if (ctx->iformat && ctx->iformat->name
+            && std::string_view{ctx->iformat->name}.find("matroska") != std::string_view::npos
+            && info.startSec > 0.0 && durationSec > info.startSec)
+        {
+            bool hasStreamDuration{};
+            for (unsigned index{}; index < ctx->nb_streams; ++index)
+            {
+                if (ctx->streams[index] && ctx->streams[index]->duration != AV_NOPTS_VALUE
+                    && ctx->streams[index]->duration > 0)
+                {
+                    hasStreamDuration = true;
+                    break;
+                }
+            }
+            if (!hasStreamDuration)
+                durationSec -= info.startSec;
+        }
+        info.durationSec = durationSec;
+    }
 
     const int video{av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, kDefaultStreamIndex, kDefaultStreamIndex, nullptr, 0)};
     const int audio{av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, kDefaultStreamIndex, video >= 0 ? video : kDefaultStreamIndex, nullptr, 0)};

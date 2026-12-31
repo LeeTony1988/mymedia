@@ -1,6 +1,7 @@
 #include <mymedia/audio_sdl/sdl_audio_output.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <condition_variable>
 #include <system_error>
@@ -45,7 +46,34 @@ struct SdlAudioOutput::Notifications
         ++m_count;
     }
 
-    void run(uint64_t generation)
+    void run(uint64_t generation) noexcept
+    {
+        for (;;)
+        {
+            try
+            {
+                dispatch(generation);
+                return;
+            }
+            catch (...)
+            {
+                // Keep servicing producer and drain waits after revoking callbacks.
+                std::fputs("Audio notification failed, disabling callbacks\n", stderr);
+                ClockUpdateCallback clock{};
+                DrainCallback drain{};
+                std::lock_guard lock{m_mutex};
+                if (generation == m_generation)
+                {
+                    clock.swap(m_onClockUpdate);
+                    drain.swap(m_onDrained);
+                    clearPending();
+                }
+                m_changed.notify_all();
+            }
+        }
+    }
+
+    void dispatch(uint64_t generation)
     {
         for (;;)
         {

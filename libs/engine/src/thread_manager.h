@@ -14,7 +14,7 @@
 
 namespace mymedia::engine
 {
-enum class ThreadRole { None, Demux, ProtocolIo, DecodeHw, DecodeSw, DecodeAudio, Control, Recorder };
+enum class ThreadRole { None, Demux, ProtocolIo, DecodeHw, DecodeSw, DecodeAudio, Control, Shutdown, Recorder };
 enum class ThreadPriority { Normal, AboveNormal };
 enum class BlockingType { MayBlock, WillBlock };
 
@@ -28,6 +28,9 @@ inline constexpr std::chrono::milliseconds kBlockingCompensateThresholdMs{10};
 inline constexpr std::chrono::seconds kIdleWorkerKeepAliveSec{30};
 inline constexpr std::chrono::milliseconds kDefaultShutdownTimeoutMs{1500};
 
+inline constexpr std::size_t kMaxQueuedOpens{128U};
+inline constexpr std::chrono::milliseconds kOpenQueueTimeout{4000};
+
 struct ElasticGroupConfig
 {
     std::size_t minWorkers{kMinDemuxWorkers};
@@ -35,6 +38,8 @@ struct ElasticGroupConfig
     std::chrono::milliseconds blockingCompensateThreshold{kBlockingCompensateThresholdMs};
     std::chrono::milliseconds idleKeepAlive{kIdleWorkerKeepAliveSec};
     ThreadPriority priority{ThreadPriority::Normal};
+    std::size_t maxQueuedOpens{kMaxQueuedOpens};
+    std::chrono::milliseconds openQueueTimeout{kOpenQueueTimeout};
 };
 
 struct FixedGroupConfig
@@ -81,6 +86,7 @@ public:
             virtual void dispatch() = 0;
         };
         bool submit(std::function<void()> work, CancelFlag cancel = {}) const;
+        bool submitOpen(std::function<void()> work, CancelFlag cancel, std::function<void()> onTimeout) const;
         bool submitTicket(std::shared_ptr<Ticket> ticket) const noexcept;
         bool ownsCurrentThread() const noexcept;
         bool canContinue() const noexcept;
@@ -144,6 +150,7 @@ public:
     ThreadManagerStats stats() const noexcept;
     std::size_t reclaimingCount() const noexcept;
     bool shutdownGroup(ThreadRole role, std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
+    void onReaped(std::function<void()> completion);
     bool shutdownAll(std::chrono::milliseconds timeout = kDefaultShutdownTimeoutMs) noexcept;
 
 private:

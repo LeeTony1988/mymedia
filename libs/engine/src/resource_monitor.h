@@ -28,6 +28,8 @@ public:
     explicit ResourceMonitor(uint64_t softMemoryBudgetBytes = EngineRuntimeConfig{}.softMemoryBudgetBytes,
                              uint64_t hardMemoryBudgetBytes = EngineRuntimeConfig{}.hardMemoryBudgetBytes) noexcept;
 
+    static constexpr std::chrono::milliseconds kSystemSampleInterval{500};
+    SystemResourceSample snapshot() const noexcept;
     SystemResourceSample sampleSystem(std::optional<uint64_t> adapterLuid = {}, bool forceRefresh = false) noexcept;
     MemoryPressureLevel evaluateMemoryPressure(std::optional<uint64_t> adapterLuid = {}, bool forceRefresh = false) noexcept;
     MemoryPressureLevel evaluateMemoryPressure(uint64_t ram, uint64_t vramUsage, uint64_t vramBudget) const noexcept;
@@ -44,8 +46,9 @@ private:
     const uint64_t m_softMemoryBudgetBytes;
     const uint64_t m_hardMemoryBudgetBytes;
     std::atomic<MemoryPressureLevel> m_pressure{MemoryPressureLevel::None};
-    // Only admission and reporting sample the OS. Playback reads m_pressure.
+    // Admission and control jobs sample the OS. Playback reads m_pressure.
     std::mutex m_sampleMutex{};
+    mutable std::mutex m_snapshotMutex{};
     SystemResourceSample m_cached{};
     std::optional<uint64_t> m_adapterLuid{};
     Clock::time_point m_nextSystemSample{};

@@ -32,7 +32,7 @@ void configureThread(ThreadRole role, std::size_t index, ThreadPriority priority
 {
 #ifdef _WIN32
     constexpr std::array<const wchar_t*, kThreadRoleCount> kNames{
-        L"reaper", L"demux", L"io", L"dec.hw", L"dec.sw", L"dec.aud", L"ctrl", L"rec"};
+        L"reaper", L"demux", L"io", L"dec.hw", L"dec.sw", L"dec.aud", L"ctrl", L"shutdown", L"rec"};
     const std::wstring name{std::wstring{L"mm."} + kNames[indexOf(role)] + L"." + std::to_wstring(index)};
     // Older Windows SDKs and Windows releases may not export this API.
     using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
@@ -58,6 +58,18 @@ struct ThreadManager::State
         CancelFlag m_cancel{};
         std::shared_ptr<std::promise<void>> m_returned{};
         std::shared_ptr<GroupHandle::Ticket> m_ticket{};
+        Clock::time_point m_deadline{Clock::time_point::max()};
+        std::function<void()> m_onTimeout{};
+
+        bool cancelled() const noexcept { return m_cancel && m_cancel->load(std::memory_order_acquire); }
+        void expire() noexcept
+        {
+            if (!cancelled() && m_onTimeout)
+            {
+                try { m_onTimeout(); }
+                catch (...) { std::fputs("Open timeout callback failed\n", stderr); }
+            }
+        }
     };
 
     struct Group
@@ -98,6 +110,7 @@ struct ThreadManager::State
         demux.m_max = config.maxWorkers;
         demux.m_priority = config.priority;
         m_groups[indexOf(ThreadRole::Recorder)].m_max = recorderSlots;
+        m_groups[indexOf(ThreadRole::Shutdown)].m_max = kSingleWorker;
         m_groups[indexOf(ThreadRole::Control)].m_max = FixedGroupConfig{}.workers;
     }
 
@@ -161,6 +174,12 @@ struct ThreadManager::State
         Group& group{m_groups[indexOf(role)]};
         if (m_stopping || group.m_stopping || !group.m_max)
             return false;
+        if (job.m_deadline != Clock::time_point::max())
+        {
+            if (group.m_pendingCalls.load() >= m_config.maxQueuedOpens || job.cancelled())
+                return false;
+            armReaper(std::min(job.m_deadline, Clock::now() + kCancelPollInterval));
+        }
         const std::size_t demand{group.m_running + group.m_jobs.size() + 1U};
         if (role == ThreadRole::Recorder && demand > group.m_max)
             return false;
@@ -225,7 +244,9 @@ struct ThreadManager::State
             {
                 if (job.m_ticket)
                     job.m_ticket->dispatch();
-                else if (!job.m_cancel || !job.m_cancel->load(std::memory_order_acquire))
+                else if (Clock::now() >= job.m_deadline)
+                    job.expire();
+                else if (!job.cancelled())
                     job.m_work();
             }
             catch (...)
@@ -233,6 +254,7 @@ struct ThreadManager::State
                 std::fputs("Engine worker callback failed\n", stderr);
             }
             // Captures may own the last runtime reference. Release them outside the lock.
+            job.m_onTimeout = {};
             job.m_work = {};
             job.m_ticket.reset();
             lock.lock();
@@ -377,6 +399,23 @@ struct ThreadManager::State
             m_reaperWakeAt.store(Clock::time_point::max());
             Clock::time_point wake{Clock::time_point::max()};
             const Clock::time_point now{Clock::now()};
+            // A saturated group cannot run its own timeout or dispose cancelled opens.
+            const auto retired{std::find_if(demux.m_jobs.begin(), demux.m_jobs.end(), [now](const Job& job) {
+                return job.m_deadline != Clock::time_point::max() && (job.cancelled() || job.m_deadline <= now);
+            })};
+            if (retired != demux.m_jobs.end())
+            {
+                Job job{std::move(*retired)};
+                demux.m_jobs.erase(retired);
+                --demux.m_pendingCalls;
+                lock.unlock();
+                job.expire();
+                job = {};
+                lock.lock();
+                continue;
+            }
+            if (demux.m_pendingCalls.load())
+                wake = now + kCancelPollInterval;
             for (Worker& worker : m_workers)
             {
                 if (worker.m_role != ThreadRole::Demux || !worker.m_active || worker.m_reclaiming)
@@ -404,7 +443,11 @@ struct ThreadManager::State
                 m_changed.wait_until(lock, wake);
         }
         m_reaped = true;
+        std::function<void()> complete{std::move(m_onReaped)};
         m_done.notify_all();
+        lock.unlock();
+        if (complete)
+            complete();
     }
 
     const ElasticGroupConfig m_config;
@@ -418,6 +461,7 @@ struct ThreadManager::State
     std::size_t m_peak{};
     bool m_stopping{};
     bool m_reaped{};
+    std::function<void()> m_onReaped{};
 };
 
 ThreadManager::ThreadManager(ElasticGroupConfig demux, std::size_t recorderSlots)
@@ -548,6 +592,15 @@ bool ThreadManager::GroupHandle::canContinue() const noexcept
         && !group.m_pendingCalls.load(std::memory_order_relaxed);
 }
 
+bool ThreadManager::GroupHandle::submitOpen(std::function<void()> work, CancelFlag cancel,
+                                             std::function<void()> onTimeout) const
+{
+    if (!work || m_role != ThreadRole::Demux)
+        return false;
+    return m_state->enqueue(m_role, {std::move(work), std::move(cancel), {}, {},
+        Clock::now() + m_state->m_config.openQueueTimeout, std::move(onTimeout)});
+}
+
 bool ThreadManager::GroupHandle::submitTicket(std::shared_ptr<Ticket> ticket) const noexcept
 try
 {
@@ -636,6 +689,12 @@ bool ThreadManager::GroupHandle::shutdown(std::chrono::milliseconds timeout) con
 bool ThreadManager::shutdownGroup(ThreadRole role, std::chrono::milliseconds timeout) noexcept
 {
     return group(role).shutdown(timeout);
+}
+
+void ThreadManager::onReaped(std::function<void()> completion)
+{
+    std::lock_guard lock{m_state->m_mutex};
+    m_state->m_onReaped = std::move(completion);
 }
 
 bool ThreadManager::shutdownAll(std::chrono::milliseconds timeout) noexcept

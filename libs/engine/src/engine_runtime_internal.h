@@ -79,8 +79,7 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
     mutable std::mutex m_mutex{};
     std::condition_variable m_shutdownDone{};
     bool m_shuttingDown{false};
-    bool m_shutdownComplete{false};
-    std::thread::id m_shutdownThread{};
+    ShutdownState m_shutdownState{ShutdownState::Running};
     std::vector<std::weak_ptr<PlaybackSession>> m_sessions{};
     std::vector<std::weak_ptr<StreamRecorder>> m_recorders{};
     std::shared_ptr<ThreadManager> m_threads;
@@ -107,6 +106,8 @@ struct EngineRuntimeInternal : std::enable_shared_from_this<EngineRuntimeInterna
     std::vector<std::shared_ptr<PlaybackSession>> sessionSnapshot() noexcept;
     void applyMemoryPressure(MemoryPressureLevel pressure);
     void scheduleBudgetUpdate() noexcept;
+    void scheduleResourceSample() noexcept;
+    std::atomic<int64_t> m_nextResourceSampleMs{};
     void retireVideoBuffer(std::shared_ptr<void> buffer) noexcept;
 
 private:

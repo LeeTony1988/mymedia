@@ -6,6 +6,7 @@
 
 namespace mymedia::engine
 {
+class EngineRuntime;
 MYMEDIA_ENGINE_API std::string redactUrlForLog(const std::string& url);
 
 class MYMEDIA_ENGINE_API IMediaSourceFactory
@@ -46,6 +47,9 @@ public:
                                const std::shared_ptr<std::atomic<bool>>& cancelFlag = {});
     base::Status startLiveRecording(const std::string& url, const std::string& outputPath,
                                     std::shared_ptr<StreamRecorder>& outRecorder);
+    // Share recorder admission and worker budget with the owning runtime.
+    // Bind before recording. Otherwise the manager lazily owns one runtime.
+    void bindRuntime(const std::shared_ptr<EngineRuntime>& runtime) noexcept;
     SourceManagerStats stats() const;
 
 private:

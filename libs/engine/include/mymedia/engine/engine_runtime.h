@@ -64,6 +64,8 @@ struct EngineRuntimeStats
     uint64_t degradedSessionCount{0};
 };
 
+enum class ShutdownState { Running, Stopping, Reclaiming, Complete };
+
 class PlaybackSession;
 
 class MYMEDIA_ENGINE_API EngineRuntime
@@ -76,7 +78,8 @@ public:
     std::shared_ptr<PlaybackSession> createSession();
     std::shared_ptr<StreamRecorder> createRecorder(StreamRecorderOptions options = {});
     void configureMaxStreams(std::size_t maxStreams) noexcept;
-    bool submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFlag, std::function<void()> work);
+    bool submitAsyncOpen(std::shared_ptr<std::atomic<bool>> cancelFlag, std::function<void()> work,
+                         std::function<void()> onTimeout = {});
     bool submitProtocolIoTask(std::function<void()> task) noexcept;
     bool configureProtocolIoWorkers(std::size_t count) noexcept;
     bool isProtocolIoWorkerThread() const noexcept;
@@ -102,6 +105,7 @@ public:
     AudioRouter* audioRouter() noexcept;
     base::Status attachAudioDevice(IAudioDevice* device);
     void detachAudioDevice() noexcept;
+    ShutdownState shutdownState() const noexcept;
     bool isShutdownComplete() const noexcept;
     // Matches the active-session accounting in stats() without sampling the OS.
     std::size_t activeSessionCount() const noexcept;

@@ -128,7 +128,14 @@ base::Status FFmpegFileSource::attachSink(IMediaPacketSink* sink, StreamEpoch in
 
 void FFmpegFileSource::detachSink() noexcept
 {
+    detachSinkIf(nullptr);
+}
+
+void FFmpegFileSource::detachSinkIf(IMediaPacketSink* expected) noexcept
+{
     std::unique_lock lock{m_mutex};
+    if (expected && m_sink != expected)
+        return;
     m_sink = nullptr;
     m_pendingPacket.reset();
     if (m_callbackThread != std::this_thread::get_id())

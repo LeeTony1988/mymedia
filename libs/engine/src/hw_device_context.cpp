@@ -338,6 +338,17 @@ void HwDeviceContext::setDeviceRemovedReasonForTest(int32_t reason) noexcept
     catch (...) {}
 }
 
+int32_t HwDeviceContext::pollDeviceRemovedReason() const noexcept
+try
+{
+    std::unique_lock lock{m_deviceMutex, std::try_to_lock};
+    return lock ? deviceRemovedReason() : m_removedReason.load(std::memory_order_relaxed);
+}
+catch (...)
+{
+    return m_removedReason.load(std::memory_order_relaxed);
+}
+
 int32_t HwDeviceContext::deviceRemovedReason() const noexcept
 {
     try

@@ -168,17 +168,18 @@ DemuxElasticGroup::~DemuxElasticGroup()
     shutdown();
 }
 
-bool DemuxElasticGroup::submitOpen(CancelFlag cancelFlag, std::function<void()> work)
+bool DemuxElasticGroup::submitOpen(CancelFlag cancelFlag, std::function<void()> work,
+                                    std::function<void()> onTimeout)
 {
     if (!work || (cancelFlag && cancelFlag->load(std::memory_order_acquire)))
         return false;
     std::lock_guard lock{m_state->m_mutex};
     if (m_state->m_stopping)
         return false;
-    return m_state->m_group.submit([work = std::move(work)] {
+    return m_state->m_group.submitOpen([work = std::move(work)] {
         ThreadManager::ScopedBlockingCall blocking{BlockingType::MayBlock};
         work();
-    }, std::move(cancelFlag));
+    }, std::move(cancelFlag), std::move(onTimeout));
 }
 
 base::Status DemuxElasticGroup::open(const std::shared_ptr<FFmpegFileSource>& source, const std::string& url,
@@ -200,12 +201,18 @@ base::Status DemuxElasticGroup::open(const std::shared_ptr<FFmpegFileSource>& so
     auto task{std::make_shared<std::packaged_task<base::Status()>>(
         [source, url, effective] { return source->open(url, effective); })};
     std::future<base::Status> result{task->get_future()};
-    if (submitOpen(effective.cancelFlag, [task] { (*task)(); }))
+    auto timedOut{std::make_shared<std::atomic<bool>>(false)};
+    if (!submitOpen(effective.cancelFlag, [task] { (*task)(); }, [timedOut] { timedOut->store(true); }))
+        return effective.cancelled() ? base::Status::Error(base::ErrorCode::Aborted, "Open cancelled")
+            : base::Status::Error(base::ErrorCode::ResourceExhausted, "Demux open queue unavailable");
+    task.reset();
+    while (!effective.cancelled())
     {
-        task.reset();
-        while (!effective.cancelled())
-            if (result.wait_for(kOpenCancelPollInterval) == std::future_status::ready && !effective.cancelled())
-                return result.get();
+        const std::future_status state{result.wait_for(kOpenCancelPollInterval)};
+        if (timedOut->load())
+            return base::Status::Error(base::ErrorCode::ResourceExhausted, "Demux open queue timed out");
+        if (state == std::future_status::ready && !effective.cancelled())
+            return result.get();
     }
     return base::Status::Error(base::ErrorCode::Aborted, "Open cancelled");
 }

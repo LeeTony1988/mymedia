@@ -70,6 +70,9 @@ public:
     uint32_t outstandingLeases() const noexcept;
     uint64_t debugLayerIssues() const noexcept { return m_debugLayerIssues.load(std::memory_order_relaxed); }
     int32_t deviceRemovedReason() const noexcept;
+    // GUI health probes must not queue behind driver submissions. A busy
+    // device reports its latched failure until the next successful probe.
+    int32_t pollDeviceRemovedReason() const noexcept;
     void setDeviceRemovedReasonForTest(int32_t reason) noexcept;
     std::size_t lockDepth() const noexcept
     {
@@ -124,7 +127,7 @@ private:
     mutable std::atomic<uint64_t> m_debugLayerIssues{};
     bool m_hostConfigured{false};
     void dumpDiagnostics() const noexcept;
-    mutable int32_t m_removedReason{};
+    mutable std::atomic<int32_t> m_removedReason{};
 };
 
 using HwDeviceContextPtr = std::shared_ptr<HwDeviceContext>;

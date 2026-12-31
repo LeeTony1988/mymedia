@@ -43,6 +43,9 @@ mymedia_library(engine
     src/player.cpp
     src/engine_runtime.cpp
     src/playback_session.cpp
+    src/session_input.cpp
+    src/session_video.cpp
+    src/session_audio.cpp
     src/stream_recorder.cpp
     src/source_manager.cpp
     src/audio_router.cpp)

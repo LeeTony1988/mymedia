@@ -18,6 +18,9 @@ inline constexpr std::size_t kBytesPerMiB{1024U * 1024U};
 inline constexpr int64_t kMicrosecondsPerSecond{1000000};
 inline constexpr std::size_t kDefaultQueueMaxItems{128U};
 inline constexpr std::size_t kDefaultQueueMaxBytes{16U * kBytesPerMiB};
+// A queue may admit one packet above its soft byte watermark when empty, but
+// never accepts an unbounded allocation from a malformed or hostile source.
+inline constexpr std::size_t kHardPacketAdmissionBytes{64U * kBytesPerMiB};
 inline constexpr double kDefaultLowWatermarkRatio{0.5};
 inline constexpr int64_t kDefaultQueueDurationUs{3 * kMicrosecondsPerSecond};
 inline constexpr int64_t kQueueDurationTwoSecondsUs{2 * kMicrosecondsPerSecond};
@@ -50,6 +53,7 @@ struct PacketQueueStats
     int64_t peakDurationUs{0};
     uint64_t droppedStaleEpoch{0};
     uint64_t droppedOverflow{0};
+    uint64_t rejectedOversize{0};
 };
 
 using BoundedPacketQueueLimits = PacketQueueLimits;
@@ -93,6 +97,12 @@ public:
         }
         const std::size_t bytes{packetBytes(packet)};
         const int64_t durationUs{packetDurationUs(packet)};
+        if (bytes > kHardPacketAdmissionBytes)
+        {
+            ++m_stats.rejectedOversize;
+            ++m_stats.droppedOverflow;
+            return false;
+        }
         if (m_policy == PacketQueueOverflowPolicy::DropToNextKeyFrame)
         {
             if (packet.isKeyFrame)

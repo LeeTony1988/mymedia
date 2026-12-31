@@ -28,6 +28,7 @@ public:
     MediaInfo mediaInfo() const override;
     base::Status attachSink(IMediaPacketSink* sink, StreamEpoch initialEpoch) override;
     void detachSink() noexcept override;
+    void detachSinkIf(IMediaPacketSink* expected) noexcept override;
     base::Status pullBatch(std::size_t maxPackets, StreamEpoch epoch, bool& reachedEof) override;
     base::Status requestSeek(double targetSec, SeekMode mode, StreamEpoch newEpoch) override;
     base::Status switchProfile(StreamProfile profile, StreamEpoch newEpoch) override;

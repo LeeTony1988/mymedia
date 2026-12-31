@@ -16,7 +16,8 @@ public:
     DemuxElasticGroup(const DemuxElasticGroup&) = delete;
     DemuxElasticGroup& operator=(const DemuxElasticGroup&) = delete;
 
-    bool submitOpen(CancelFlag cancelFlag, std::function<void()> work);
+    bool submitOpen(CancelFlag cancelFlag, std::function<void()> work,
+                         std::function<void()> onTimeout = {});
     base::Status open(const std::shared_ptr<FFmpegFileSource>& source, const std::string& url,
                       const DemuxerOpenOptions& options);
     bool addSource(const std::shared_ptr<FFmpegFileSource>& source, StreamEpoch epoch = kInitialEpoch);

@@ -161,7 +161,7 @@ public:
         return result < 0 ? ffError(ErrorCode::OpenFailed, result) : Status::Ok();
     }
 
-    Status write(const MediaPacket& packet, double& endSec)
+    Status write(const MediaPacket& packet, double& endSec, bool discontinuity)
     {
         OutputTrack& track{packet.mediaType == MediaType::Video ? m_video : m_audio};
         AVStream* stream{track.m_stream};
@@ -173,8 +173,10 @@ public:
             return status;
         if (native->dts == AV_NOPTS_VALUE)
             native->dts = native->pts;
-        if (m_origin == AV_NOPTS_VALUE)
-            m_origin = native->dts == AV_NOPTS_VALUE ? 0 : native->dts;
+        if (discontinuity)
+            m_origin = AV_NOPTS_VALUE;
+        if (m_origin == AV_NOPTS_VALUE && native->dts != AV_NOPTS_VALUE)
+            m_origin = av_sat_sub64(native->dts, m_endUs);
         const int64_t delay{native->pts != AV_NOPTS_VALUE && native->dts != AV_NOPTS_VALUE
                 ? std::max<int64_t>(0, av_sat_sub64(native->pts, native->dts))
                 : 0};
@@ -186,8 +188,12 @@ public:
         native->dts = dts;
         native->pts = av_sat_add64(dts, av_rescale_q(delay, AV_TIME_BASE_Q, timeBase));
         native->duration = av_rescale_q(native->duration, AV_TIME_BASE_Q, timeBase);
+        const int64_t inferred{track.m_lastDts == AV_NOPTS_VALUE || discontinuity
+            ? kMinimumTick : av_sat_sub64(dts, track.m_lastDts)};
         track.m_lastDts = dts;
-        track.m_nextDts = av_sat_add64(dts, std::max(kMinimumTick, native->duration));
+        const int64_t duration{native->duration > 0 ? native->duration : std::max(kMinimumTick, inferred)};
+        track.m_nextDts = av_sat_add64(dts, duration);
+        m_endUs = std::max(m_endUs, av_rescale_q(track.m_nextDts, timeBase, AV_TIME_BASE_Q));
         endSec = seconds(av_sat_add64(native->pts, native->duration), timeBase);
         const int result{av_interleaved_write_frame(m_format, native.get())};
         return result < 0 ? ffError(ErrorCode::InternalError, result) : Status::Ok();
@@ -265,6 +271,7 @@ private:
     OutputTrack m_video{};
     OutputTrack m_audio{};
     int64_t m_origin{AV_NOPTS_VALUE};
+    int64_t m_endUs{};
 };
 } // namespace
 
@@ -291,7 +298,7 @@ struct StreamRecorder::Impl final : IMediaPacketSink
         const bool video{packet.mediaType == MediaType::Video};
         if (video ? !m_info.hasVideo() : packet.mediaType != MediaType::Audio || !m_info.hasAudio())
             return true;
-        if (!m_started && m_info.hasVideo() && !(video && packet.isKeyFrame))
+        if ((!m_started || m_discontinuity) && m_info.hasVideo() && !(video && packet.isKeyFrame))
             return true;
         packet.byteCharge = std::max(packet.size, packet.byteCharge);
         if (m_queue.size() >= m_options.maxQueuePackets || packet.byteCharge > m_options.maxQueueBytes - m_bytes)
@@ -301,9 +308,15 @@ struct StreamRecorder::Impl final : IMediaPacketSink
         }
         m_started = true;
         m_bytes += packet.byteCharge;
-        m_queue.push_back(std::move(packet));
+        m_queue.push_back({std::move(packet), std::exchange(m_discontinuity, false)});
         m_ready.notify_one();
         return true;
+    }
+
+    void onDiscontinuity() noexcept override
+    {
+        std::lock_guard lock{m_mutex};
+        m_discontinuity = true;
     }
 
     void onConfigTransition(const MediaInfo& info, uint64_t epoch) noexcept override
@@ -365,13 +378,15 @@ struct StreamRecorder::Impl final : IMediaPacketSink
         for (;;)
         {
             MediaPacket packet{};
+            bool discontinuity{};
             MediaInfo info{};
             {
                 std::unique_lock lock{m_mutex};
                 m_ready.wait(lock, [this] { return m_finishing || !m_queue.empty(); });
                 if (m_queue.empty() || !m_stats.lastError.ok())
                     break;
-                packet = std::move(m_queue.front());
+                discontinuity = m_queue.front().m_discontinuity;
+                packet = std::move(m_queue.front().m_packet);
                 m_queue.pop_front();
                 m_bytes -= packet.byteCharge;
                 if (!written)
@@ -381,7 +396,7 @@ struct StreamRecorder::Impl final : IMediaPacketSink
                 status = file->begin(info);
             double endSec{};
             if (status.ok())
-                status = file->write(packet, endSec);
+                status = file->write(packet, endSec, discontinuity);
             if (!status.ok())
                 break;
             written = true;
@@ -438,7 +453,13 @@ struct StreamRecorder::Impl final : IMediaPacketSink
     bool m_runtimeRetired{};
     ThreadManager::DedicatedLease m_writer{};
     StreamRecorderStats m_stats{};
-    std::deque<MediaPacket> m_queue{};
+    struct Entry
+    {
+        MediaPacket m_packet{};
+        bool m_discontinuity{};
+    };
+    std::deque<Entry> m_queue{};
+    bool m_discontinuity{};
     std::size_t m_bytes{};
     MediaInfo m_info{};
     uint64_t m_configEpoch{};
@@ -508,19 +529,24 @@ Status StreamRecorder::start(std::shared_ptr<IMediaSource> subscription, const s
         m_impl->m_stats = {};
         m_impl->m_stats.state = RecorderState::Recording;
         m_impl->m_started = false;
+        m_impl->m_discontinuity = false;
         m_impl->m_finishing = false;
         m_impl->m_configured = false;
         m_impl->m_configEpoch = 0;
         m_impl->m_cancelled = false;
     }
-    bool attached{};
+    struct Attachment
+    {
+        IMediaSource& m_source;
+        IMediaPacketSink* m_sink;
+        ~Attachment() { if (m_sink) m_source.detachSinkIf(m_sink); }
+    } rollback{*subscription, m_impl.get()};
     try
     {
         status = subscription->attachSink(m_impl.get(), kInitialEpoch);
         if (status.ok())
         {
             std::lock_guard lock{m_impl->m_mutex};
-            attached = true;
             status = m_impl->m_stats.lastError;
         }
         if (status.ok())
@@ -534,7 +560,10 @@ Status StreamRecorder::start(std::shared_ptr<IMediaSource> subscription, const s
                     impl->writeLoop(std::move(file), std::move(subscription));
                 });
             if (m_impl->m_writer.valid())
+            {
+                rollback.m_sink = nullptr;
                 return Status::Ok();
+            }
             status = Status::Error(ErrorCode::OpenFailed, "Recording worker unavailable");
         }
     }
@@ -543,9 +572,6 @@ Status StreamRecorder::start(std::shared_ptr<IMediaSource> subscription, const s
         status = Status::Error(ErrorCode::OpenFailed, "Cannot start recording");
     }
     m_impl->m_standalone.reset();
-    // A rejected attach may belong to an already attached consumer.
-    if (attached)
-        subscription->detachSink();
     std::lock_guard lock{m_impl->m_mutex};
     m_impl->finishLocked(status);
     m_impl->m_queue.clear();

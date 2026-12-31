@@ -16,6 +16,7 @@
 namespace mymedia::engine
 {
 struct EngineRuntimeStats;
+struct EngineRuntimeInternal;
 enum class MemoryPressureLevel;
 
 struct PlaybackSessionStats
@@ -44,6 +45,7 @@ struct PlaybackSessionStats
     double ringEmptyMs{};
     double clockLagMs{};
     double playbackRate{kDefaultPlaybackRate};
+    uint64_t audioGeneration{};
 };
 
 struct PolledVideoFrame
@@ -62,8 +64,14 @@ struct PolledVideoFrame
 
 class MYMEDIA_ENGINE_API PlaybackSession : public std::enable_shared_from_this<PlaybackSession>
 {
+    class FactoryKey
+    {
+        friend class EngineRuntime;
+        explicit FactoryKey() = default;
+    };
+
 public:
-    explicit PlaybackSession(std::shared_ptr<void> runtime);
+    PlaybackSession(FactoryKey, std::shared_ptr<EngineRuntimeInternal> runtime);
     ~PlaybackSession();
     PlaybackSession(const PlaybackSession&) = delete;
     PlaybackSession& operator=(const PlaybackSession&) = delete;
@@ -100,12 +108,14 @@ public:
     base::Status status() const;
 
 private:
+    friend class SessionVideo;
+    friend class SessionAudio;
     friend class Player;
     friend class EngineRuntime;
     void notifyDeviceLost() noexcept;
     friend struct EngineRuntimeInternal;
     void reclaimMemory(MemoryPressureLevel pressure);
-    void closeImpl(bool detachPlayer) noexcept;
+    void closeImpl(bool detachPlayer, bool requestOnly = false) noexcept;
     void addRuntimeStats(EngineRuntimeStats& result) const;
     bool prepareOpen(uint64_t& observedCloseEpoch);
     base::Status openSource(std::shared_ptr<IMediaSource> source, const std::string* url,

@@ -14,7 +14,6 @@ namespace mymedia::engine
 {
 namespace
 {
-constexpr std::chrono::milliseconds kSystemSampleInterval{500};
 constexpr uint64_t kPercentScale{100U};
 constexpr uint64_t kCriticalVramPercent{95U};
 constexpr uint64_t kModerateVramPercent{80U};
@@ -89,6 +88,12 @@ ResourceMonitor::ResourceMonitor(uint64_t softMemoryBudgetBytes, uint64_t hardMe
 {
 }
 
+SystemResourceSample ResourceMonitor::snapshot() const noexcept
+{
+    std::lock_guard lock{m_snapshotMutex};
+    return m_cached;
+}
+
 SystemResourceSample ResourceMonitor::sampleSystem(std::optional<uint64_t> adapterLuid, bool forceRefresh) noexcept
 {
     std::lock_guard lock{m_sampleMutex};
@@ -122,7 +127,11 @@ SystemResourceSample ResourceMonitor::sampleSystem(std::optional<uint64_t> adapt
 #endif
     sample.memoryPressure = evaluateMemoryPressure(sample.processWorkingSetBytes, sample.vramUsageBytes, sample.vramBudgetBytes);
     m_pressure.store(sample.memoryPressure, std::memory_order_relaxed);
-    m_cached = sample;
+    // Keep readers independent of the duration of DXGI and process queries.
+    {
+        std::lock_guard publish{m_snapshotMutex};
+        m_cached = sample;
+    }
     m_adapterLuid = adapterLuid;
     m_nextSystemSample = now + kSystemSampleInterval;
     return sample;

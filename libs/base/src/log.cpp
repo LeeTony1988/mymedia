@@ -61,7 +61,7 @@ LoggerHolder& loggerHolder()
 
 std::shared_ptr<spdlog::logger> defaultLogger()
 {
-    auto& holder{loggerHolder()};
+    LoggerHolder& holder{loggerHolder()};
     std::lock_guard<std::mutex> lock(holder.m_mutex);
     return holder.m_logger;
 }
@@ -119,7 +119,7 @@ Status initLog(const LogConfig& config)
     logger->set_level(toSpdlogLevel(config.level));
     logger->flush_on(toSpdlogLevel(config.flushOn));
 
-    auto& holder{loggerHolder()};
+    LoggerHolder& holder{loggerHolder()};
     std::lock_guard<std::mutex> lock(holder.m_mutex);
     holder.m_logger = std::move(logger);
     return Status::Ok();

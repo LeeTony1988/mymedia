@@ -38,6 +38,8 @@ public:
     virtual ~IMediaPacketSink() = default;
     virtual bool onPacket(MediaPacket packet) noexcept = 0;
     virtual void onConfigTransition(const MediaInfo& newInfo, uint64_t newConfigEpoch) noexcept = 0;
+    // A new transport segment may reuse the previous codec configuration.
+    virtual void onDiscontinuity() noexcept {}
     virtual void onEndOfStream(StreamEpoch epoch) noexcept = 0;
     virtual void onSourceError(const base::Status& error, StreamEpoch epoch) noexcept = 0;
 };
@@ -50,6 +52,12 @@ public:
     virtual MediaInfo mediaInfo() const = 0;
     virtual base::Status attachSink(IMediaPacketSink* sink, StreamEpoch initialEpoch) = 0;
     virtual void detachSink() noexcept = 0;
+    // Roll back even a partial attachment. Shared sources must check identity.
+    virtual void detachSinkIf(IMediaPacketSink* expected) noexcept
+    {
+        (void)expected;
+        detachSink();
+    }
     virtual base::Status pullBatch(std::size_t maxPackets, StreamEpoch epoch, bool& reachedEof) = 0;
     virtual base::Status requestSeek(double targetSec, SeekMode mode, StreamEpoch newEpoch) = 0;
     virtual base::Status switchProfile(StreamProfile profile, StreamEpoch newEpoch) = 0;

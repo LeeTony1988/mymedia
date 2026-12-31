@@ -1,4 +1,5 @@
 #include <mymedia/engine/source_manager.h>
+#include <mymedia/engine/engine_runtime.h>
 #include <algorithm>
 #include <condition_variable>
 #include <chrono>
@@ -123,26 +124,9 @@ struct Lease
 std::string redactUrlForLog(const std::string& url)
 {
     std::string result{normalizeUrl(url, true)};
-    std::size_t delimiter{result.find_first_of("?#")};
-    while (delimiter != std::string::npos && result[delimiter] != '#')
-    {
-        const std::size_t begin{delimiter + 1};
-        const std::size_t end{result.find_first_of("&;#", begin)};
-        const std::size_t equal{result.find('=', begin)};
-        if (equal < end)
-        {
-            std::string name{result.substr(begin, equal - begin)};
-            lowerAscii(name, 0, name.size());
-            if (name == "token" || name == "sig" || name == "key" || name == "auth"
-                || name == "password" || name == "secret")
-            {
-                result.replace(equal + 1, end - equal - 1, kRedaction);
-                delimiter = result.find_first_of("&;#", equal + 1);
-                continue;
-            }
-        }
-        delimiter = end;
-    }
+    const std::size_t suffix{result.find_first_of("?#")};
+    if (suffix != std::string::npos)
+        result.replace(suffix, std::string::npos, "?***");
     return result;
 }
 
@@ -184,6 +168,7 @@ struct SourceManager::Impl
     std::shared_ptr<IMediaSourceFactory> m_factory;
     LiveHubOptions m_options;
     std::shared_ptr<Registry> m_registry{std::make_shared<Registry>()};
+    std::shared_ptr<EngineRuntime> m_runtime{};
 };
 
 SourceManager::SourceManager(std::shared_ptr<IMediaSourceFactory> factory, LiveHubOptions options)
@@ -329,9 +314,19 @@ Status SourceManager::startLiveRecording(const std::string& url, const std::stri
     Status status{acquireSource(url, source, options)};
     if (!status.ok())
         return status;
-    if (!source->capabilities().isLive)
-        return Status::Error(ErrorCode::NotSupported, "Recording requires a live source");
-    auto recorder{std::make_shared<StreamRecorder>()};
+    const SourceCapabilities capabilities{source->capabilities()};
+    if (!capabilities.isLive || capabilities.deliveryMode != SourceDeliveryMode::PushAsync)
+        return Status::Error(ErrorCode::NotSupported, "Recording requires a live push source");
+    std::shared_ptr<EngineRuntime> runtime{};
+    {
+        std::lock_guard lock{m_impl->m_registry->m_mutex};
+        if (!m_impl->m_runtime)
+            m_impl->m_runtime = std::make_shared<EngineRuntime>();
+        runtime = m_impl->m_runtime;
+    }
+    std::shared_ptr<StreamRecorder> recorder{runtime->createRecorder()};
+    if (!recorder)
+        return Status::Error(ErrorCode::Aborted, "Recording runtime stopped");
     status = recorder->start(std::move(source), outputPath);
     if (!status.ok())
         return status;
@@ -342,6 +337,13 @@ Status SourceManager::startLiveRecording(const std::string& url, const std::stri
     list.push_back(recorder);
     outRecorder = std::move(recorder);
     return Status::Ok();
+}
+
+void SourceManager::bindRuntime(const std::shared_ptr<EngineRuntime>& runtime) noexcept
+{
+    std::lock_guard lock{m_impl->m_registry->m_mutex};
+    if (!m_impl->m_runtime)
+        m_impl->m_runtime = runtime;
 }
 
 SourceManagerStats SourceManager::stats() const

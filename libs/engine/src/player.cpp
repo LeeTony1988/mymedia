@@ -1,7 +1,9 @@
 #include <mymedia/engine/engine_runtime.h>
 #include <mymedia/engine/playback_session.h>
 #include <mymedia/engine/player.h>
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -98,11 +100,12 @@ struct Player::Impl final : IPlayerObserver, std::enable_shared_from_this<Player
                 std::lock_guard lock{m_pumpMutex};
                 if (stopped())
                     return;
-                if (m_pendingSeek && m_pendingSeek->epoch != current)
+                if (m_pendingSeek && m_pendingSeek->epoch < std::max(current, m_minPublishEpoch))
                     m_pendingSeek.reset();
             }
             const StreamEpoch epoch{polled.frame.epoch};
-            if (polled.result != FramePollResult::FrameReady || epoch != current || !m_videoSink)
+            if (polled.result != FramePollResult::FrameReady || epoch != current
+                || epoch < m_minPublishEpoch || !m_videoSink)
                 continue;
             m_videoSink->onVideoFrame(std::move(polled.frame));
             std::optional<PlayerEvent> completed{};
@@ -166,7 +169,16 @@ struct Player::Impl final : IPlayerObserver, std::enable_shared_from_this<Player
         if (!m_videoSink || m_stopping || m_pump.joinable())
             return;
         m_pump = std::thread{[self = shared_from_this(), generation = m_generation] {
-            self->pump(generation);
+            try
+            {
+                self->pump(generation);
+            }
+            catch (...)
+            {
+                std::fputs("Video sink failed, stopping playback\n", stderr);
+                // stop() recognizes the pump thread and disconnects borrowed outputs.
+                self->stop();
+            }
             std::lock_guard guard{self->m_pumpMutex};
             if (self->m_pumpId == std::this_thread::get_id())
                 self->m_pumpId = {};
@@ -186,6 +198,7 @@ struct Player::Impl final : IPlayerObserver, std::enable_shared_from_this<Player
     std::thread m_pump{};
     std::optional<PlayerEvent> m_pendingSeek{};
     StreamEpoch m_deliveredEpoch{kInvalidEpoch};
+    StreamEpoch m_minPublishEpoch{kInvalidEpoch};
     bool m_playing{false};
     bool m_stopping{false};
 };
@@ -218,6 +231,7 @@ base::Status Player::open(const std::string& url, IVideoSink* videoSink, IAudioO
         impl->m_videoSink = videoSink;
         impl->m_observer = std::move(observer);
         impl->m_deliveredEpoch = kInvalidEpoch;
+        impl->m_minPublishEpoch = kInvalidEpoch;
         impl->m_stopping = false;
     }
     const base::Status status{impl->m_session->openForPlayer(url, videoSink != nullptr, audioOutput, impl)};
@@ -276,7 +290,27 @@ base::Status Player::seek(double targetSec, SeekMode mode)
     const std::shared_ptr<Impl> impl{m_impl};
     if (!impl->m_session)
         return base::Status::Error(base::ErrorCode::InternalError, "Playback session unavailable");
-    return impl->m_session->seek(targetSec, mode);
+    uint64_t generation{};
+    {
+        std::lock_guard lock{impl->m_pumpMutex};
+        generation = impl->m_generation;
+    }
+    // Wait for the session without holding either gate. Commit the floor
+    // beside sink delivery, including seeks made recursively by the sink.
+    const base::Status status{impl->m_session->seek(targetSec, mode)};
+    if (status.ok())
+    {
+        const StreamEpoch committed{impl->m_session->stats().streamEpoch};
+        std::lock_guard callbackLock{impl->m_callbacks};
+        std::lock_guard lock{impl->m_pumpMutex};
+        if (generation == impl->m_generation)
+        {
+            impl->m_minPublishEpoch = std::max(impl->m_minPublishEpoch, committed);
+            if (impl->m_pendingSeek && impl->m_pendingSeek->epoch < impl->m_minPublishEpoch)
+                impl->m_pendingSeek.reset();
+        }
+    }
+    return status;
 }
 
 void Player::stop()
