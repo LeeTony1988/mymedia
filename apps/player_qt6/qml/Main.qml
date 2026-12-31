@@ -18,7 +18,20 @@ Window {
     property ConcurrencyConsole consoleInstance: null
     readonly property bool consoleFocused: root.consoleOpen && root.consoleInstance !== null
                                            && root.consoleInstance.containsFocus
-    readonly property bool playbackKeys: !root.consoleFocused && !root.textEditing && !root.popupActive && !files.visible
+    readonly property bool fileDialogActive: files.openPending || files.visible
+    readonly property bool controlsInhibited: root.consoleOpen || root.drawerOpen
+                                             || root.popupActive || root.fileDialogActive
+                                             || bar.interacting
+    readonly property bool canHide: root.fullscreen && root.visible && root.active
+                                    && !root.controlsInhibited
+    readonly property bool hideTimerRunning: hideControls.running
+    readonly property bool cursorHidden: root.canHide && !root.controlsVisible
+                                         && !bar.visible && motion.hovered
+                                         && Qt.platform.pluginName !== Theme.offscreenPlatform
+    readonly property bool pointerOverControls: motion.hovered
+                                                 && motion.point.scenePosition.y >= bar.y
+    readonly property bool playbackKeys: !root.consoleFocused && !root.textEditing && !root.popupActive
+                                         && !root.fileDialogActive
     readonly property bool stageKeys: root.playbackKeys && !titleBar.activeFocus && !bar.activeFocus && !drawer.activeFocus
     property bool contextOpen: false
     property point contextPoint
@@ -29,8 +42,7 @@ Window {
     property bool fontSettingsOpen: false
     property real toolsRight: 0
     property bool controlsVisible: true
-    readonly property bool canHide: (root.controller.playing || root.fullscreen)
-                                    && !root.consoleOpen && !bar.interacting && !root.drawerOpen && !root.popupActive && !files.visible
+    property bool controlsReady: false
     property int normalWidth: Math.max(root.minimumWidth, root.controller.windowWidth)
     property int normalHeight: Math.max(root.minimumHeight, root.controller.windowHeight)
 
@@ -44,6 +56,8 @@ Window {
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinimizeButtonHint
            | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint
     onClosing: {
+        root.controlsReady = false
+        hideControls.stop()
         root.controller.saveWindowSize(root.normalWidth, root.normalHeight)
         root.controller.shutdown()
     }
@@ -55,14 +69,40 @@ Window {
         if (root.visibility === Window.Windowed)
             root.normalHeight = root.height
     }
-    onCanHideChanged: root.revealControls()
-    onFullscreenChanged: root.revealControls()
-    onDrawerOpenChanged: {
+    onVisibilityChanged: {
+        if (root.visibility === Window.Windowed)
+            root.restoreMaximized = false
+        else if (root.visibility === Window.Maximized)
+            root.restoreMaximized = true
+    }
+    Component.onCompleted: {
+        root.controlsReady = true
         root.revealControls()
-        if (root.drawerOpen)
-            drawer.focusDrawer()
-        else
-            stage.forceActiveFocus()
+    }
+    onCanHideChanged: root.revealControls()
+    onFullscreenChanged: {
+        root.revealControls()
+        if (!root.textEditing || root.drawerOpen)
+            root.restorePlayerFocus()
+    }
+    onDrawerOpenChanged: {
+        root.restorePlayerFocus()
+    }
+    onPopupActiveChanged: {
+        if (!root.popupActive)
+            root.restorePlayerFocus()
+    }
+    onFileDialogActiveChanged: {
+        if (!root.fileDialogActive)
+            root.restorePlayerFocus()
+    }
+    onConsoleOpenChanged: {
+        if (root.consoleOpen)
+            return
+        const focus = root.activeFocusItem
+        const consoleOwnsFocus = root.consoleInstance !== null && root.consoleInstance.containsFocus
+        if (focus === null || focus === root.contentItem || consoleOwnsFocus)
+            root.restorePlayerFocus()
     }
 
     function toggleFullscreen(): void {
@@ -78,6 +118,8 @@ Window {
     }
 
     function revealControls(): void {
+        if (!root.controlsReady)
+            return
         root.controlsVisible = true
         if (root.canHide)
             hideControls.restart()
@@ -85,17 +127,47 @@ Window {
             hideControls.stop()
     }
 
+    function expireControls(): void {
+        if (!root.controlsVisible)
+            return
+        if (!root.canHide) {
+            root.revealControls()
+            return
+        }
+        if (bar.activeFocus && !bar.keyboardNavigating)
+            stage.forceActiveFocus(Qt.OtherFocusReason)
+        if (root.canHide)
+            root.controlsVisible = false
+        else
+            root.revealControls()
+    }
+
+    function restorePlayerFocus(): void {
+        if (!root.controlsReady)
+            return
+        if (root.popupActive || root.fileDialogActive || root.consoleFocused)
+            return
+        if (root.drawerOpen) {
+            drawer.focusDrawer()
+            return
+        }
+        stage.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
+    function restoreFocusAfterConsoleUnload(): void {
+        if (root.consoleOpen || consoleLoader.item !== null)
+            return
+        const focus = root.activeFocusItem
+        if (focus === null || focus === root.contentItem)
+            root.restorePlayerFocus()
+    }
+
     Timer {
         id: hideControls
+        objectName: "hideControlsTimer"
+        repeat: false
         interval: Theme.hideControlsDelayMs
-        onTriggered: {
-            if (root.canHide)
-                root.controlsVisible = false
-        }
-    }
-    onPopupActiveChanged: {
-        if (!root.popupActive && !files.visible)
-            stage.forceActiveFocus()
+        onTriggered: root.expireControls()
     }
 
     Binding {
@@ -104,77 +176,151 @@ Window {
         value: root.controller.fontFamily
     }
 
-    TitleBar {
-        id: titleBar
-        objectName: "titleBar"
-        anchors.top: parent.top
-        anchors.left: parent.left
-        anchors.right: parent.right
-        mediaTitle: root.controller.playing || root.controller.paused ? root.controller.title : ""
-        focusPane: root.controller.focusPane
-        layoutCount: root.controller.layoutCount
-        toolsOpen: root.toolsOpen
-        onPointerMoved: root.revealControls()
-        onOpenRequested: files.choose(LocalFileDialog.FromPane)
-        onToolsRequested: function(rightEdge: real): void {
-            root.toolsRight = rightEdge
-            root.toolsOpen = !root.toolsOpen
-        }
-    }
-    MultiPaneStage {
-        id: stage
-        objectName: "multiPaneStage"
-        anchors.top: root.fullscreen ? parent.top : titleBar.bottom
-        anchors.bottom: parent.bottom
-        anchors.left: parent.left
-        anchors.right: parent.right
-        controller: root.controller
-        drawerOpen: root.drawerOpen
-        focus: true
-        activeFocusOnTab: true
-        Keys.onPressed: function(event: KeyEvent): void {
-            if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)
+    Item {
+        id: activitySurface
+        objectName: "controlsActivitySurface"
+        anchors.fill: parent
+        property point lastScenePosition
+        property bool positionKnown: false
+
+        function observeMotion(): void {
+            if (!motion.hovered) {
+                activitySurface.positionKnown = false
+                return
+            }
+            const scenePosition = motion.point.scenePosition
+            const moved = !activitySurface.positionKnown
+                          || scenePosition.x !== activitySurface.lastScenePosition.x
+                          || scenePosition.y !== activitySurface.lastScenePosition.y
+            if (!moved)
+                return
+            activitySurface.lastScenePosition = scenePosition
+            activitySurface.positionKnown = true
+            if (root.fullscreen && root.active && !windowPress.active
+                    && motion.point.pressedButtons === Qt.NoButton)
                 root.revealControls()
-            event.accepted = false
         }
-        onOpenRequested: files.choose(LocalFileDialog.FromPane)
-        onFilesDropped: function(index: int, drop: DragEvent): void {
-            if (files.openFromPane(index, drop.urls))
-                drop.acceptProposedAction()
+
+        HoverHandler {
+            id: motion
+            blocking: false
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onPointChanged: activitySurface.observeMotion()
+            onHoveredChanged: activitySurface.observeMotion()
         }
-        onFullscreenRequested: root.toggleFullscreen()
-        onPointerMoved: root.revealControls()
-        onStageTapped: root.drawerOpen = false
-        onContextMenuRequested: function(x: real, y: real): void {
-            root.contextPoint = stage.mapToItem(root.contentItem, x, y)
-            root.contextOpen = true
+
+        TitleBar {
+            id: titleBar
+            objectName: "titleBar"
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            mediaTitle: root.controller.playing || root.controller.paused ? root.controller.title : ""
+            focusPane: root.controller.focusPane
+            layoutCount: root.controller.layoutCount
+            toolsOpen: root.toolsOpen
+            onOpenRequested: files.choose(LocalFileDialog.FromPane)
+            onToolsRequested: function(rightEdge: real): void {
+                root.toolsRight = rightEdge
+                root.toolsOpen = !root.toolsOpen
+            }
         }
-    }
-    ControlBar {
-        id: bar
-        objectName: "controlBar"
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        controller: root.controller
-        fullscreen: root.fullscreen
-        controlsVisible: root.controlsVisible
-        drawerOpen: root.drawerOpen
-        onOpenRequested: files.choose(LocalFileDialog.FromPane)
-        onPlaylistRequested: root.drawerOpen = !root.drawerOpen
-        onFullscreenRequested: root.toggleFullscreen()
-    }
-    PlaylistDrawer {
-        id: drawer
-        anchors.top: stage.top
-        anchors.bottom: bar.top
-        anchors.margins: Theme.space3
-        anchors.right: parent.right
-        controller: root.controller
-        drawerOpen: root.drawerOpen
-        onCloseRequested: root.drawerOpen = false
-        onAddFilesRequested: files.choose(LocalFileDialog.Playlist)
-        onAddPathRequested: function(path: string): void { files.addPaths([path]) }
+        MouseArea {
+            id: stageCursor
+            objectName: "stageCursor"
+            anchors.fill: stage
+            acceptedButtons: Qt.NoButton
+            hoverEnabled: false
+            cursorShape: root.cursorHidden ? Qt.BlankCursor : Qt.ArrowCursor
+            onWheel: function(wheel: WheelEvent): void {
+                wheel.accepted = false
+            }
+        }
+        MultiPaneStage {
+            id: stage
+            objectName: "multiPaneStage"
+            anchors.top: root.fullscreen ? parent.top : titleBar.bottom
+            anchors.bottom: parent.bottom
+            anchors.left: parent.left
+            anchors.right: parent.right
+            controller: root.controller
+            drawerOpen: root.drawerOpen
+            controlsInset: !root.fullscreen || bar.visible ? bar.height : Theme.noControlInset
+            focus: true
+            activeFocusOnTab: true
+            Keys.onPressed: function(event: KeyEvent): void {
+                event.accepted = false
+                if (event.key !== Qt.Key_Tab && event.key !== Qt.Key_Backtab)
+                    return
+                if (root.popupActive || root.fileDialogActive || root.drawerOpen
+                        || root.consoleFocused || root.textEditing)
+                    return
+                const wasHidden = !root.controlsVisible
+                root.revealControls()
+                if (wasHidden) {
+                    const backwards = event.key === Qt.Key_Backtab
+                                      || (event.modifiers & Qt.ShiftModifier) !== 0
+                    bar.focusBoundary(backwards)
+                    event.accepted = true
+                }
+            }
+            onOpenRequested: files.choose(LocalFileDialog.FromPane)
+            onFilesDropped: function(index: int, drop: DragEvent): void {
+                if (files.openFromPane(index, drop.urls))
+                    drop.acceptProposedAction()
+            }
+            onFullscreenRequested: root.toggleFullscreen()
+            onPointerMoved: root.revealControls()
+            onStageTapped: {
+                root.drawerOpen = false
+                root.revealControls()
+            }
+            onContextMenuRequested: function(x: real, y: real): void {
+                root.contextPoint = stage.mapToItem(root.contentItem, x, y)
+                root.contextOpen = true
+            }
+        }
+        ControlBar {
+            id: bar
+            objectName: "controlBar"
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            controller: root.controller
+            fullscreen: root.fullscreen
+            controlsVisible: root.controlsVisible
+            drawerOpen: root.drawerOpen
+            pointerInside: root.pointerOverControls
+            onOpenRequested: files.choose(LocalFileDialog.FromPane)
+            onPlaylistRequested: root.drawerOpen = !root.drawerOpen
+            onFullscreenRequested: root.toggleFullscreen()
+            onPointerInteraction: {
+                if (!root.popupActive && !root.fileDialogActive
+                        && (bar.activeFocus || titleBar.activeFocus))
+                    stage.forceActiveFocus(Qt.MouseFocusReason)
+            }
+        }
+        PlaylistDrawer {
+            id: drawer
+            objectName: "playlistDrawer"
+            anchors.top: stage.top
+            anchors.bottom: bar.top
+            anchors.margins: Theme.space3
+            anchors.right: parent.right
+            controller: root.controller
+            drawerOpen: root.drawerOpen
+            onCloseRequested: root.drawerOpen = false
+            onAddFilesRequested: files.choose(LocalFileDialog.Playlist)
+            onAddPathRequested: function(path: string): void { files.addPaths([path]) }
+        }
+        Item {
+            anchors.fill: parent
+            PointHandler {
+                id: windowPress
+                target: null
+                acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+            }
+        }
     }
     ResizeHandles { anchors.fill: parent }
 
@@ -251,6 +397,7 @@ Window {
         asynchronous: true
         sourceComponent: OpenStreamDialog {
             id: streamDialog
+            objectName: "openStreamDialog"
             parent: root.contentItem
             anchors.centerIn: parent
             controller: root.controller
@@ -259,9 +406,18 @@ Window {
         }
     }
     Loader {
+        id: consoleLoader
         parent: root.contentItem
         active: root.consoleOpen
         asynchronous: true
+        onItemChanged: {
+            if (consoleLoader.item !== null || root.consoleOpen)
+                return
+            const focus = root.activeFocusItem
+            if (focus === null || focus === root.contentItem)
+                root.restorePlayerFocus()
+            Qt.callLater(root.restoreFocusAfterConsoleUnload)
+        }
         sourceComponent: ConcurrencyConsole {
             id: consolePanel
             parent: root.contentItem
@@ -284,24 +440,16 @@ Window {
     LocalFileDialog {
         id: files
         controller: root.controller
-        onVisibleChanged: {
-            if (!files.visible) {
-                if (root.drawerOpen)
-                    drawer.focusDrawer()
-                else
-                    stage.forceActiveFocus()
-            }
-        }
     }
 
     Shortcut {
         sequence: "Ctrl+U"
-        enabled: !root.popupActive && !files.visible
+        enabled: !root.popupActive && !root.fileDialogActive
         onActivated: root.streamOpen = true
     }
     Shortcut {
         sequence: "Ctrl+Shift+M"
-        enabled: !root.popupActive && !files.visible
+        enabled: !root.popupActive && !root.fileDialogActive
         autoRepeat: false
         onActivated: root.consoleOpen = !root.consoleOpen
     }
@@ -313,18 +461,21 @@ Window {
             required property int modelData
             sequence: "Alt+" + (layoutKey.index + 1)
             enabled: root.playbackKeys
-            onActivated: root.controller.layoutCount = layoutKey.modelData
+            onActivated: {
+                root.controller.layoutCount = layoutKey.modelData
+                root.revealControls()
+            }
         }
     }
     Shortcut {
         sequence: "Ctrl+O"
-        enabled: !root.popupActive && !files.visible
+        enabled: !root.popupActive && !root.fileDialogActive
         onActivated: files.choose(LocalFileDialog.FromPane)
     }
     Shortcut {
         sequence: "Esc"
         // Modal popups handle Escape via their own close policy.
-        enabled: !root.popupActive && !files.visible
+        enabled: !root.popupActive && !root.fileDialogActive
                  && (root.drawerOpen || root.consoleOpen || root.controller.zoomedPane >= 0 || root.fullscreen)
         autoRepeat: false
         onActivated: {
@@ -334,8 +485,10 @@ Window {
                 root.drawerOpen = false
             else if (root.consoleOpen)
                 root.consoleOpen = false
-            else if (root.controller.zoomedPane >= 0)
+            else if (root.controller.zoomedPane >= 0) {
                 root.controller.toggleZoomPane(root.controller.zoomedPane)
+                root.revealControls()
+            }
             else if (root.fullscreen)
                 root.toggleFullscreen()
         }
@@ -344,33 +497,51 @@ Window {
         sequence: "Space"
         enabled: root.stageKeys
         autoRepeat: false
-        onActivated: root.controller.togglePlayPause()
+        onActivated: {
+            root.controller.togglePlayPause()
+            root.revealControls()
+        }
     }
     Shortcut {
         sequence: "Left"
         enabled: root.stageKeys
-        onActivated: root.controller.seekRelative(-Theme.seekStepSec)
+        onActivated: {
+            root.controller.seekRelative(-Theme.seekStepSec)
+            root.revealControls()
+        }
     }
     Shortcut {
         sequence: "Right"
         enabled: root.stageKeys
-        onActivated: root.controller.seekRelative(Theme.seekStepSec)
+        onActivated: {
+            root.controller.seekRelative(Theme.seekStepSec)
+            root.revealControls()
+        }
     }
     Shortcut {
         sequence: "Up"
         enabled: root.stageKeys
-        onActivated: root.controller.adjustVolume(Theme.volumeStep)
+        onActivated: {
+            root.controller.adjustVolume(Theme.volumeStep)
+            root.revealControls()
+        }
     }
     Shortcut {
         sequence: "Down"
         enabled: root.stageKeys
-        onActivated: root.controller.adjustVolume(-Theme.volumeStep)
+        onActivated: {
+            root.controller.adjustVolume(-Theme.volumeStep)
+            root.revealControls()
+        }
     }
     Shortcut {
         sequence: "M"
         enabled: root.playbackKeys
         autoRepeat: false
-        onActivated: root.controller.toggleMute()
+        onActivated: {
+            root.controller.toggleMute()
+            root.revealControls()
+        }
     }
     Shortcut {
         sequence: "F"
@@ -382,12 +553,18 @@ Window {
         sequence: "R"
         enabled: root.playbackKeys
         autoRepeat: false
-        onActivated: root.controller.replay()
+        onActivated: {
+            root.controller.replay()
+            root.revealControls()
+        }
     }
     Shortcut {
         sequence: "O"
         enabled: root.playbackKeys
         autoRepeat: false
-        onActivated: root.controller.osdVisible = !root.controller.osdVisible
+        onActivated: {
+            root.controller.osdVisible = !root.controller.osdVisible
+            root.revealControls()
+        }
     }
 }
