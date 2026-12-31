@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    使用 CTest 导出的依赖环境运行 mymedia_tests（默认启用 Windows 真实桌面 + D3D11 RHI）或 UI 套件。
+    使用 CTest 导出的依赖环境运行 mymedia_tests（默认启用 Windows 真实桌面 + D3D11 RHI），或 D3D11Suite / UiSuite 门禁套件。
 .DESCRIPTION
     自动从 CTest 的 --show-only=json-v1 读取 ENVIRONMENT_MODIFICATION 与 ENVIRONMENT，
     避免直接执行 mymedia_tests.exe 时因缺少 Qt 插件/DLL 路径而触发 0xC0000602 或找不到共享库。
@@ -17,6 +17,7 @@ param(
     [string]$Backend = "d3d11",
     [switch]$D3D11Debug,
     [switch]$UiSuite,
+    [switch]$D3D11Suite,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
 )
@@ -47,11 +48,16 @@ if ([string]::IsNullOrWhiteSpace($BuildDir) -or -not (Test-Path (Join-Path $Buil
     exit 1
 }
 
-if ($UiSuite) {
+if ($D3D11Suite -or $UiSuite) {
+    if (($D3D11Suite -and $UiSuite) -or $PSBoundParameters.ContainsKey("Filter") -or
+        $PSBoundParameters.ContainsKey("Platform") -or $PSBoundParameters.ContainsKey("Backend")) {
+        throw "Choose either -UiSuite or -D3D11Suite and omit -Filter, -Platform and -Backend."
+    }
     if ($D3D11Debug) {
         $env:MYMEDIA_D3D11_DEBUG = "1"
     }
-    & ctest --test-dir $BuildDir -C $Config -L ui --output-on-failure @ExtraArgs
+    $label = if ($D3D11Suite) { "d3d11" } else { "ui" }
+    & ctest --test-dir $BuildDir -C $Config -L $label --output-on-failure --no-tests=error @ExtraArgs
     exit $LASTEXITCODE
 }
 

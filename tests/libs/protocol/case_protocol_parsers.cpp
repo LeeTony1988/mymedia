@@ -110,6 +110,7 @@ TEST(ProtocolParsersTest, PublicHeadersContainZeroThirdPartyLeakage)
 {
 #ifdef MYMEDIA_TEST_SOURCE_ROOT
     const std::filesystem::path root{MYMEDIA_TEST_SOURCE_ROOT};
+    EXPECT_FALSE(std::filesystem::exists(root / "libs/engine/include/mymedia/engine/d3d11_diagnostics.h"));
     constexpr const char* kForbidden[]{"boost/", "winsock", "windows.h", "libav", "d3d11", "dxgi", "sdl"};
     for (const std::string module : {"base", "engine", "protocol"})
     {

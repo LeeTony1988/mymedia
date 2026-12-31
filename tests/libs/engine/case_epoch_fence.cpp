@@ -681,6 +681,106 @@ TEST_F(EpochFenceTest, LocalFileStaysPlayingWhileHiddenAndResumesFiveConsecutive
     EXPECT_GT(session->stats().decodedVideoFrames, parked.decodedVideoFrames);
 }
 
+class OpenRaceObserver final : public mymedia::engine::IPlayerObserver
+{
+public:
+    void onEvent(const mymedia::engine::PlayerEvent& event) noexcept override
+    {
+        if (event.type != mymedia::engine::PlayerEventType::StateChanged)
+            return;
+        if (event.state == PlayerState::Stopped)
+            m_stopped = true;
+        if (event.state == PlayerState::Opened || event.state == PlayerState::Playing)
+        {
+            if (m_stopped || m_closed)
+                m_inverted = true;
+            if (event.state == PlayerState::Opened && !m_opened.exchange(true))
+                m_openEvent.set_value();
+        }
+    }
+
+    std::promise<void> m_openEvent{};
+    std::atomic<bool> m_opened{};
+    std::atomic<bool> m_stopped{};
+    std::atomic<bool> m_closed{};
+    std::atomic<bool> m_inverted{};
+};
+
+TEST_F(EpochFenceTest, ConcurrentCloseBetweenPrepareOpenAndCallNeverReopensClosedSession)
+{
+    constexpr int kRoundsPerPair{16};
+    constexpr int kEarlyRounds{kRoundsPerPair / 2};
+    EngineRuntime runtime{};
+    std::size_t rounds{};
+    std::size_t stopped{};
+    std::size_t aborted{};
+    for (const bool asyncOpen : {false, true})
+    for (const bool asyncClose : {false, true})
+    for (int round{}; round < kRoundsPerPair; ++round)
+    {
+        SCOPED_TRACE(++rounds);
+        const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+        ASSERT_TRUE(session);
+        auto observer{std::make_shared<OpenRaceObserver>()};
+        std::future<void> ready{observer->m_openEvent.get_future()};
+        auto open{std::make_shared<std::packaged_task<mymedia::base::Status()>>([session, observer] {
+            const mymedia::base::Status status{session->open(m_seekClip, nullptr, observer)};
+            if (status.ok())
+                session->start();
+            return status;
+        })};
+        std::future<mymedia::base::Status> result{open->get_future()};
+        std::future<void> caller{};
+        if (asyncOpen)
+            ASSERT_TRUE(runtime.submitAsyncOpen(std::make_shared<std::atomic<bool>>(false), [open] { (*open)(); }));
+        else
+            caller = std::async(std::launch::async, [open] { (*open)(); });
+        if (round < kEarlyRounds)
+        {
+            // A task-entry signal alone permits close before open is even called.
+            // Observe admission while the decoders and observer are still being set up.
+            const Clock::time_point deadline{Clock::now() + kOpenTimeoutBudget};
+            while (session->stats().streamEpoch == kInvalidEpoch && Clock::now() < deadline)
+                std::this_thread::yield();
+            ASSERT_EQ(session->stats().streamEpoch, kInitialEpoch);
+        }
+        else
+            ASSERT_EQ(ready.wait_for(kOpenTimeoutBudget), std::future_status::ready);
+        const Clock::time_point begin{Clock::now()};
+        if (asyncClose)
+        {
+            session->closeAsync();
+            ASSERT_TRUE(runtime.drainRetiredVideoBuffers(kCloseTimeoutBudget));
+        }
+        else
+            session->close();
+        observer->m_closed = true;
+        ASSERT_EQ(result.wait_for(kCloseTimeoutBudget), std::future_status::ready);
+        const mymedia::base::Status status{result.get()};
+        EXPECT_TRUE(status.ok() || status.code == mymedia::base::ErrorCode::Aborted) << status.message;
+        aborted += !status.ok();
+        stopped += observer->m_stopped.load();
+        EXPECT_LT(Clock::now() - begin, kCloseTimeoutBudget);
+        EXPECT_FALSE(observer->m_inverted);
+        const PlayerState state{session->state()};
+        EXPECT_TRUE(state == PlayerState::Idle || state == PlayerState::Stopped) << static_cast<int>(state);
+        if (round >= kEarlyRounds && !asyncClose)
+            EXPECT_TRUE(observer->m_stopped);
+        EXPECT_EQ(runtime.activeSessionCount(), 0U);
+        EXPECT_EQ(runtime.outstandingLeases(), 0U);
+    }
+    EXPECT_GT(stopped, 0U);
+    EXPECT_GT(aborted, 0U);
+    const Clock::time_point begin{Clock::now()};
+    runtime.shutdown();
+    EXPECT_LT(Clock::now() - begin, kCloseTimeoutBudget);
+    EXPECT_EQ(runtime.stats().activeThreads, 0U);
+    EXPECT_EQ(runtime.outstandingLeases(), 0U);
+    std::cout << "[EpochFence] rounds=" << rounds << " aborted=" << aborted << " stoppedCallbacks=" << stopped
+              << " shutdownMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count()
+              << std::endl;
+}
+
 class CloseObserver final : public mymedia::engine::IPlayerObserver
 {
 public:

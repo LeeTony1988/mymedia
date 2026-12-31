@@ -208,6 +208,17 @@ set_tests_properties(mymedia_tests PROPERTIES
     TIMEOUT 360
 )
 
+if(WIN32 AND MYMEDIA_BUILD_QT6_PLAYER)
+    add_test(NAME mymedia_qt6_d3d11_zero_copy
+        COMMAND mymedia_tests --gtest_filter=D3D11ZeroCopyTest.*)
+    set_tests_properties(mymedia_qt6_d3d11_zero_copy PROPERTIES
+        LABELS "d3d11"
+        RUN_SERIAL TRUE
+        TIMEOUT 240
+        ENVIRONMENT "QT_QPA_PLATFORM=windows;QSG_RHI_BACKEND=d3d11;QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${_qt6_qml_import_path};SDL_AUDIODRIVER=dummy"
+        ENVIRONMENT_MODIFICATION "${_test_env_mods}")
+endif()
+
 option(MYMEDIA_BUILD_QT6_UI_VISUAL_TESTS "Build the real Qt Quick visual UI interaction and stall tests" ON)
 if(MYMEDIA_BUILD_QT6_PLAYER AND MYMEDIA_BUILD_QT6_UI_VISUAL_TESTS AND WIN32)
     add_executable(mymedia_qt6_ui_visual_tests apps/player_qt6/case_ui_visual_interaction.cpp)

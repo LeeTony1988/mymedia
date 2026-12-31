@@ -1,5 +1,7 @@
 #include "host_d3d11.h"
 #include "multi_pane_controller.h"
+#include "pane_object.h"
+#include "player_keys.h"
 #include "integration/stage_b_media.h"
 #include "video_item.h"
 #include <mymedia/engine/engine_runtime.h>
@@ -18,20 +20,23 @@
 #include <QQuickGraphicsDevice>
 #include <QQuickItemGrabResult>
 #include <QQuickWindow>
+#include <QScopeGuard>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
 #include <d3d11_1.h>
 #include "d3d11_adapter.h"
-#include <mymedia/engine/d3d11_diagnostics.h>
+#include "d3d11_diagnostics.h"
 #include <wrl/client.h>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <thread>
 #endif
 
@@ -57,6 +62,13 @@ TEST(D3D11ZeroCopyTest, SurfacePoolSizeFormulaMatchesDesignContract)
     EXPECT_EQ(kMaxHwSurfacePoolSize, kExpectedCap);
     EXPECT_EQ(computeHwSurfacePoolSize(kExpectedCap), kExpectedCap);
     EXPECT_EQ(computeHwSurfacePoolSize(std::numeric_limits<uint32_t>::max()), kExpectedCap);
+    constexpr uint32_t kExpectedMinimumDpb{8U};
+    constexpr uint32_t kExpectedDpbMargin{4U};
+    constexpr uint32_t kExpectedSharedSlots{12U};
+    EXPECT_EQ(kMinDecodeDpbPoolSize, kExpectedMinimumDpb);
+    EXPECT_EQ(kDecodeDpbSafetyMargin, kExpectedDpbMargin);
+    EXPECT_EQ(kSharedOutputPoolSize, kExpectedSharedSlots);
+    EXPECT_EQ(computeCopyOutDpbPoolSize(kDpbRefFrames), kDpbRefFrames + kExpectedDpbMargin);
     std::cout << "[D3D11] pool=" << computeHwSurfacePoolSize() << " cap=" << kMaxHwSurfacePoolSize << std::endl;
 }
 
@@ -176,6 +188,8 @@ HwDecodeTelemetry telemetry(const Session& session)
     std::cout << " state=" << static_cast<int>(hw.state) << " path=" << static_cast<int>(hw.activeOutputPath)
               << " pool=" << hw.configuredPoolSize << " hw=" << hw.hwFramesDecoded << " sw=" << hw.swFramesDecoded
               << " zeroCopy=" << hw.zeroCopyFrames << " cpuReadback=" << hw.cpuReadbackFrames
+              << " shared=" << hw.sharedOutputPoolSize << " exhausted=" << hw.sharedPoolExhaustedDrops
+              << " fallback=" << hw.hwFallbackCount << " debugIssues=" << hw.debugLayerIssues
               << " leases=" << hw.outstandingLeases << " reason=" << hw.fallbackReason << std::endl;
     EXPECT_TRUE(session->status().ok()) << session->status().message;
     EXPECT_EQ(hw.cpuReadbackFrames, 0U);
@@ -187,7 +201,10 @@ void checkNv12(const Session& session)
 {
     const HwDecodeTelemetry hw{telemetry(session)};
     EXPECT_EQ(hw.state, HwDecodeState::HwActive);
-    EXPECT_GE(hw.configuredPoolSize, kExpectedPoolSize);
+    EXPECT_GE(hw.configuredPoolSize, kMinDecodeDpbPoolSize);
+    EXPECT_LE(hw.configuredPoolSize, kMaxHwSurfacePoolSize);
+    EXPECT_LT(hw.configuredPoolSize, kExpectedPoolSize);
+    EXPECT_EQ(hw.sharedOutputPoolSize, kSharedOutputPoolSize);
     EXPECT_GT(hw.zeroCopyFrames, 0U);
     EXPECT_EQ(hw.activeOutputPath, HwOutputPath::ZeroCopyNv12);
 }
@@ -257,6 +274,57 @@ TEST(D3D11ZeroCopyTest, IndependentDeviceSharesSingleSliceWithoutCpuReadback)
     checkClosed(runtime);
 }
 
+TEST(D3D11ZeroCopyTest, SharedPoolTransientExhaustionDropsWithoutSoftwareFallback)
+{
+    HostD3D11Device host{};
+    EngineRuntime runtime{hostConfig()};
+    ASSERT_NO_FATAL_FAILURE(initializeHost(host, runtime));
+    Session session{};
+    ASSERT_NO_FATAL_FAILURE(start(session, runtime, stage_b::samplePath()));
+    std::array<std::shared_ptr<const void>, kSharedOutputPoolSize> leases{};
+    std::set<uint64_t> surfaces{};
+    const double origin{stage_b::nowSec()};
+    const stage_b::Clock::time_point deadline{stage_b::Clock::now() + std::chrono::milliseconds{kWarmupMs}};
+    for (std::size_t index{}; index < leases.size(); ++index)
+    {
+        // Advance by one PTS per pull so decode cannot run to EOF while the last
+        // few leased frames are waiting for presentation in the playback ring.
+        const double due{origin + static_cast<double>(index) / stage_b::kFps};
+        PolledVideoFrame frame{};
+        do
+        {
+            frame = session->pollDueFrame(due);
+            if (frame.result != FramePollResult::NoChange)
+                break;
+            std::this_thread::yield();
+        } while (stage_b::Clock::now() < deadline);
+        ASSERT_TRUE(frame.hasGpuFrame()) << index << " " << session->status().message;
+        ASSERT_TRUE(surfaces.insert(frame.gpuFrame.surfaceId).second);
+        leases[index] = frame.gpuFrame.frameLease;
+    }
+    ASSERT_EQ(runtime.outstandingLeases(), kSharedOutputPoolSize);
+    constexpr uint64_t kAdditionalDrops{3U};
+    const uint64_t initialDrops{session->hwDecodeTelemetry().sharedPoolExhaustedDrops};
+    while (session->hwDecodeTelemetry().sharedPoolExhaustedDrops < initialDrops + kAdditionalDrops
+           && !session->isFinished() && stage_b::Clock::now() < deadline)
+        std::this_thread::yield();
+    const HwDecodeTelemetry busy{telemetry(session)};
+    EXPECT_EQ(busy.state, HwDecodeState::HwActive);
+    EXPECT_EQ(busy.hwFallbackCount, 0U);
+    EXPECT_GE(busy.sharedPoolExhaustedDrops, initialDrops + kAdditionalDrops);
+    EXPECT_EQ(busy.sharedMutexTimeouts, 0U);
+    leases = {};
+    for (quint64 index{}; index < kMinimumFrames; ++index)
+        ASSERT_TRUE(nextFrame(session).hasGpuFrame()) << session->status().message;
+    const HwDecodeTelemetry resumed{telemetry(session)};
+    EXPECT_EQ(resumed.state, HwDecodeState::HwActive);
+    EXPECT_GE(resumed.zeroCopyFrames, busy.zeroCopyFrames + kMinimumFrames);
+    EXPECT_EQ(resumed.hwFallbackCount, 0U);
+    EXPECT_EQ(resumed.deviceRemovedErrors, 0U);
+    session->close();
+    checkClosed(runtime);
+}
+
 TEST(D3D11ZeroCopyTest, H264FlushAndSeekPreserveLeasedSharedSurface)
 {
     HostD3D11Device host{};
@@ -267,6 +335,8 @@ TEST(D3D11ZeroCopyTest, H264FlushAndSeekPreserveLeasedSharedSurface)
     // The original surface must stay pinned across decoder flushes.
     PolledVideoFrame first{nextFrame(session)};
     ASSERT_TRUE(first.hasGpuFrame());
+    checkNv12(session);
+    const uint32_t originalDpb{session->hwDecodeTelemetry().configuredPoolSize};
     ASSERT_TRUE(session->pause().ok());
     constexpr double kSeekTargets[]{2.0, 5.0, 1.0};
     for (double target : kSeekTargets)
@@ -280,6 +350,8 @@ TEST(D3D11ZeroCopyTest, H264FlushAndSeekPreserveLeasedSharedSurface)
         EXPECT_NE(landing.gpuFrame.sharedHandle, first.gpuFrame.sharedHandle);
         EXPECT_EQ(landing.gpuFrame.adapterLuid, first.gpuFrame.adapterLuid);
         EXPECT_EQ(landing.gpuFrame.arraySize, first.gpuFrame.arraySize);
+        checkNv12(session);
+        EXPECT_EQ(session->hwDecodeTelemetry().configuredPoolSize, originalDpb);
     }
     first = {};
     session->close();
@@ -412,6 +484,53 @@ TEST(D3D11ZeroCopyTest, P010DisabledFallsBackCleanlyToSoftwareWithoutDualTrackCo
     }
 }
 
+TEST(D3D11ZeroCopyTest, GetFormatFallbackPreservesCodecDeviceOwnershipAcrossCloseAndReopen)
+{
+    constexpr int kOpenCycles{2};
+    constexpr double kSeekSec{1.0};
+    QTemporaryDir directory{};
+    ASSERT_TRUE(directory.isValid());
+    const QString path{directory.filePath(QStringLiteral("main10-reopen.mp4"))};
+    ASSERT_NO_FATAL_FAILURE(generateClip(path, true));
+    HostD3D11Device host{};
+    EngineRuntime runtime{hostConfig(false)};
+    ASSERT_NO_FATAL_FAILURE(initializeHost(host, runtime));
+    const Session session{runtime.createSession()};
+    ASSERT_TRUE(session);
+    for (int cycle{}; cycle < kOpenCycles; ++cycle)
+    {
+        SCOPED_TRACE(cycle);
+        ASSERT_TRUE(session->open(path.toStdString()).ok());
+        ASSERT_TRUE(session->stats().hardwareDecode);
+        ASSERT_TRUE(session->start().ok());
+        for (const bool seek : {false, true})
+        {
+            if (seek)
+                ASSERT_TRUE(session->seek(kSeekSec, SeekMode::Accurate).ok());
+            const StreamEpoch epoch{session->stats().streamEpoch};
+            for (quint64 index{}; index < kMinimumFrames; ++index)
+            {
+                const PolledVideoFrame frame{nextFrame(session)};
+                ASSERT_EQ(frame.result, FramePollResult::FrameReady) << session->status().message;
+                EXPECT_EQ(frame.frame.epoch, epoch);
+                EXPECT_FALSE(frame.hasGpuFrame());
+                EXPECT_TRUE(frame.frame.valid());
+                EXPECT_NE(frame.frame.data.front(), nullptr);
+            }
+            const HwDecodeTelemetry hw{telemetry(session)};
+            EXPECT_EQ(hw.state, HwDecodeState::SwFallbackActive);
+            EXPECT_EQ(hw.activeOutputPath, HwOutputPath::Software);
+            EXPECT_GT(hw.hwFallbackCount, 0U);
+            EXPECT_EQ(hw.zeroCopyFrames, 0U);
+            EXPECT_GE(hw.swFramesDecoded, kMinimumFrames);
+            EXPECT_EQ(runtime.stats().activeHwSessions, 0U);
+            EXPECT_EQ(runtime.outstandingLeases(), 0U);
+        }
+        session->close();
+        checkClosed(runtime);
+    }
+}
+
 bool hasDesktopD3D11()
 {
     // Leave offscreen application initialization to the shared Qt test helper.
@@ -449,11 +568,391 @@ void waitForSwaps(QQuickWindow& window)
     EXPECT_GE(swaps, kRequiredSwaps);
 }
 
+constexpr int kPrimaryPane{};
+constexpr int kForceSw{2};
+
+class ObservedVideoItem final : public VideoItem
+{
+public:
+    using VideoItem::VideoItem;
+    void onVideoFrame(VideoFrame frame) override
+    {
+        if (frame.gpuFrame.valid())
+        {
+            m_surfaces.insert(frame.gpuFrame.surfaceId);
+            if (m_inspect)
+                m_inspect(frame.gpuFrame);
+        }
+        VideoItem::onVideoFrame(std::move(frame));
+    }
+
+    std::set<uint64_t> m_surfaces{};
+    std::function<void(const GpuVideoFrame&)> m_inspect{};
+};
+
+std::string routeDetails(MultiPaneController& controller, int index, VideoItem& item)
+{
+    const PlaybackSessionStats stats{controller.paneSessionStats(index).value_or(PlaybackSessionStats{})};
+    const HwDecodeTelemetry hw{controller.paneHardwareTelemetry(index).value_or(HwDecodeTelemetry{})};
+    return QStringLiteral("state=%1 error=%2 rendered=%3 gpuActive=%4 decoded=%5 presented=%6 zeroCopy=%7 reason=%8 visible=%9 hw=%10 packets=%11 epoch=%12")
+        .arg(controller.pane(index)->stateName(), controller.pane(index)->errorMessage())
+        .arg(item.renderedFrames()).arg(item.gpuZeroCopyActive()).arg(stats.decodedVideoFrames)
+        .arg(stats.presentedVideoFrames).arg(hw.zeroCopyFrames).arg(QString::fromStdString(hw.fallbackReason))
+        .arg(stats.visible).arg(stats.hardwareDecode).arg(stats.queuedPacketItems).arg(stats.streamEpoch).toStdString();
+}
+
+void startDesktopRoute(HostD3D11Device& host, MultiPaneController& controller, QQuickWindow& window, VideoItem& item)
+{
+    item.setSize(QSizeF{kWindowWidth, kWindowHeight});
+    controller.attachWindow(&window);
+    controller.attachPaneVideoItem(kPrimaryPane, &item);
+    ASSERT_NO_FATAL_FAILURE(showWindow(host, window));
+    waitForSwaps(window);
+    ASSERT_TRUE(controller.openPane(kPrimaryPane, QString::fromStdString(stage_b::samplePath())));
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return controller.playing() && item.renderedFrames() && item.gpuZeroCopyActive();
+    }, kWarmupMs)) << routeDetails(controller, kPrimaryPane, item);
+}
+
+void checkDesktopHardware(MultiPaneController& controller, HostD3D11Device& host)
+{
+    ASSERT_NE(controller.pane(kPrimaryPane), nullptr);
+    EXPECT_NE(controller.pane(kPrimaryPane)->hwDecodePreference(), kForceSw);
+    const std::optional<HwDecodeTelemetry> hw{controller.paneHardwareTelemetry(kPrimaryPane)};
+    ASSERT_TRUE(hw);
+    EXPECT_NE(hw->requestedMode, HwDecodePreference::Disabled);
+    EXPECT_EQ(hw->state, HwDecodeState::HwActive) << hw->fallbackReason;
+    EXPECT_EQ(hw->hwFallbackCount, 0U);
+    EXPECT_EQ(hw->deviceRemovedErrors, 0U);
+    EXPECT_EQ(hw->cpuReadbackFrames, 0U);
+    EXPECT_EQ(hw->debugLayerIssues, 0U);
+    EXPECT_EQ(host.deviceRemovedReason(), S_OK);
+}
+
+void closeDesktopRoutes(MultiPaneController& controller)
+{
+    controller.closeAllPanes();
+    EXPECT_TRUE(QTest::qWaitFor([&] {
+        return !controller.runtimeActiveSessions() && !controller.outstandingLeases();
+    }, kWarmupMs));
+    EXPECT_EQ(controller.outstandingLeases(), 0U);
+    std::cout << "[D3D11] closed leases=" << controller.outstandingLeases() << std::endl;
+}
+
+TEST(D3D11ZeroCopyTest, RendererCachesQtAdapterLuidPerRhiAcrossFramesAndSurfaces)
+{
+    if (!hasDesktopD3D11())
+        GTEST_SKIP() << "Requires a desktop Direct3D11 window";
+    constexpr quint64 kRequiredFrames{20U};
+    constexpr double kTargets[]{3.0, 1.0};
+    HostD3D11Device host{};
+    ASSERT_TRUE(host.initialize());
+    MultiPaneController controller{&host};
+    QQuickWindow window{};
+    ObservedVideoItem item{window.contentItem()};
+    VideoItem::resetRenderTelemetry(true);
+    const auto stopTiming{qScopeGuard([] { VideoItem::resetRenderTelemetry(false); })};
+    ASSERT_NO_FATAL_FAILURE(startDesktopRoute(host, controller, window, item));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return item.renderedFrames() >= kRequiredFrames; }, kWarmupMs));
+    for (const double target : kTargets)
+    {
+        const std::optional<PlaybackSessionStats> previous{controller.paneSessionStats(kPrimaryPane)};
+        ASSERT_TRUE(previous);
+        const quint64 rendered{item.renderedFrames()};
+        controller.seekAccurate(target);
+        ASSERT_TRUE(QTest::qWaitFor([&] {
+            const std::optional<PlaybackSessionStats> stats{controller.paneSessionStats(kPrimaryPane)};
+            return stats && stats->streamEpoch > previous->streamEpoch && controller.playing()
+                && item.renderedFrames() >= rendered + kMinimumFrames && item.gpuZeroCopyActive();
+        }, kWarmupMs));
+    }
+    checkDesktopHardware(controller, host);
+    const std::optional<HwDecodeTelemetry> hw{controller.paneHardwareTelemetry(kPrimaryPane)};
+    ASSERT_TRUE(hw);
+    const VideoItem::RenderTelemetry timing{VideoItem::renderTelemetry()};
+    std::cout << "[D3D11] rendered=" << item.renderedFrames() << " zeroCopy=" << hw->zeroCopyFrames
+              << " surfaces=" << item.m_surfaces.size() << " adapterDescribeCalls=" << timing.adapterDescribeCalls << std::endl;
+    EXPECT_GE(item.renderedFrames(), kRequiredFrames);
+    EXPECT_GE(hw->zeroCopyFrames, kRequiredFrames);
+    EXPECT_GT(item.m_surfaces.size(), 1U);
+    EXPECT_EQ(timing.adapterDescribeCalls, 1U);
+    closeDesktopRoutes(controller);
+}
+
+TEST(D3D11ZeroCopyTest, RendererAcquireSyncTimeoutSkipsFrameWithoutPermanentFallback)
+{
+    if (!hasDesktopD3D11())
+        GTEST_SKIP() << "Requires a desktop Direct3D11 window";
+    constexpr int kHoldMs{25};
+    constexpr uint64_t kAvailableKey{};
+    HostD3D11Device host{};
+    ASSERT_TRUE(host.initialize());
+    MultiPaneController controller{&host};
+    QQuickWindow window{};
+    ObservedVideoItem item{window.contentItem()};
+    ASSERT_NO_FATAL_FAILURE(startDesktopRoute(host, controller, window, item));
+    const quint64 generation{host.generation()};
+    ComPtr<ID3D11Device1> importer{};
+    ASSERT_EQ(static_cast<ID3D11Device*>(host.nativeDevice())->QueryInterface(IID_PPV_ARGS(&importer)), S_OK);
+    ComPtr<IDXGIKeyedMutex> mutex{};
+    std::weak_ptr<const void> blockedLease{};
+    quint64 before{};
+    QElapsedTimer hold{};
+    int failures{};
+    int losses{};
+    QObject::connect(&item, &VideoItem::sharedImportFailed, &item, [&] { ++failures; });
+    QObject::connect(&item, &VideoItem::graphicsDeviceLost, &item, [&] { ++losses; });
+    // Take the producer's mutex before the GUI mailbox hands this exact frame to QRhi.
+    item.m_inspect = [&](const GpuVideoFrame& gpu) {
+        if (hold.isValid())
+            return;
+        ASSERT_EQ(gpu.mutexKey, kAvailableKey);
+        ComPtr<ID3D11Texture2D> imported{};
+        ASSERT_EQ(importer->OpenSharedResource1(gpu.sharedHandle, IID_PPV_ARGS(&imported)), S_OK);
+        ASSERT_EQ(imported.As(&mutex), S_OK);
+        ASSERT_EQ(mutex->AcquireSync(kAvailableKey, kWarmupMs), S_OK);
+        before = item.renderedFrames();
+        blockedLease = gpu.frameLease;
+        hold.start();
+    };
+    ASSERT_TRUE(QTest::qWaitFor([&] { return hold.isValid(); }, kWarmupMs));
+    const bool skipped{QTest::qWaitFor([&] {
+        return blockedLease.expired() && !item.hasGpuLease() && !item.gpuZeroCopyActive();
+    }, kWarmupMs)};
+    const quint64 after{item.renderedFrames()};
+    if (hold.elapsed() < kHoldMs)
+        QTest::qWait(kHoldMs - static_cast<int>(hold.elapsed()));
+    ASSERT_EQ(mutex->ReleaseSync(kAvailableKey), S_OK);
+    item.m_inspect = {};
+    EXPECT_TRUE(skipped);
+    EXPECT_EQ(after, before);
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return item.renderedFrames() >= before + kMinimumFrames && item.gpuZeroCopyActive();
+    }, kWarmupMs));
+    std::cout << "[D3D11] blocked=" << before << " skipped=" << skipped << " resumed=" << item.renderedFrames()
+              << " importFailures=" << failures << " losses=" << losses << std::endl;
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(losses, 0);
+    EXPECT_EQ(host.generation(), generation);
+    checkDesktopHardware(controller, host);
+    closeDesktopRoutes(controller);
+}
+
+void checkHiddenRecovery(bool singleGop)
+{
+    if (!hasDesktopD3D11())
+        GTEST_SKIP() << "Requires a desktop Direct3D11 window";
+    constexpr int kEofPane{1};
+    constexpr int kNoLoop{};
+    constexpr int kTileWidth{kWindowWidth / kGridSide};
+    QTemporaryDir directory{};
+    ASSERT_TRUE(directory.isValid());
+    const QString clip{singleGop ? directory.filePath(QStringLiteral("eof.mp4")) : QString::fromStdString(stage_b::samplePath())};
+    if (singleGop)
+        ASSERT_NO_FATAL_FAILURE(generateClip(clip, false));
+    HostD3D11Device host{};
+    ASSERT_TRUE(host.initialize());
+    MultiPaneController controller{&host};
+    controller.setLoopMode(kNoLoop);
+    controller.setLayoutCount(kSeekRouteCount);
+    QQuickWindow window{};
+    VideoItem playing{window.contentItem()};
+    VideoItem finished{window.contentItem()};
+    ASSERT_NO_FATAL_FAILURE(startDesktopRoute(host, controller, window, playing));
+    playing.setWidth(kTileWidth);
+    finished.setSize(QSizeF{kTileWidth, kWindowHeight});
+    finished.setX(kTileWidth);
+    controller.attachPaneVideoItem(kEofPane, &finished);
+    ASSERT_TRUE(controller.openPane(kEofPane, clip));
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return finished.gpuZeroCopyActive() && finished.renderedFrames();
+    }, kWarmupMs)) << routeDetails(controller, kEofPane, finished);
+    if (!singleGop)
+    {
+        controller.setFocusPane(kEofPane);
+        constexpr double kRemainingSec{1.0};
+        controller.seekAccurate(stage_b::kClipSeconds - kRemainingSec);
+        controller.setFocusPane(kPrimaryPane);
+    }
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return controller.pane(kEofPane)->stateName() == PlayerKeys::kEndOfFile;
+    }, kWarmupMs)) << routeDetails(controller, kEofPane, finished);
+    std::cout << "[D3D11] EOF " << routeDetails(controller, kEofPane, finished) << std::endl;
+    ASSERT_TRUE(playing.gpuZeroCopyActive());
+    ASSERT_GT(controller.outstandingLeases(), 0U);
+    const quint64 generation{host.generation()};
+    window.hide();
+    ASSERT_FALSE(window.isVisible());
+    ASSERT_EQ(host.deviceRemovedReason(), S_OK);
+    playing.graphicsDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
+    ASSERT_TRUE(controller.graphicsRecoveryActive());
+    const bool drained{QTest::qWaitFor([&] {
+        return !controller.graphicsRecoveryActive() && !controller.outstandingLeases() && !controller.runtimeHwSessions();
+    }, kWarmupMs)};
+    std::cout << "[D3D11] hidden EOF drained=" << drained << " leases=" << controller.outstandingLeases()
+              << " activeHw=" << controller.runtimeHwSessions() << " generation=" << generation << "->" << host.generation()
+              << std::endl;
+    EXPECT_TRUE(drained);
+    EXPECT_EQ(controller.outstandingLeases(), 0U);
+    EXPECT_EQ(controller.runtimeHwSessions(), 0);
+    EXPECT_TRUE(host.isValid());
+    EXPECT_EQ(host.generation(), generation + 1U);
+    window.show();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(&window, kWarmupMs));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return playing.gpuZeroCopyActive(); }, kWarmupMs));
+    checkDesktopHardware(controller, host);
+    closeDesktopRoutes(controller);
+}
+
+TEST(D3D11ZeroCopyTest, DeviceRecoveryHandlesHiddenWindowAndEofSessionWithoutDrainTimeout)
+{
+    checkHiddenRecovery(false);
+}
+
+TEST(D3D11ZeroCopyTest, DeviceRecoveryHandlesHiddenWindowAndSingleGopEofSession)
+{
+    checkHiddenRecovery(true);
+}
+
+TEST(D3D11ZeroCopyTest, HiddenEofPaneDrainsBeforeRebuildingWithHealthyProbe)
+{
+    if (!hasDesktopD3D11())
+        GTEST_SKIP() << "Requires a desktop Direct3D11 window";
+    constexpr double kRemainingSec{1.0};
+    constexpr int kNoLoop{};
+    HostD3D11Device host{};
+    ASSERT_TRUE(host.initialize());
+    MultiPaneController controller{&host};
+    controller.setLoopMode(kNoLoop);
+    QQuickWindow window{};
+    VideoItem item{window.contentItem()};
+    ASSERT_NO_FATAL_FAILURE(startDesktopRoute(host, controller, window, item));
+    controller.seekAccurate(stage_b::kClipSeconds - kRemainingSec);
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return controller.pane(kPrimaryPane)->stateName() == PlayerKeys::kEndOfFile;
+    }, kWarmupMs)) << routeDetails(controller, kPrimaryPane, item);
+    std::cout << "[D3D11] EOF " << routeDetails(controller, kPrimaryPane, item)
+              << " leases=" << controller.outstandingLeases() << std::endl;
+    ASSERT_TRUE(item.gpuZeroCopyActive());
+    ASSERT_GT(controller.outstandingLeases(), 0U);
+    const quint64 generation{host.generation()};
+    window.hide();
+    ASSERT_FALSE(window.isVisible());
+    ASSERT_EQ(host.deviceRemovedReason(), S_OK);
+    item.graphicsDeviceLost(DXGI_ERROR_DEVICE_REMOVED);
+    ASSERT_TRUE(controller.graphicsRecoveryActive());
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.graphicsRecoveryActive(); }, kWarmupMs));
+    EXPECT_TRUE(QTest::qWaitFor([&] {
+        return !controller.runtimeHwSessions() && !controller.outstandingLeases();
+    }, kWarmupMs));
+    std::cout << "[D3D11] hidden EOF leases=" << controller.outstandingLeases() << " activeHw="
+              << controller.runtimeHwSessions() << " generation=" << generation << "->" << host.generation()
+              << " valid=" << host.isValid() << std::endl;
+    EXPECT_TRUE(host.isValid());
+    EXPECT_EQ(host.generation(), generation + 1U);
+    closeDesktopRoutes(controller);
+}
+
+TEST(D3D11ZeroCopyTest, RecoveryCooldownAndLimitAcrossClosedRoutes)
+{
+    if (!hasDesktopD3D11())
+        GTEST_SKIP() << "Requires a desktop Direct3D11 window";
+    // Isolate controller budgeting from decoder restart and renderer lease drain.
+    constexpr int kCooldownMs{60000};
+    HostD3D11Device host{};
+    ASSERT_TRUE(host.initialize());
+    for (const bool cool : {false, true})
+    {
+        if (!host.isValid())
+            ASSERT_TRUE(host.initialize());
+        MultiPaneController controller{&host};
+        QQuickWindow window{};
+        VideoItem item{window.contentItem()};
+        controller.attachWindow(&window);
+        controller.attachPaneVideoItem(kPrimaryPane, &item);
+        ASSERT_NO_FATAL_FAILURE(showWindow(host, window));
+        for (int attempt{}; attempt <= MultiPaneController::kMaxDeviceRecoveryAttempts; ++attempt)
+        {
+            const bool atLimit{attempt == MultiPaneController::kMaxDeviceRecoveryAttempts};
+            if (atLimit && cool)
+            {
+                QElapsedTimer elapsed{};
+                elapsed.start();
+                QTest::qWait(kCooldownMs + kSeekSettleWaitMs);
+                ASSERT_GT(elapsed.elapsed(), kCooldownMs);
+                std::cout << "[D3D11] idle cooldownMs=" << elapsed.elapsed() << std::endl;
+            }
+            const quint64 previous{host.generation()};
+            ASSERT_EQ(host.deviceRemovedReason(), S_OK);
+            item.graphicsDeviceLost(DXGI_ERROR_DEVICE_RESET);
+            ASSERT_TRUE(controller.graphicsRecoveryActive());
+            ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.graphicsRecoveryActive(); }, kWarmupMs));
+            const bool expectHardware{!atLimit || cool};
+            std::cout << "[D3D11] idle cooled=" << cool << " attempt=" << attempt << " generation=" << previous
+                      << "->" << host.generation() << " valid=" << host.isValid() << std::endl;
+            EXPECT_EQ(host.isValid(), expectHardware);
+            EXPECT_EQ(host.generation(), previous + static_cast<quint64>(expectHardware));
+        }
+        item.setSize(QSizeF{kWindowWidth, kWindowHeight});
+        ASSERT_TRUE(controller.openPane(kPrimaryPane, QString::fromStdString(stage_b::samplePath())));
+        EXPECT_TRUE(QTest::qWaitFor([&] {
+            return controller.playing() && item.renderedFrames() && item.gpuZeroCopyActive() == cool;
+        }, kWarmupMs)) << routeDetails(controller, kPrimaryPane, item);
+        closeDesktopRoutes(controller);
+    }
+}
+
+TEST(D3D11ZeroCopyTest, DeviceRecoveryResetsAttemptBudgetAfterCooldown)
+{
+    if (!hasDesktopD3D11())
+        GTEST_SKIP() << "Requires a desktop Direct3D11 window";
+    constexpr int kCooldownMs{60000};
+    HostD3D11Device host{};
+    ASSERT_TRUE(host.initialize());
+    MultiPaneController controller{&host};
+    QQuickWindow window{};
+    VideoItem item{window.contentItem()};
+    ASSERT_NO_FATAL_FAILURE(startDesktopRoute(host, controller, window, item));
+    for (const bool cooled : {false, true})
+    {
+        if (cooled)
+        {
+            controller.setPanePaused(kPrimaryPane, true);
+            ASSERT_TRUE(QTest::qWaitFor([&] { return controller.paused() && !controller.outstandingLeases(); }, kWarmupMs));
+            QElapsedTimer elapsed{};
+            elapsed.start();
+            QTest::qWait(kCooldownMs + kSeekSettleWaitMs);
+            ASSERT_GT(elapsed.elapsed(), kCooldownMs);
+            std::cout << "[D3D11] cooldownMs=" << elapsed.elapsed() << std::endl;
+            controller.setPanePaused(kPrimaryPane, false);
+            ASSERT_TRUE(QTest::qWaitFor([&] { return controller.playing() && item.gpuZeroCopyActive(); }, kWarmupMs));
+        }
+        for (int attempt{}; attempt < MultiPaneController::kMaxDeviceRecoveryAttempts; ++attempt)
+        {
+            const quint64 previous{host.generation()};
+            const quint64 rendered{item.renderedFrames()};
+            ASSERT_EQ(host.deviceRemovedReason(), S_OK);
+            item.graphicsDeviceLost(DXGI_ERROR_DEVICE_RESET);
+            ASSERT_TRUE(controller.graphicsRecoveryActive());
+            ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.graphicsRecoveryActive(); }, kWarmupMs));
+            std::cout << "[D3D11] cooled=" << cooled << " attempt=" << attempt << " generation=" << previous
+                      << "->" << host.generation() << " valid=" << host.isValid() << std::endl;
+            EXPECT_EQ(host.generation(), previous + 1U);
+            ASSERT_TRUE(host.isValid());
+            ASSERT_TRUE(QTest::qWaitFor([&] {
+                return item.gpuZeroCopyActive() && item.renderedFrames() > rendered;
+            }, kWarmupMs));
+            checkDesktopHardware(controller, host);
+        }
+    }
+    closeDesktopRoutes(controller);
+}
+
 TEST(D3D11ZeroCopyTest, DesktopContinuousPlaybackSeekCapturesDebugLayerDiagnostics)
 {
     if (!hasDesktopD3D11())
         GTEST_SKIP() << "Requires a desktop Direct3D11 window";
-    const UINT64 initialIssues{d3d11::diagnosticIssues.load()};
+    const UINT64 initialIssues{d3d11::qtDiagnosticIssues().load()};
     const QString media{locateSeekMedia()};
     if (media.isEmpty())
         GTEST_SKIP() << "Set MYMEDIA_D3D11_SEEK_MEDIA or provide build/core-jank-media/jank_1080p30_h264.mp4";
@@ -551,9 +1050,9 @@ TEST(D3D11ZeroCopyTest, DesktopContinuousPlaybackSeekCapturesDebugLayerDiagnosti
     host.dumpDebugMessages("seek-regression-end");
     controller.closeAllPanes();
     ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.outstandingLeases(); }, kWarmupMs));
-    EXPECT_EQ(d3d11::diagnosticIssues.load(), initialIssues);
+    EXPECT_EQ(d3d11::qtDiagnosticIssues().load(), initialIssues);
     std::cout << "[D3D11] closed leases=" << controller.outstandingLeases()
-              << " qtDebugIssues=" << d3d11::diagnosticIssues.load() - initialIssues << std::endl;
+              << " qtDebugIssues=" << d3d11::qtDiagnosticIssues().load() - initialIssues << std::endl;
 }
 
 TEST(D3D11ZeroCopyTest, DeviceRecoveryKeepsQtDeviceAndWindowThenStaysOnSoftware)

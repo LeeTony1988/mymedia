@@ -15,6 +15,7 @@
 #include "host_d3d11.h"
 #endif
 #include <cmath>
+#include <future>
 
 namespace
 {
@@ -48,6 +49,9 @@ TEST(HwDecodeBudgetTest, SurfacePoolFormulaAndPublicHeaderIsolation)
     EXPECT_EQ(computeHwSurfacePoolSize(kDpb, kReorder, kDenseDisplay, kDeferredRelease, kMargin), kDensePool);
     EXPECT_EQ(computeHwSurfacePoolSize(kCapacity, kReorder, kDenseDisplay, kDeferredRelease, kMargin), kCapacity);
     EXPECT_EQ(computeHwSurfacePoolSize(std::numeric_limits<uint32_t>::max()), kCapacity);
+    EXPECT_EQ(computeCopyOutDpbPoolSize(0U), kMinDecodeDpbPoolSize);
+    EXPECT_EQ(computeCopyOutDpbPoolSize(kDpb), kDpb + kDecodeDpbSafetyMargin);
+    EXPECT_EQ(computeCopyOutDpbPoolSize(std::numeric_limits<uint32_t>::max()), kCapacity);
 }
 
 #if defined(_WIN32) && defined(MYMEDIA_TEST_QT6)
@@ -213,10 +217,39 @@ TEST(HwDecodeBudgetTest, HiddenPaneReleasesHwSlotAndFallbackRouteUpgradesOnNextI
     EXPECT_EQ(second->hwDecodeTelemetry().state, HwDecodeState::SwFallbackActive);
     EXPECT_GT(second->hwDecodeTelemetry().swFramesDecoded, 0U);
     EXPECT_TRUE(std::isfinite(lastPts));
+    // Hold the Control queue behind a bounded barrier to distinguish asynchronous
+    // retirement from a synchronous hide that happens to complete quickly.
+    struct RetirementBarrier
+    {
+        std::promise<void> m_entered{};
+        std::shared_future<void> m_release{};
+        ~RetirementBarrier()
+        {
+            m_entered.set_value();
+            m_release.wait_for(kUpgradeWindow);
+        }
+    };
+    std::promise<void> release{};
+    auto barrier{std::make_shared<RetirementBarrier>()};
+    barrier->m_release = release.get_future().share();
+    std::future<void> entered{barrier->m_entered.get_future()};
+    runtime.retireVideoBuffer(std::move(barrier));
+    ASSERT_EQ(entered.wait_for(kUpgradeWindow), std::future_status::ready);
+    ASSERT_GT(first->hwDecodeTelemetry().outstandingLeases, 0U);
+    const Clock::time_point hideStart{Clock::now()};
     first->setVisible(false);
-    EXPECT_EQ(first->hwDecodeTelemetry().outstandingLeases, 0U);
+    const Clock::duration hideElapsed{Clock::now() - hideStart};
     EXPECT_EQ(runtime.stats().activeHwSessions, 0U);
     EXPECT_FALSE(first->stats().visible);
+    EXPECT_LT(hideElapsed, kBeforeHide);
+    EXPECT_FALSE(runtime.drainRetiredVideoBuffers(0ms));
+    const uint32_t pending{first->hwDecodeTelemetry().outstandingLeases};
+    EXPECT_GT(pending, 0U);
+    release.set_value();
+    ASSERT_TRUE(runtime.drainRetiredVideoBuffers(kDefaultRetirementDrainTimeoutMs));
+    EXPECT_EQ(first->hwDecodeTelemetry().outstandingLeases, 0U);
+    std::cout << "[B1] hideUs=" << std::chrono::duration_cast<std::chrono::microseconds>(hideElapsed).count()
+              << " pending=" << pending << std::endl;
     std::cout << "[B1] hidden leases=" << first->hwDecodeTelemetry().outstandingLeases
               << " slots=" << runtime.stats().activeHwSessions << " lastSW=" << lastPts << std::endl;
     second->setPriority(DecodePriority::High);

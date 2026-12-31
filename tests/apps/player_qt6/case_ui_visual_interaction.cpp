@@ -524,6 +524,12 @@ protected:
                   << " d3dLockHoldUs=" << maximumUs(locks.holdUs) << std::endl;
         VideoItem::resetRenderTelemetry(false);
         mymedia::engine::HwDeviceContext::resetLockTelemetry(false);
+        m_controller->closeAllPanes();
+        EXPECT_TRUE(waitUntil([&] {
+            return !m_controller->runtimeActiveSessions() && !m_controller->outstandingLeases();
+        })) << "active=" << m_controller->runtimeActiveSessions();
+        std::cout << "[ui] before shutdown outstandingLeases=" << m_controller->outstandingLeases() << std::endl;
+        EXPECT_EQ(m_controller->outstandingLeases(), 0U);
         m_controller->shutdown();
         m_engine.reset();
         std::cout << "[ui] shutdown outstandingLeases=" << m_controller->outstandingLeases() << std::endl;
