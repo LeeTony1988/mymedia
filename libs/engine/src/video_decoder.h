@@ -22,6 +22,7 @@ public:
                       HwDeviceContextPtr hwDevice = {}, HwDecodePreference preference = HwDecodePreference::Disabled,
                       GpuInteropMode interop = GpuInteropMode::ZeroCopyD3D11, std::optional<uint64_t> adapterLuid = {},
                       bool enableZeroCopyP010 = true);
+    base::Status recoverRemovedDevice(CodecInput input, int threadCount);
     base::Status reopenSoftware(CodecInput input, int threadCount);
     int threadCount() const noexcept;
     void setDecodeTier(DecodeTier tier);
@@ -29,6 +30,7 @@ public:
     base::Status sendPacket(const AVPacket* packet);
     base::Status decodePacket(const AVPacket* packet, VideoFrame& out);
     // Success with an empty frame means more input is needed. EndOfFile denotes a fully drained decoder.
+    // ResourceExhausted consumes one picture but requires another receive before sending.
     base::Status receiveFrame(VideoFrame& out);
     void flush();
     void close();

@@ -1,5 +1,6 @@
 #include "video_decoder.h"
 #include "resource_monitor.h"
+#include <mymedia/base/log.h>
 #include <cstdint>
 
 extern "C" {
@@ -31,14 +32,19 @@ constexpr DWORD kMaxWriteWaitMs{8U};
 // A lease excludes the producer until all readers have released the slot.
 // Use a single key so a dropped, never-opened frame needs no consumer handshake.
 constexpr UINT64 kAvailableKey{};
-std::atomic<uint64_t> nextSurfaceId{1U};
+uint64_t allocateSurfaceId() noexcept
+{
+    static std::atomic<uint64_t> s_nextId{1U};
+    return s_nextId.fetch_add(1U, std::memory_order_relaxed);
+}
 
 struct SharedSurface
 {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_texture{};
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> m_mutex{};
     HANDLE m_handle{};
-    const uint64_t m_id{nextSurfaceId.fetch_add(1U, std::memory_order_relaxed)};
+    std::atomic<bool> m_poisoned{};
+    const uint64_t m_id{allocateSurfaceId()};
 
     ~SharedSurface()
     {
@@ -82,6 +88,21 @@ struct NativeFrameLease
             m_device->releaseFrameLease();
     }
 };
+
+enum class SharedPublishOutcome
+{
+    Published,
+    TransientBusy,
+    FatalError
+};
+
+struct SharedPublishResult
+{
+    SharedPublishOutcome m_outcome{SharedPublishOutcome::FatalError};
+    HRESULT m_hr{E_FAIL};
+    bool m_timedOut{false};
+};
+
 #endif
 } // namespace
 
@@ -89,11 +110,12 @@ struct NativeFrameLease
 class SharedOutputPool
 {
 public:
-    HRESULT publish(const HwDeviceContextPtr& owner, ID3D11Texture2D* dpb, UINT slice,
+    SharedPublishResult publish(const HwDeviceContextPtr& owner, ID3D11Texture2D* dpb, UINT slice,
         const D3D11_TEXTURE2D_DESC& desc, GpuVideoFrame& gpu)
     {
         if (m_format != desc.Format || m_width != desc.Width || m_height != desc.Height)
         {
+            HwDeviceContext::DeviceLock lock{owner.get()};
             m_slots = {};
             m_format = desc.Format;
             m_width = desc.Width;
@@ -101,23 +123,38 @@ public:
         }
         using Microsoft::WRL::ComPtr;
         ComPtr<ID3D11Device> device{};
+        if (!dpb)
+            return {SharedPublishOutcome::FatalError, E_POINTER, false};
         dpb->GetDevice(&device);
+        if (!device)
+            return {SharedPublishOutcome::FatalError, E_POINTER, false};
         ComPtr<ID3D11DeviceContext> context{};
         device->GetImmediateContext(&context);
+        if (!context)
+            return {SharedPublishOutcome::FatalError, E_POINTER, false};
         std::shared_ptr<SharedSurface>* pending{};
         for (std::shared_ptr<SharedSurface>& slot : m_slots)
         {
             if (!slot)
             {
                 auto surface{std::make_shared<SharedSurface>()};
-                const HRESULT result{surface->create(device.Get(), desc)};
-                if (FAILED(result))
-                    return result;
+                HRESULT created{};
+                {
+                    HwDeviceContext::DeviceLock lock{owner.get()};
+                    created = surface->create(device.Get(), desc);
+                }
+                if (FAILED(created))
+                    return {SharedPublishOutcome::FatalError, created, false};
                 slot = std::move(surface);
             }
-            // The pool is single-writer. Only completed leases leave a sole owner.
             if (slot.use_count() != 1)
                 continue;
+            if (slot->m_poisoned.load(std::memory_order_acquire))
+            {
+                HwDeviceContext::DeviceLock lock{owner.get()};
+                slot.reset();
+                continue;
+            }
             const HRESULT acquire{slot->m_mutex->AcquireSync(kAvailableKey, kNoWaitMs)};
             if (acquire == WAIT_TIMEOUT)
             {
@@ -125,24 +162,41 @@ public:
                     pending = &slot;
                 continue;
             }
-            if (acquire != S_OK)
-                return acquire;
+            if (acquire == WAIT_ABANDONED || FAILED(acquire))
+            {
+                slot.reset();
+                return {SharedPublishOutcome::FatalError, acquire, false};
+            }
             return copy(owner, context.Get(), slot, dpb, slice, gpu);
         }
         if (!pending)
-            return DXGI_ERROR_WAS_STILL_DRAWING;
+            return {SharedPublishOutcome::TransientBusy, DXGI_ERROR_WAS_STILL_DRAWING, false};
         const HRESULT acquire{(*pending)->m_mutex->AcquireSync(kAvailableKey, kMaxWriteWaitMs)};
-        return acquire == S_OK ? copy(owner, context.Get(), *pending, dpb, slice, gpu) : acquire;
+        if (acquire == WAIT_TIMEOUT)
+            return {SharedPublishOutcome::TransientBusy, acquire, true};
+        if (acquire == WAIT_ABANDONED || FAILED(acquire))
+        {
+            pending->reset();
+            return {SharedPublishOutcome::FatalError, acquire, false};
+        }
+        return copy(owner, context.Get(), *pending, dpb, slice, gpu);
     }
 
 private:
-    static HRESULT copy(const HwDeviceContextPtr& owner, ID3D11DeviceContext* context,
-        const std::shared_ptr<SharedSurface>& slot, ID3D11Texture2D* dpb, UINT slice, GpuVideoFrame& gpu)
+    static SharedPublishResult copy(const HwDeviceContextPtr& owner, ID3D11DeviceContext* context,
+        std::shared_ptr<SharedSurface>& slot, ID3D11Texture2D* dpb, UINT slice, GpuVideoFrame& gpu)
     {
-        context->CopySubresourceRegion(slot->m_texture.Get(), 0, 0, 0, 0, dpb, slice, nullptr);
-        const HRESULT result{slot->m_mutex->ReleaseSync(kAvailableKey)};
-        if (result != S_OK)
-            return result;
+        HRESULT result{};
+        {
+            HwDeviceContext::DeviceLock lock{owner.get()};
+            context->CopySubresourceRegion(slot->m_texture.Get(), 0, 0, 0, 0, dpb, slice, nullptr);
+            result = slot->m_mutex->ReleaseSync(kAvailableKey);
+        }
+        if (FAILED(result))
+        {
+            slot.reset();
+            return {SharedPublishOutcome::FatalError, result, false};
+        }
         auto lease{std::make_shared<NativeFrameLease>()};
         lease->m_device = owner;
         lease->m_surface = slot;
@@ -151,8 +205,9 @@ private:
         gpu.sharedHandle = slot->m_handle;
         gpu.surfaceId = slot->m_id;
         gpu.mutexKey = kAvailableKey;
+        gpu.poisonFlag = std::shared_ptr<std::atomic<bool>>{lease, &slot->m_poisoned};
         gpu.frameLease = std::move(lease);
-        return S_OK;
+        return {SharedPublishOutcome::Published, S_OK, false};
     }
 
     UINT m_width{};
@@ -245,6 +300,12 @@ Status VideoDecoder::open(CodecInput input, double fps, int threadCount, HwDevic
     return status;
 }
 
+Status VideoDecoder::recoverRemovedDevice(CodecInput input, int threadCount)
+{
+    requestSoftwareFallback(true);
+    return reopenSoftware(input, threadCount);
+}
+
 Status VideoDecoder::reopenSoftware(CodecInput input, int threadCount)
 {
     // Only replace the codec. The prior fallback reason, capacity eligibility
@@ -288,7 +349,6 @@ AVPixelFormat VideoDecoder::getHardwareFormat(AVCodecContext* context, const AVP
             if (decoder && decoder->m_hwDevice)
             {
                 av_buffer_unref(&context->hw_frames_ctx);
-                av_buffer_unref(&context->hw_device_ctx);
                 decoder->m_hwFrames.reset();
                 decoder->m_outputs.reset();
                 decoder->m_hwDevice.reset();
@@ -296,6 +356,7 @@ AVPixelFormat VideoDecoder::getHardwareFormat(AVCodecContext* context, const AVP
                 decoder->m_telemetry.actualMode = GpuInteropMode::CpuOnly;
                 decoder->m_telemetry.activeOutputPath = HwOutputPath::Software;
                 decoder->m_telemetry.configuredPoolSize = 0U;
+                decoder->m_telemetry.sharedOutputPoolSize = 0U;
                 decoder->m_telemetry.fallbackReason = "D3D11VA pixel format unavailable";
                 ++decoder->m_telemetry.hwFallbackCount;
             }
@@ -318,8 +379,13 @@ Status VideoDecoder::configureHardwareFrames(AVCodecContext* context)
     AVBufferRefPtr framePool{frames};
     AVHWFramesContext* framesContext{reinterpret_cast<AVHWFramesContext*>(frames->data)};
     m_telemetry.requestedPoolSize = computeHwSurfacePoolSize();
-    framesContext->initial_pool_size = std::max(static_cast<int>(m_telemetry.requestedPoolSize),
-                                                framesContext->initial_pool_size);
+    if (m_interop == GpuInteropMode::ZeroCopyD3D11)
+        framesContext->initial_pool_size = static_cast<int>(computeCopyOutDpbPoolSize(
+            static_cast<uint32_t>(framesContext->initial_pool_size)));
+    else
+        framesContext->initial_pool_size = std::max(static_cast<int>(m_telemetry.requestedPoolSize),
+                                                    framesContext->initial_pool_size);
+    m_telemetry.requestedPoolSize = static_cast<uint32_t>(framesContext->initial_pool_size);
     const AVHWFramesContext* existing{m_hwFrames ? reinterpret_cast<const AVHWFramesContext*>(m_hwFrames->data) : nullptr};
     if (existing && existing->device_ref && existing->device_ref->data == context->hw_device_ctx->data
         && existing->format == framesContext->format && existing->sw_format == framesContext->sw_format
@@ -327,6 +393,9 @@ Status VideoDecoder::configureHardwareFrames(AVCodecContext* context)
         && existing->initial_pool_size >= framesContext->initial_pool_size)
     {
         const int result{av_buffer_replace(&context->hw_frames_ctx, m_hwFrames.get())};
+        m_telemetry.configuredPoolSize = static_cast<uint32_t>(existing->initial_pool_size);
+        m_telemetry.sharedOutputPoolSize = m_interop == GpuInteropMode::ZeroCopyD3D11
+            ? static_cast<uint32_t>(kSharedOutputPoolSize) : 0U;
         return result < 0 ? ffError(ErrorCode::InternalError, result) : Status::Ok();
     }
     if (framesContext->hwctx)
@@ -357,6 +426,8 @@ Status VideoDecoder::configureHardwareFrames(AVCodecContext* context)
     if (m_interop == GpuInteropMode::ZeroCopyD3D11)
         m_outputs = std::make_shared<SharedOutputPool>();
     m_telemetry.configuredPoolSize = static_cast<uint32_t>(framesContext->initial_pool_size);
+    m_telemetry.sharedOutputPoolSize = m_interop == GpuInteropMode::ZeroCopyD3D11
+        ? static_cast<uint32_t>(kSharedOutputPoolSize) : 0U;
     m_hwFrames = std::move(framePool);
     const int attached{av_buffer_replace(&context->hw_frames_ctx, frames)};
     return attached < 0 ? ffError(ErrorCode::InternalError, attached) : Status::Ok();
@@ -388,6 +459,7 @@ Status VideoDecoder::requestSoftwareFallback(bool deviceRemoved)
     m_telemetry.actualMode = GpuInteropMode::CpuOnly;
     m_telemetry.activeOutputPath = HwOutputPath::Software;
     m_telemetry.configuredPoolSize = 0U;
+    m_telemetry.sharedOutputPoolSize = 0U;
     m_telemetry.fallbackReason = deviceRemoved ? "D3D11 device removed" : "Invalid D3D11 decoder texture";
     return Status::Error(ErrorCode::HardwareDecodeUnavailable, m_telemetry.fallbackReason);
 }
@@ -410,14 +482,30 @@ Status VideoDecoder::sendPacket(const AVPacket* packet)
 
 Status VideoDecoder::decodePacket(const AVPacket* packet, VideoFrame& out)
 {
-    const Status status{sendPacket(packet)};
+    Status status{sendPacket(packet)};
+    if (status.code == ErrorCode::ResourceExhausted)
+    {
+        VideoFrame drained{};
+        const Status receiveStatus{receiveNative(drained)};
+        if (!receiveStatus.ok())
+            return receiveStatus;
+        // EAGAIN from send means the input packet was not accepted. Drain one
+        // pending frame, then submit that same packet exactly once more.
+        status = sendPacket(packet);
+        if (!status.ok())
+            return status;
+        if (drained.valid())
+        {
+            out = std::move(drained);
+            return Status::Ok();
+        }
+    }
     return status.ok() ? receiveNative(out) : status;
 }
 
 Status VideoDecoder::publishNativeFrame(AVFramePtr frame, double pts, double duration, VideoFrame& out)
 {
 #if defined(_WIN32)
-    HwDeviceContext::DeviceLock lock{m_hwDevice.get()};
     ID3D11Texture2D* texture{reinterpret_cast<ID3D11Texture2D*>(frame->data[0])};
     const uintptr_t slice{reinterpret_cast<uintptr_t>(frame->data[1])};
     D3D11_TEXTURE2D_DESC desc{};
@@ -446,12 +534,21 @@ Status VideoDecoder::publishNativeFrame(AVFramePtr frame, double pts, double dur
     gpu.format = out.format;
     gpu.nativeFormat = p010 ? NativePixelFormat::P010 : NativePixelFormat::Nv12;
     gpu.adapterLuid = m_hwDevice->deviceLuid();
-    const HRESULT copied{m_outputs->publish(m_hwDevice, texture, static_cast<UINT>(slice), desc, gpu)};
+    const SharedPublishResult result{m_outputs->publish(m_hwDevice, texture, static_cast<UINT>(slice), desc, gpu)};
     frame.reset();
     const bool removed{m_hwDevice->isDeviceRemoved()};
-    if (copied != S_OK || removed)
+    if (result.m_outcome == SharedPublishOutcome::TransientBusy && !removed)
     {
-        std::fprintf(stderr, "D3D11 shared output failed hr=0x%08lx\n", static_cast<unsigned long>(copied));
+        out = {};
+        ++m_telemetry.sharedPoolExhaustedDrops;
+        if (result.m_timedOut)
+            ++m_telemetry.sharedMutexTimeouts;
+        return {ErrorCode::ResourceExhausted, {}};
+    }
+    if (result.m_outcome == SharedPublishOutcome::FatalError || removed)
+    {
+        const int32_t reason{removed ? m_hwDevice->deviceRemovedReason() : static_cast<int32_t>(result.m_hr)};
+        MYMEDIA_LOG_WARN("D3D11 shared output failed hr=0x{:08x}", static_cast<uint32_t>(reason));
         out = {};
         return requestSoftwareFallback(removed);
     }

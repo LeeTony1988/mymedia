@@ -69,6 +69,8 @@ public:
     uint64_t rejectedOverCapacity() const noexcept;
     uint32_t outstandingLeases() const noexcept;
     uint64_t debugLayerIssues() const noexcept { return m_debugLayerIssues.load(std::memory_order_relaxed); }
+    int32_t deviceRemovedReason() const noexcept;
+    void setDeviceRemovedReasonForTest(int32_t reason) noexcept;
     std::size_t lockDepth() const noexcept
     {
         std::lock_guard lock{m_deviceMutex};
@@ -122,7 +124,7 @@ private:
     mutable std::atomic<uint64_t> m_debugLayerIssues{};
     bool m_hostConfigured{false};
     void dumpDiagnostics() const noexcept;
-    mutable bool m_deviceRemoved{false};
+    mutable int32_t m_removedReason{};
 };
 
 using HwDeviceContextPtr = std::shared_ptr<HwDeviceContext>;

@@ -4,6 +4,7 @@
 #include <mymedia/engine/engine_exports.h>
 #include <mymedia/engine/media_types.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <limits>
@@ -72,6 +73,8 @@ struct GpuVideoFrame
     uint64_t surfaceId{};
     uint64_t mutexKey{};
     std::shared_ptr<const void> frameLease{};
+    // Aliases the lease without keeping a retired surface alive.
+    std::weak_ptr<std::atomic<bool>> poisonFlag{};
     double ptsSec{kInvalidPts};
     double durationSec{0.0};
     StreamEpoch epoch{kInvalidEpoch};
@@ -105,15 +108,27 @@ struct HwDecodeTelemetry
     uint64_t cpuReadbackFrames{0};
     uint64_t deviceRemovedErrors{0};
     uint64_t debugLayerIssues{};
+    uint32_t sharedOutputPoolSize{0U};
+    uint64_t sharedPoolExhaustedDrops{0U};
+    uint64_t sharedMutexTimeouts{0U};
     HwOutputPath activeOutputPath{HwOutputPath::Software};
 };
 
 inline constexpr uint32_t kMaxHwSurfacePoolSize{64U};
+inline constexpr uint32_t kMinDecodeDpbPoolSize{8U};
+inline constexpr uint32_t kDecodeDpbSafetyMargin{4U};
 inline constexpr uint32_t kDefaultDpbRefFrames{16U};
 inline constexpr uint32_t kDefaultReorderFrames{4U};
 inline constexpr uint32_t kDefaultDisplayInFlight{2U};
 inline constexpr uint32_t kDefaultDeferredRelease{2U};
 inline constexpr uint32_t kDefaultSurfaceMargin{2U};
+
+inline constexpr uint32_t computeCopyOutDpbPoolSize(uint32_t codecMinSurfaces) noexcept
+{
+    const uint64_t sum{static_cast<uint64_t>(codecMinSurfaces) + kDecodeDpbSafetyMargin};
+    const uint32_t requested{static_cast<uint32_t>(std::min<uint64_t>(sum, kMaxHwSurfacePoolSize))};
+    return std::clamp(requested, kMinDecodeDpbPoolSize, kMaxHwSurfacePoolSize);
+}
 
 inline constexpr uint32_t computeHwSurfacePoolSize(uint32_t dpbRefFrames = kDefaultDpbRefFrames,
                                                     uint32_t reorderFrames = kDefaultReorderFrames,

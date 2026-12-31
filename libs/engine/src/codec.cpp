@@ -135,6 +135,8 @@ Status Codec::send(const AVPacket* packet)
     const int ret{avcodec_send_packet(m_context.get(), packet)};
     if (ret == AVERROR_EOF)
         return ffError(ErrorCode::EndOfFile, ret);
+    if (ret == AVERROR(EAGAIN))
+        return Status::Error(ErrorCode::ResourceExhausted, "Decoder input queue is full");
     if (ret < 0)
         return ffError(ErrorCode::DecodeFailed, ret);
     return Status::Ok();

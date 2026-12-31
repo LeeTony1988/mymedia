@@ -1,4 +1,5 @@
 #include "hw_device_context.h"
+#include <mymedia/base/log.h>
 #include <algorithm>
 #include <chrono>
 #include <mutex>
@@ -9,7 +10,7 @@ extern "C" {
 }
 
 #if defined(_WIN32)
-#include <mymedia/engine/d3d11_diagnostics.h>
+#include "d3d11_diagnostics_internal.h"
 #include <cstdlib>
 #include <d3d10.h>
 #include <wrl/client.h>
@@ -274,7 +275,7 @@ void HwDeviceContext::configureHostDevice(void* device, void* context, uint64_t 
     m_hostConfigured = true;
     m_deviceLuid = adapterLuid(device).value_or(adapterLuidValue);
     m_cachedTarget = m_deviceLuid;
-    m_deviceRemoved = false;
+    m_removedReason = 0;
     ++m_generation;
 #else
     (void)device;
@@ -287,18 +288,28 @@ void HwDeviceContext::invalidateHostDevice() noexcept
 {
     std::lock_guard lock{m_deviceMutex};
     // Reject late submissions and standalone hardware opens until a new host is bound.
-    m_deviceRemoved = true;
+#if defined(_WIN32)
+    if (!m_removedReason)
+        m_removedReason = static_cast<int32_t>(DXGI_ERROR_DEVICE_REMOVED);
+#endif
     releaseDevice();
 }
 
 bool HwDeviceContext::hasHostDevice() const noexcept
 {
+    try
+    {
 #if defined(_WIN32)
     std::lock_guard lock{m_deviceMutex};
     return m_hostConfigured;
 #else
     return false;
 #endif
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 void HwDeviceContext::dumpDiagnostics() const noexcept
@@ -306,27 +317,43 @@ void HwDeviceContext::dumpDiagnostics() const noexcept
 #if defined(_WIN32)
     if (m_d3d && m_d3d->m_queue)
     {
-        const UINT64 issues{d3d11::dumpDiagnostics(m_d3d->m_queue.Get(), "decoder")};
-        if (issues)
-            m_debugLayerIssues.fetch_add(issues, std::memory_order_relaxed);
+        const UINT64 issues{d3d11::dumpDiagnostics(m_d3d->m_queue.Get(), "decoder", &m_debugLayerIssues)};
+        (void)issues;
     }
 #endif
 }
 
 bool HwDeviceContext::isDeviceRemoved() const noexcept
 {
-#if defined(_WIN32)
+    return deviceRemovedReason() != 0;
+}
+
+void HwDeviceContext::setDeviceRemovedReasonForTest(int32_t reason) noexcept
+{
+    try
+    {
+        std::lock_guard lock{m_deviceMutex};
+        m_removedReason = reason;
+    }
+    catch (...) {}
+}
+
+int32_t HwDeviceContext::deviceRemovedReason() const noexcept
+{
+    try
+    {
     std::lock_guard lock{m_deviceMutex};
-    if (!m_d3d)
-        return m_deviceRemoved;
-    const HRESULT reason{m_d3d->m_device->GetDeviceRemovedReason()};
+#if defined(_WIN32)
+    if (!m_removedReason && m_d3d && m_d3d->m_device)
+        m_removedReason = static_cast<int32_t>(m_d3d->m_device->GetDeviceRemovedReason());
     dumpDiagnostics();
-    if (reason != S_OK)
-        m_deviceRemoved = true;
-    return m_deviceRemoved;
-#else
-    return false;
 #endif
+    return m_removedReason;
+    }
+    catch (...)
+    {
+        return 0;
+    }
 }
 
 AVBufferRefPtr HwDeviceContext::createDevice(std::optional<uint64_t> target, Status& status)
@@ -374,13 +401,21 @@ AVBufferRefPtr HwDeviceContext::createDevice(std::optional<uint64_t> target, Sta
             }
         }
         constexpr UINT kDeviceFlags{D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT};
-        const char* debug{std::getenv("MYMEDIA_D3D11_DEBUG")};
-        const bool debugEnabled{debug && std::strcmp(debug, "1") == 0};
+        const bool debugEnabled{d3d11::isD3D11DebugEnabled()};
         const UINT flags{debugEnabled ? kDeviceFlags | D3D11_CREATE_DEVICE_DEBUG : kDeviceFlags};
         ComPtr<ID3D11Device> device{};
         ComPtr<ID3D11DeviceContext> immediate{};
-        if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0,
-                                     D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, immediate.GetAddressOf())))
+        HRESULT createResult{D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0,
+                                     D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, immediate.GetAddressOf())};
+        if (FAILED(createResult) && debugEnabled)
+        {
+            MYMEDIA_LOG_WARN("D3D11 debug layer unavailable, retrying without debug layer");
+            device.Reset();
+            immediate.Reset();
+            createResult = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, kDeviceFlags, nullptr, 0,
+                                     D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, immediate.GetAddressOf());
+        }
+        if (FAILED(createResult))
         {
             status = Status::Error(ErrorCode::OpenFailed, "D3D11 device unavailable");
             return {};

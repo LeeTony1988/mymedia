@@ -1,15 +1,23 @@
-#ifndef MYMEDIA_ENGINE_D3D11_DIAGNOSTICS_H
-#define MYMEDIA_ENGINE_D3D11_DIAGNOSTICS_H
-
+#ifndef MYMEDIA_ENGINE_D3D11_DIAGNOSTICS_INTERNAL_H
+#define MYMEDIA_ENGINE_D3D11_DIAGNOSTICS_INTERNAL_H
 #if defined(_WIN32)
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <d3d11.h>
 #include <d3d11sdklayers.h>
-#include <cstdio>
-#include <atomic>
-#include <vector>
-
 namespace mymedia::engine::d3d11
 {
+inline constexpr std::size_t kDiagnosticStackBufferBytes{4096U};
+inline bool isD3D11DebugEnabled() noexcept
+{
+    const char* value{std::getenv("MYMEDIA_D3D11_DEBUG")};
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
 inline const char* messageCategoryName(D3D11_MESSAGE_CATEGORY category) noexcept
 {
     switch (category)
@@ -28,7 +36,6 @@ inline const char* messageCategoryName(D3D11_MESSAGE_CATEGORY category) noexcept
     default: return "UNKNOWN";
     }
 }
-
 inline const char* messageSeverityName(D3D11_MESSAGE_SEVERITY severity) noexcept
 {
     switch (severity)
@@ -41,27 +48,30 @@ inline const char* messageSeverityName(D3D11_MESSAGE_SEVERITY severity) noexcept
     default: return "UNKNOWN";
     }
 }
-
-// Qt's renderers and host probe share the same module. The decoder also
-// reports its per-device count through HwDecodeTelemetry across the DLL boundary.
-inline std::atomic<UINT64> diagnosticIssues{};
-
-inline UINT64 dumpDiagnostics(ID3D11InfoQueue* queue, const char* point) noexcept
+inline UINT64 dumpDiagnostics(ID3D11InfoQueue* queue, const char* point,
+                              std::atomic<uint64_t>* counter = nullptr) noexcept
 {
     if (!queue)
         return 0U;
-    UINT64 issues{};
     const UINT64 count{queue->GetNumStoredMessages()};
     if (count == 0U)
         return 0U;
+    UINT64 issues{};
     std::fprintf(stderr, "[D3D11_DEBUG] point=%s messages=%llu\n", point ? point : "unknown",
         static_cast<unsigned long long>(count));
+    alignas(D3D11_MESSAGE) std::array<char, kDiagnosticStackBufferBytes> storage{};
     for (UINT64 index{}; index < count; ++index)
     {
         SIZE_T size{};
         if (FAILED(queue->GetMessage(index, nullptr, &size)) || size == 0U)
             continue;
-        std::vector<char> storage(size);
+        if (size > storage.size())
+        {
+            ++issues;
+            std::fprintf(stderr, "[D3D11_DEBUG] Message index=%llu exceeds diagnostic buffer (%zu bytes)\n",
+                static_cast<unsigned long long>(index), static_cast<std::size_t>(size));
+            continue;
+        }
         D3D11_MESSAGE* message{reinterpret_cast<D3D11_MESSAGE*>(storage.data())};
         if (FAILED(queue->GetMessage(index, message, &size))
             || (message->Severity != D3D11_MESSAGE_SEVERITY_CORRUPTION
@@ -75,10 +85,10 @@ inline UINT64 dumpDiagnostics(ID3D11InfoQueue* queue, const char* point) noexcep
             static_cast<int>(descriptionLength), message->pDescription ? message->pDescription : "");
     }
     queue->ClearStoredMessages();
-    diagnosticIssues.fetch_add(issues, std::memory_order_relaxed);
+    if (counter)
+        counter->fetch_add(issues, std::memory_order_relaxed);
     return issues;
 }
-} // namespace mymedia::engine::d3d11
+}
 #endif
-
-#endif // MYMEDIA_ENGINE_D3D11_DIAGNOSTICS_H
+#endif // MYMEDIA_ENGINE_D3D11_DIAGNOSTICS_INTERNAL_H
