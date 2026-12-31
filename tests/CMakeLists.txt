@@ -64,6 +64,7 @@ if(MYMEDIA_BUILD_QT6_PLAYER)
         apps/player_qt6/case_cli_options.cpp
         apps/player_qt6/case_app_config_store.cpp
         apps/player_qt6/case_i18n_manager.cpp
+        apps/player_qt6/case_fullscreen_controls.cpp
         apps/player_qt6/case_local_file_dialog.cpp
         apps/player_qt6/case_playlist_model.cpp
         apps/player_qt6/case_video_geometry.cpp
@@ -116,6 +117,7 @@ set(_test_sources_with_definitions
 list(APPEND _test_sources_with_definitions ${_stage_c_sources})
 if(MYMEDIA_BUILD_QT6_PLAYER)
     list(APPEND _test_sources_with_definitions
+        apps/player_qt6/case_fullscreen_controls.cpp
         apps/player_qt6/case_multi_pane_controller.cpp
         apps/player_qt6/case_optimistic_ui.cpp
         apps/player_qt6/case_local_file_dialog.cpp
@@ -193,20 +195,30 @@ endif()
 
 # CTest runs the full regression suite by passing --gtest_filter=* explicitly,
 # while direct execution / VS Code debugging reads tests/cases_config.txt.
-add_test(NAME mymedia_tests
-    COMMAND mymedia_tests --gtest_filter=*
-)
 set(_test_environment "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy;QT_QPA_PLATFORM=offscreen")
 if(MYMEDIA_BUILD_QT6_PLAYER)
     string(APPEND _test_environment ";QT_PLUGIN_PATH=${_qt6_plugin_dir};QML2_IMPORT_PATH=${_qt6_qml_import_path}")
 endif()
-set_tests_properties(mymedia_tests PROPERTIES
-    LABELS "fast"
-    ENVIRONMENT "${_test_environment}"
-    ENVIRONMENT_MODIFICATION "${_test_env_mods}"
-    # This single process also plays six complete clips at real device speed.
-    TIMEOUT 360
-)
+
+function(mymedia_add_regression_test name filter label timeout)
+    add_test(NAME ${name} COMMAND mymedia_tests "--gtest_filter=${filter}")
+    set_tests_properties(${name} PROPERTIES
+        LABELS "${label}"
+        ENVIRONMENT "${_test_environment}"
+        ENVIRONMENT_MODIFICATION "${_test_env_mods}"
+        TIMEOUT ${timeout})
+endfunction()
+
+if(MYMEDIA_BUILD_QT6_PLAYER)
+    # Keep the unfiltered entry first for run_desktop_tests.ps1 environment discovery.
+    mymedia_add_regression_test(mymedia_tests "*" regression 1050)
+    mymedia_add_regression_test(mymedia_tests_fast "*:-FullscreenControlsTest.*" fast 360)
+    mymedia_add_regression_test(mymedia_fullscreen_controls_fast
+        "FullscreenControlsTest.WindowedAndMaximizedAlwaysVisible" fast 120)
+    mymedia_add_regression_test(mymedia_fullscreen_controls "FullscreenControlsTest.*" fullscreen 720)
+else()
+    mymedia_add_regression_test(mymedia_tests "*" fast 360)
+endif()
 
 if(WIN32 AND MYMEDIA_BUILD_QT6_PLAYER)
     add_test(NAME mymedia_qt6_d3d11_zero_copy
@@ -254,6 +266,8 @@ if(MYMEDIA_BUILD_QT6_PLAYER AND MYMEDIA_BUILD_QT6_UI_VISUAL_TESTS AND WIN32)
     mymedia_add_qt6_ui_test(playback_speed_translation PlaybackSpeedUi03TranslationAndLiveDisable)
     mymedia_add_qt6_ui_test(grid_zoom_and_close_stress RealMainQmlGridSwitchingZoomAndRapidCloseStressNoStall)
     mymedia_add_qt6_ui_test(minimize_and_restore RealMainQmlMinimizeAndRestoreVisualAndAudioContinuity)
+    mymedia_add_qt6_ui_test(fullscreen_autohide_pixel_and_hitthrough RealMainQmlFullscreenAutoHidePixelAndHitThroughCheck)
+    mymedia_add_qt6_ui_test(fullscreen_cursor_hide_and_restore RealMainQmlFullscreenCursorHideAndRestoreCheck)
     if(MYMEDIA_BUILD_PROTOCOL)
         target_sources(mymedia_qt6_ui_visual_tests PRIVATE integration/stage_c_loopback_servers.cpp)
         target_compile_definitions(mymedia_qt6_ui_visual_tests PRIVATE MYMEDIA_TEST_PROTOCOL=1)

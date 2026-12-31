@@ -13,6 +13,7 @@
 #include "video_geometry.h"
 #include "vsync_scheduler.h"
 
+#include <QCursor>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QMimeData>
@@ -24,6 +25,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlExtensionPlugin>
 #include <QQuickWindow>
+#include <QScreen>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -469,13 +471,18 @@ protected:
             ASSERT_TRUE(QDir{}.mkpath(m_captureDir));
     }
 
-    void showMain(int layout)
+    void showMain(int layout, bool checkQmlWarnings = false)
     {
         // Extra height leaves the bottom of the letterboxed video above the transport bar.
         constexpr QSize kWindowSize{832, 720};
         ASSERT_NO_FATAL_FAILURE(m_audio.initialize());
         ASSERT_TRUE(m_host.initialize());
         m_engine = std::make_unique<QQmlApplicationEngine>();
+        if (checkQmlWarnings)
+            QObject::connect(m_engine.get(), &QQmlEngine::warnings, m_engine.get(), [](const QList<QQmlError>& errors) {
+                for (const QQmlError& error : errors)
+                    ADD_FAILURE() << error.toString().toStdString();
+            });
         m_i18n = std::make_unique<I18nManager>(m_engine.get());
         m_controller = std::make_unique<MultiPaneController>(&m_store, m_i18n.get(), &m_host);
         m_controller->setLayoutCount(layout);
@@ -1505,5 +1512,477 @@ TEST_F(UiVisualInteractionTest, RealPlayerExecutableLaunchLoadAndCleanExitSmoke)
     const QString loweredError{standardError.toLower()};
     for (const QString& pattern : fatalPatterns)
         EXPECT_FALSE(loweredError.contains(pattern)) << pattern.toStdString() << '\n' << standardError.toStdString();
+}
+
+constexpr int kFullscreenBarHeight{68};
+constexpr int kFadeBudgetMs{1000};
+constexpr int kEarlyToleranceMs{100};
+constexpr double kStageProbe{0.23};
+constexpr int kMotionOffset{24};
+constexpr QSize kHelperSize{180, 120};
+
+class DesktopCursorGuard
+{
+public:
+    DesktopCursorGuard() = default;
+    ~DesktopCursorGuard() { QCursor::setPos(m_original); }
+
+private:
+    Q_DISABLE_COPY_MOVE(DesktopCursorGuard)
+    const QPoint m_original{QCursor::pos()};
+};
+
+void placeCursor(QQuickWindow* window, const QPoint& point)
+{
+    const QPoint global{window->mapToGlobal(point)};
+    QCursor::setPos(global);
+    ASSERT_TRUE(waitUntil([&] { return QCursor::pos() == global; }, Milliseconds{kWindowTimeoutMs}));
+    QTest::mouseMove(window, point);
+}
+
+void waitForBarExit(QQuickWindow* window, QQuickItem* bar, int delay, bool fading)
+{
+    ASSERT_TRUE(window->property("hideTimerRunning").toBool());
+    ASSERT_TRUE(waitUntil([&] { return !window->property("controlsVisible").toBool(); },
+                          Milliseconds{delay + kFadeBudgetMs}));
+    EXPECT_FALSE(bar->isEnabled());
+    EXPECT_FALSE(window->property("hideTimerRunning").toBool());
+    if (fading)
+    {
+        EXPECT_TRUE(bar->isVisible());
+        EXPECT_GT(bar->opacity(), 0.0);
+    }
+    else
+    {
+        ASSERT_TRUE(waitUntil([&] { return !bar->isVisible(); }, Milliseconds{kFadeBudgetMs}));
+        EXPECT_EQ(bar->opacity(), 0.0);
+    }
+}
+
+void compareBarPixels(const QImage& visible, const QImage& hidden, VideoItem* view, QQuickItem* bar,
+                      const QColor& surface)
+{
+    ASSERT_FALSE(hidden.isNull());
+    ASSERT_EQ(visible.size(), hidden.size());
+    const qreal dpr{view->window()->effectiveDevicePixelRatio()};
+    const int height{qRound(kFullscreenBarHeight * dpr)};
+    const QRect band{pixelBounds(hidden, bar)};
+    ASSERT_EQ(bar->height(), kFullscreenBarHeight);
+    ASSERT_EQ(band.height(), height);
+    ASSERT_EQ(band.bottom(), hidden.rect().bottom());
+    const QRect video{videoBounds(hidden, view)};
+    ASSERT_FALSE(video.isEmpty());
+    const QColor reference{sampleColor(hidden, video)};
+    ASSERT_GT(reference.red(), kMinPrimary);
+    ASSERT_LT(reference.green(), kMaxSecondary);
+    ASSERT_LT(reference.blue(), kMaxSecondary);
+    // VideoItemRenderer clears the video target to black before drawing the letterboxed frame.
+    const QColor canvas{Qt::black};
+    constexpr int kEdgeGuard{2};
+    constexpr int kColorTolerance{4};
+    constexpr int kChangedThreshold{7};
+    constexpr double kMinChangedFraction{0.85};
+    constexpr double kMinSurfaceFraction{0.50};
+    constexpr int kBubbleMargin{48};
+    const int border{qCeil(kEdgeGuard * dpr)};
+    const int firstY{band.top() - qRound(kBubbleMargin * dpr)};
+    const QRect interior{video.adjusted(border, border, -border, -border)};
+    const auto difference{[](QColor a, QColor b) {
+        return std::max({std::abs(a.red() - b.red()), std::abs(a.green() - b.green()), std::abs(a.blue() - b.blue())});
+    }};
+    int samples{}, changed{}, residual{}, videoSamples{}, canvasSamples{}, surfaceSamples{}, peak{};
+    QPoint worst{};
+    for (int y{firstY}; y <= band.bottom() - border; ++y)
+    {
+        for (int x{band.left() + border}; x <= band.right() - border; ++x)
+        {
+            const QPoint pixel{x, y};
+            const bool onVideo{interior.contains(pixel)};
+            if (!onVideo && video.adjusted(-border, -border, border, border).contains(pixel))
+                continue;
+            const QColor actual{hidden.pixelColor(pixel)};
+            const int deviation{difference(actual, onVideo ? reference : canvas)};
+            if (deviation > peak)
+            {
+                peak = deviation;
+                worst = pixel;
+            }
+            residual += deviation > kColorTolerance;
+            if (y >= band.top())
+            {
+                ++samples;
+                const QColor drawn{visible.pixelColor(pixel)};
+                changed += difference(actual, drawn) >= kChangedThreshold;
+                surfaceSamples += difference(drawn, surface) <= kColorTolerance;
+                if (onVideo)
+                    ++videoSamples;
+                else
+                    ++canvasSamples;
+            }
+        }
+        QCoreApplication::processEvents();
+    }
+    std::cout << "[fs-pixels] dpr=" << dpr << " band=" << band.width() << 'x' << height
+              << " reference=" << reference.name().toStdString() << " canvas=" << canvas.name().toStdString()
+              << " video=" << videoSamples << " canvasSamples=" << canvasSamples
+              << " surface=" << surface.name().toStdString() << " surfaceSamples=" << surfaceSamples
+              << " changed=" << changed << '/' << samples << " residual=" << residual << " peak=" << peak
+              << " at=" << worst.x() << ',' << worst.y() << std::endl;
+    EXPECT_GT(samples, 0);
+    EXPECT_GE(surfaceSamples, samples * kMinSurfaceFraction);
+    EXPECT_GE(changed, samples * kMinChangedFraction);
+    EXPECT_EQ(residual, 0);
+}
+
+TEST_F(UiVisualInteractionTest, RealMainQmlFullscreenAutoHidePixelAndHitThroughCheck)
+{
+    const DesktopCursorGuard cursorGuard{};
+    ASSERT_NO_FATAL_FAILURE(generateClip(m_clip, true));
+    ASSERT_NO_FATAL_FAILURE(showMain(kSingle, true));
+    ASSERT_TRUE(QTest::qWaitForWindowActive(m_window, kWindowTimeoutMs));
+    ASSERT_EQ(m_window->visibility(), QWindow::Windowed);
+    QQuickItem* bar{item("controlBar")};
+    QObject* timer{m_window->findChild<QObject*>("hideControlsTimer")};
+    ASSERT_NE(timer, nullptr);
+    const int delay{timer->property("interval").toInt()};
+    ASSERT_GT(delay, 0);
+    QObject* theme{m_engine->singletonInstance<QObject*>("MyMedia.Player", "Theme")};
+    ASSERT_NE(theme, nullptr);
+    const QColor background{theme->property("surface").value<QColor>()};
+    ASSERT_TRUE(background.isValid());
+    ASSERT_TRUE(m_controller->openPane(kFirst, m_clip));
+    ASSERT_TRUE(waitUntil([&] { return playing(kFirst) && m_controller->seekable(); }));
+    ASSERT_TRUE(QTest::qWaitForWindowActive(m_window, kWindowTimeoutMs));
+    QTest::keyClick(m_window, Qt::Key_Space);
+    ASSERT_TRUE(waitUntil([&] { return m_controller->paused() && !m_controller->outstandingLeases(); }));
+    constexpr double kRedPositionSec{1.0};
+    VideoItem* view{video(kFirst)};
+    ASSERT_NE(view, nullptr);
+    const quint64 beforeSeek{view->renderedFrames()};
+    m_controller->seekAccurate(kRedPositionSec);
+    ASSERT_TRUE(waitUntil([&] {
+        return m_controller->paused() && view->renderedFrames() > beforeSeek && view->pausedFrame().slot
+               && !m_controller->outstandingLeases()
+               && std::abs(m_controller->positionSec() - kRedPositionSec) <= kSeekToleranceSec;
+    }));
+    std::cout << "[fs-pixels] pausedSeek=" << m_controller->positionSec() << std::endl;
+    m_watchdog.setPhase("fullscreen_entry");
+    QTest::keyClick(m_window, Qt::Key_F);
+    ASSERT_TRUE(waitUntil([&] { return m_window->isActive() && m_window->property("fullscreen").toBool(); }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    const QPoint stage{qRound(m_window->width() * kStageProbe), qRound(m_window->height() * kStageProbe)};
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage));
+    ASSERT_FALSE(m_window->property("pointerOverControls").toBool());
+    ASSERT_TRUE(bar->isEnabled());
+    ASSERT_EQ(bar->opacity(), 1.0);
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    const QImage shown{captureWindow(m_window, "fullscreen_bar_shown")};
+    m_watchdog.setPhase("fullscreen_hide_and_readback");
+    ASSERT_NO_FATAL_FAILURE(waitForBarExit(m_window, bar, delay, false));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    const QImage hidden{captureWindow(m_window, "fullscreen_bar_hidden")};
+    ASSERT_NO_FATAL_FAILURE(compareBarPixels(shown, hidden, view, bar, background));
+
+    m_watchdog.setPhase("fullscreen_hover");
+    const QPoint band{stage.x(), m_window->height() - 1};
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, band));
+    ASSERT_TRUE(waitUntil([&] { return bar->isEnabled() && bar->opacity() == 1.0; }));
+    ASSERT_TRUE(m_window->property("pointerOverControls").toBool());
+    EXPECT_FALSE(m_window->property("hideTimerRunning").toBool());
+    pump(Milliseconds{delay + kEarlyToleranceMs});
+    EXPECT_TRUE(bar->isVisible());
+    EXPECT_TRUE(bar->property("interacting").toBool());
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    const QImage revealed{captureWindow(m_window, "fullscreen_bar_revealed")};
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage));
+    ASSERT_NO_FATAL_FAILURE(waitForBarExit(m_window, bar, delay, false));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    const QImage hidden2{captureWindow(m_window, "fullscreen_bar_hidden_again")};
+    ASSERT_NO_FATAL_FAILURE(compareBarPixels(revealed, hidden2, view, bar, background));
+
+    m_watchdog.setPhase("fullscreen_hit_through");
+    for (const bool fading : {false, true})
+    {
+        for (const char* name : {"btnPlay", "btnFullscreen", "progressSlider"})
+        {
+            SCOPED_TRACE(name);
+            SCOPED_TRACE(fading);
+            ASSERT_NE(item(name), nullptr);
+            const QPoint point{item(name)->mapToScene(item(name)->boundingRect().center()).toPoint()};
+            ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage + QPoint{kMotionOffset, 0}));
+            ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage));
+            ASSERT_NO_FATAL_FAILURE(waitForBarExit(m_window, bar, delay, fading));
+            QSignalSpy play{item("btnPlay"), SIGNAL(clicked())};
+            QSignalSpy full{item("btnFullscreen"), SIGNAL(clicked())};
+            QSignalSpy seek{item("progressSlider"), SIGNAL(pressedChanged())};
+            QSignalSpy moves{item("progressSlider"), SIGNAL(moved())};
+            QSignalSpy tapped{item("multiPaneStage"), SIGNAL(stageTapped())};
+            EXPECT_TRUE(play.isValid());
+            EXPECT_TRUE(full.isValid());
+            EXPECT_TRUE(seek.isValid());
+            EXPECT_TRUE(moves.isValid());
+            const double position{m_controller->positionSec()};
+            EXPECT_FALSE(item("progressBubble")->isVisible());
+            EXPECT_FALSE(m_window->property("controlsVisible").toBool());
+            EXPECT_FALSE(bar->isEnabled());
+            EXPECT_EQ(bar->isVisible(), fading);
+            std::cout << "[fs-hit] target=" << name << " point=" << point.x() << ',' << point.y()
+                      << " fading=" << fading << " visible=" << bar->isVisible()
+                      << " enabled=" << bar->isEnabled() << " opacity=" << bar->opacity() << std::endl;
+            QMouseEvent press{QEvent::MouseButtonPress, point, m_window->mapToGlobal(point),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier};
+            press.setTimestamp(static_cast<quint64>(elapsedMs(Clock::time_point{}, Clock::now())));
+            QCoreApplication::sendEvent(m_window, &press);
+            EXPECT_FALSE(bar->isEnabled());
+            QMouseEvent release{QEvent::MouseButtonRelease, point, m_window->mapToGlobal(point),
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier};
+            release.setTimestamp(press.timestamp());
+            QCoreApplication::sendEvent(m_window, &release);
+            EXPECT_TRUE(waitUntil([&] { return !tapped.isEmpty(); }, Milliseconds{kWindowTimeoutMs}));
+            std::cout << "[fs-hit] stageTapped=" << tapped.count() << " buttonClicks=" << play.count() + full.count()
+                      << " seek=" << seek.count() << " moved=" << moves.count() << " before=" << position
+                      << " after=" << m_controller->positionSec() << " playing=" << m_controller->playing() << std::endl;
+            EXPECT_EQ(tapped.count(), 1);
+            EXPECT_EQ(play.count(), 0);
+            EXPECT_EQ(full.count(), 0);
+            EXPECT_EQ(seek.count(), 0);
+            EXPECT_EQ(moves.count(), 0);
+            EXPECT_TRUE(m_window->property("fullscreen").toBool());
+            EXPECT_TRUE(m_window->property("controlsVisible").toBool());
+            EXPECT_TRUE(m_controller->playing());
+            EXPECT_NEAR(m_controller->positionSec(), position, kSeekToleranceSec);
+            m_controller->pauseAllPanes();
+            ASSERT_TRUE(waitUntil([&] { return m_controller->paused(); }));
+        }
+    }
+    m_watchdog.setPhase("fullscreen_fade_exit");
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage + QPoint{kMotionOffset, 0}));
+    ASSERT_NO_FATAL_FAILURE(waitForBarExit(m_window, bar, delay, true));
+    ASSERT_TRUE(waitUntil([&] { return bar->opacity() > 0.0 && bar->opacity() < 1.0; }, Milliseconds{kFadeBudgetMs}));
+    QTest::keyClick(m_window, Qt::Key_F);
+    EXPECT_FALSE(m_window->property("fullscreen").toBool());
+    EXPECT_EQ(bar->opacity(), 1.0);
+    EXPECT_TRUE(item("titleBar")->isVisible());
+    EXPECT_TRUE(bar->isEnabled());
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+
+    m_watchdog.setPhase("fullscreen_stationary_cursor");
+    ASSERT_EQ(m_window->visibility(), QWindow::Windowed);
+    m_window->setPosition(m_window->screen()->availableGeometry().topLeft() + QPoint{kMotionOffset, kMotionOffset});
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    QQuickItem* button{item("btnFullscreen")};
+    ASSERT_NE(button, nullptr);
+    const QPoint local{button->mapToScene(button->boundingRect().center()).toPoint()};
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, local));
+    const QPoint stationary{QCursor::pos()};
+    QSignalSpy clicks{button, SIGNAL(clicked())};
+    QTest::mouseClick(m_window, Qt::LeftButton, Qt::NoModifier, local);
+    ASSERT_EQ(clicks.count(), 1);
+    ASSERT_TRUE(waitUntil([&] { return m_window->isActive() && m_window->property("fullscreen").toBool(); }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    ASSERT_EQ(QCursor::pos(), stationary);
+    const QPoint remapped{m_window->mapFromGlobal(stationary)};
+    const bool over{bar->contains(bar->mapFromScene(remapped))};
+    std::cout << "[fs-geometry] windowedY=" << local.y() << " fullscreenY=" << remapped.y()
+              << " top=" << bar->y() << " over=" << m_window->property("pointerOverControls").toBool()
+              << " expected=" << over << std::endl;
+    EXPECT_EQ(m_window->property("pointerOverControls").toBool(), over);
+    EXPECT_EQ(m_window->property("hideTimerRunning").toBool(), !over);
+    if (over)
+    {
+        pump(Milliseconds{delay + kEarlyToleranceMs});
+        EXPECT_TRUE(bar->isVisible());
+        EXPECT_TRUE(bar->property("interacting").toBool());
+    }
+    else
+        ASSERT_NO_FATAL_FAILURE(waitForBarExit(m_window, bar, delay, false));
+    EXPECT_EQ(QCursor::pos(), stationary);
+    QTest::keyClick(m_window, Qt::Key_F);
+    ASSERT_TRUE(waitUntil([&] { return m_window->visibility() == QWindow::Windowed; }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+}
+
+TEST_F(UiVisualInteractionTest, RealMainQmlFullscreenCursorHideAndRestoreCheck)
+{
+    const DesktopCursorGuard cursorGuard{};
+    ASSERT_NO_FATAL_FAILURE(showMain(kSingle, true));
+    ASSERT_TRUE(QTest::qWaitForWindowActive(m_window, kWindowTimeoutMs));
+    EXPECT_EQ(QGuiApplication::overrideCursor(), nullptr);
+    QTest::keyClick(m_window, Qt::Key_F);
+    ASSERT_TRUE(waitUntil([&] { return m_window->isActive() && m_window->property("fullscreen").toBool(); }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    QObject* timer{m_window->findChild<QObject*>("hideControlsTimer")};
+    ASSERT_NE(timer, nullptr);
+    const int delay{timer->property("interval").toInt()};
+    ASSERT_GT(delay, kEarlyToleranceMs);
+    QQuickItem* bar{item("controlBar")};
+    QQuickItem* surface{item("controlsActivitySurface")};
+    ASSERT_NE(surface, nullptr);
+    QObject* motion{};
+    for (QObject* child : surface->children())
+        if (child->property("hovered").isValid())
+            motion = child;
+    ASSERT_NE(motion, nullptr);
+    ASSERT_NE(item("stageCursor"), nullptr);
+    const QPoint stage{qRound(m_window->width() * kStageProbe), qRound(m_window->height() * kStageProbe)};
+    const auto observe{[&](const char* phase, bool hidden) {
+        SCOPED_TRACE(phase);
+        const Qt::CursorShape shape{m_window->cursor().shape()};
+        std::cout << "[fs-cursor] phase=" << phase << " hidden=" << m_window->property("cursorHidden").toBool()
+                  << " shape=" << static_cast<int>(shape) << " blank=" << static_cast<int>(Qt::BlankCursor)
+                  << " localShape=" << item("stageCursor")->property("cursorShape").toInt()
+                  << " override=" << (QGuiApplication::overrideCursor() != nullptr)
+                  << " mode=" << m_window->visibility() << " active=" << m_window->isActive()
+                  << " hovered=" << motion->property("hovered").toBool()
+                  << " over=" << m_window->property("pointerOverControls").toBool()
+                  << " running=" << m_window->property("hideTimerRunning").toBool()
+                  << " bar=" << bar->isVisible() << std::endl;
+        EXPECT_EQ(m_window->property("cursorHidden").toBool(), hidden);
+        if (hidden)
+        {
+            EXPECT_EQ(m_window->cursor().shape(), Qt::BlankCursor);
+            EXPECT_TRUE(motion->property("hovered").toBool());
+            EXPECT_FALSE(m_window->property("pointerOverControls").toBool());
+        }
+        else
+            EXPECT_NE(m_window->cursor().shape(), Qt::BlankCursor);
+        EXPECT_EQ(QGuiApplication::overrideCursor(), nullptr);
+    }};
+    const auto hide{[&](const char* phase) {
+        SCOPED_TRACE(phase);
+        ASSERT_TRUE(m_window->isActive());
+        ASSERT_TRUE(m_window->property("fullscreen").toBool());
+        ASSERT_TRUE(waitUntil([&] {
+            return motion->property("hovered").toBool()
+                   && !m_window->property("pointerOverControls").toBool();
+        }));
+        ASSERT_NO_FATAL_FAILURE(waitForBarExit(m_window, bar, delay, false));
+        observe(phase, true);
+    }};
+
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage));
+    ASSERT_TRUE(waitUntil([&] {
+        return motion->property("hovered").toBool()
+               && !m_window->property("pointerOverControls").toBool();
+    }));
+    ASSERT_NO_FATAL_FAILURE(hide("stage_idle"));
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage + QPoint{kMotionOffset, 0}));
+    observe("motion", false);
+    EXPECT_TRUE(bar->isEnabled());
+    for (const char* layer : {"contextOpen", "drawerOpen", "consoleOpen"})
+    {
+        SCOPED_TRACE(layer);
+        ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage));
+        ASSERT_NO_FATAL_FAILURE(hide(layer));
+        const QString name{QString::fromLatin1(layer)};
+        if (name == "contextOpen")
+            QTest::mouseClick(m_window, Qt::RightButton, Qt::NoModifier, stage);
+        else if (name == "consoleOpen")
+            QTest::keyClick(m_window, Qt::Key_M, Qt::ControlModifier | Qt::ShiftModifier);
+        else
+            ASSERT_TRUE(m_window->setProperty("drawerOpen", true));
+        EXPECT_TRUE(m_window->property(layer).toBool());
+        observe("overlay_open", false);
+        EXPECT_FALSE(m_window->property("hideTimerRunning").toBool());
+        if (name != "drawerOpen")
+        {
+            ASSERT_TRUE(waitUntil([&] {
+                QObject* popup{m_window->findChild<QObject*>(name == "contextOpen" ? "stageContextMenu" : "concurrencyConsole")};
+                return popup && popup->property("opened").toBool();
+            }));
+        }
+        QTest::keyClick(m_window, Qt::Key_Escape);
+        ASSERT_TRUE(waitUntil([&] { return !m_window->property(layer).toBool(); }));
+    }
+
+    ASSERT_NO_FATAL_FAILURE(hide("before_leave"));
+    QQuickWindow cover{};
+    cover.setColor(QColor{Qt::darkGray});
+    cover.setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
+                   | Qt::WindowDoesNotAcceptFocus);
+    const QPoint coverOrigin{m_window->mapToGlobal(m_window->contentItem()->boundingRect().center().toPoint())};
+    cover.setGeometry(QRect{coverOrigin, kHelperSize});
+    cover.show();
+    cover.raise();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(&cover, kWindowTimeoutMs));
+    bool swapped{};
+    QObject frameReceiver{};
+    QObject::connect(&cover, &QQuickWindow::frameSwapped, &frameReceiver, [&] { swapped = true; });
+    cover.update();
+    ASSERT_TRUE(waitUntil([&] { return swapped; }, Milliseconds{kWindowTimeoutMs}));
+    ASSERT_TRUE(waitUntil([&] {
+        return QGuiApplication::topLevelAt(cover.geometry().center()) == &cover;
+    }, Milliseconds{kWindowTimeoutMs}));
+    QCursor::setPos(cover.geometry().center());
+    ASSERT_TRUE(waitUntil([&] {
+        return QCursor::pos() == cover.geometry().center()
+               && QGuiApplication::topLevelAt(QCursor::pos()) == &cover;
+    }, Milliseconds{kWindowTimeoutMs}));
+    QCoreApplication::processEvents();
+    std::cout << "[fs-cursor] cover cursor=" << QCursor::pos().x() << ',' << QCursor::pos().y()
+              << " top=" << QGuiApplication::topLevelAt(QCursor::pos())
+              << " cover=" << &cover << " active=" << m_window->isActive()
+              << " hovered=" << motion->property("hovered").toBool() << std::endl;
+    ASSERT_TRUE(waitUntil([&] { return !motion->property("hovered").toBool(); }));
+    EXPECT_TRUE(m_window->isActive());
+    observe("pointer_outside", false);
+    EXPECT_NE(cover.cursor().shape(), Qt::BlankCursor);
+    cover.close();
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage));
+    ASSERT_TRUE(waitUntil([&] {
+        return motion->property("hovered").toBool()
+               && !m_window->property("pointerOverControls").toBool();
+    }));
+    ASSERT_NO_FATAL_FAILURE(hide("before_deactivate"));
+    QWindow auxiliary{};
+    auxiliary.setGeometry(QRect{m_window->mapToGlobal(m_window->contentItem()->boundingRect().center().toPoint()), kHelperSize});
+    auxiliary.show();
+    auxiliary.requestActivate();
+    ASSERT_TRUE(QTest::qWaitForWindowActive(&auxiliary, kWindowTimeoutMs));
+    ASSERT_FALSE(m_window->isActive());
+    observe("deactivated", false);
+    EXPECT_FALSE(m_window->property("hideTimerRunning").toBool());
+    auxiliary.close();
+    m_window->requestActivate();
+    ASSERT_TRUE(QTest::qWaitForWindowActive(m_window, kWindowTimeoutMs));
+    observe("reactivated", false);
+    ASSERT_TRUE(m_window->property("hideTimerRunning").toBool());
+    pump(Milliseconds{delay - kEarlyToleranceMs});
+    EXPECT_TRUE(m_window->property("controlsVisible").toBool());
+    ASSERT_NO_FATAL_FAILURE(hide("after_reactivation"));
+    m_window->showMinimized();
+    ASSERT_TRUE(waitUntil([&] { return m_window->visibility() == QWindow::Minimized; }));
+    observe("minimized", false);
+    EXPECT_FALSE(m_window->property("hideTimerRunning").toBool());
+    m_window->showNormal();
+    m_window->requestActivate();
+    ASSERT_TRUE(QTest::qWaitForWindowActive(m_window, kWindowTimeoutMs));
+    observe("restored", false);
+    EXPECT_FALSE(m_window->property("hideTimerRunning").toBool());
+    QTest::keyClick(m_window, Qt::Key_F);
+    ASSERT_TRUE(waitUntil([&] { return m_window->isActive() && m_window->property("fullscreen").toBool(); }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage));
+    ASSERT_NO_FATAL_FAILURE(hide("before_exit"));
+    QTest::keyClick(m_window, Qt::Key_F);
+    ASSERT_FALSE(m_window->property("fullscreen").toBool());
+    observe("windowed", false);
+    QTest::keyClick(m_window, Qt::Key_F);
+    ASSERT_TRUE(waitUntil([&] { return m_window->isActive() && m_window->property("fullscreen").toBool(); }));
+    ASSERT_NO_FATAL_FAILURE(nextSwap());
+    ASSERT_NO_FATAL_FAILURE(placeCursor(m_window, stage));
+    ASSERT_NO_FATAL_FAILURE(hide("before_direct_close"));
+    ASSERT_TRUE(m_window->close());
+    EXPECT_EQ(QGuiApplication::overrideCursor(), nullptr);
+    EXPECT_NE(m_window->cursor().shape(), Qt::BlankCursor);
+    QWindow following{};
+    following.setGeometry(QRect{coverOrigin, kHelperSize});
+    following.show();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(&following, kWindowTimeoutMs));
+    EXPECT_NE(following.cursor().shape(), Qt::BlankCursor);
+    EXPECT_EQ(QGuiApplication::overrideCursor(), nullptr);
+    std::cout << "[fs-cursor] after_close shape=" << static_cast<int>(m_window->cursor().shape())
+              << " next=" << static_cast<int>(following.cursor().shape())
+              << " override=" << (QGuiApplication::overrideCursor() != nullptr) << std::endl;
 }
 } // namespace
