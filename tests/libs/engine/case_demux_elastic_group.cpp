@@ -150,6 +150,26 @@ protected:
     static inline std::unique_ptr<mymedia::tests::ScopedTestFile> m_clip{};
 };
 
+TEST_F(DemuxElasticGroupTest, QueuedSynchronousOpenReturnsResourceExhaustedAtDeadline)
+{
+    ElasticGroupConfig config{kSingleWorker, kSingleWorker};
+    config.openQueueTimeout = kRoleExitDuration;
+    ThreadManager threads{config};
+    DemuxElasticGroup group{threads};
+    auto gate{std::make_shared<std::promise<void>>()};
+    auto started{std::make_shared<std::promise<void>>()};
+    ASSERT_TRUE(group.submitOpen({}, [gate, started] {
+        started->set_value();
+        gate->get_future().wait_for(kSafetyRelease);
+    }));
+    ASSERT_EQ(started->get_future().wait_for(kWaitLimit), std::future_status::ready);
+    const Clock::time_point start{Clock::now()};
+    const mymedia::base::Status result{group.open(std::make_shared<FFmpegFileSource>(), m_clip->path(), {})};
+    gate->set_value();
+    EXPECT_EQ(result.code, mymedia::base::ErrorCode::ResourceExhausted);
+    EXPECT_LT(Clock::now() - start, kLocalDeadline);
+}
+
 TEST_F(DemuxElasticGroupTest, TwoSlowBlockingTasksDoNotStarveLocalFilesAndSeek)
 {
     std::array<PacketProbe, kLocalFiles> probes{};

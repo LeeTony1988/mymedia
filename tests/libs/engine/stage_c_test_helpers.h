@@ -5,6 +5,7 @@
 #include <mymedia/engine/source_manager.h>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -15,11 +16,19 @@ namespace mymedia::tests
 class MockPushSource final : public engine::IMediaSource
 {
 public:
-    explicit MockPushSource(engine::MediaInfo info = {}, bool live = true, bool seekable = false) : m_info{std::move(info)}, m_live{live}, m_seekable{seekable} {}
+    explicit MockPushSource(engine::MediaInfo info = {}, bool live = true, bool seekable = false,
+        engine::SourceDeliveryMode deliveryMode = engine::SourceDeliveryMode::PullBatch,
+        bool explicitDeliveryMode = false)
+        : m_info{std::move(info)}
+        , m_live{live}
+        , m_seekable{seekable}
+        , m_deliveryMode{explicitDeliveryMode ? deliveryMode
+              : (live ? engine::SourceDeliveryMode::PushAsync : engine::SourceDeliveryMode::PullBatch)}
+    {}
 
     engine::SourceCapabilities capabilities() const noexcept override
     {
-        return {m_live ? engine::SourceDeliveryMode::PushAsync : engine::SourceDeliveryMode::PullBatch, m_live, m_seekable, false, 0.0};
+        return {m_deliveryMode, m_live, m_seekable, false, m_info.durationSec};
     }
     engine::MediaInfo mediaInfo() const override { return m_info; }
     base::Status attachSink(engine::IMediaPacketSink* sink, engine::StreamEpoch epoch) override
@@ -29,11 +38,17 @@ public:
             return base::Status::Error(base::ErrorCode::InvalidArgument, "sink already attached");
         m_sink = sink;
         m_epoch = epoch;
-        return base::Status::Ok();
+        return m_afterAttach ? m_afterAttach() : base::Status::Ok();
     }
     void detachSink() noexcept override
     {
+        detachSinkIf(nullptr);
+    }
+    void detachSinkIf(engine::IMediaPacketSink* expected) noexcept override
+    {
         std::lock_guard lock{m_mutex};
+        if (expected && m_sink != expected)
+            return;
         m_sink = nullptr;
         ++m_detachCount;
     }
@@ -53,6 +68,13 @@ public:
     void setDemandActive(bool active) noexcept override { m_demandActive.store(active); }
     void cancel() noexcept override { m_cancelled.store(true); }
 
+    std::function<base::Status()> m_afterAttach{};
+    void discontinuity()
+    {
+        std::lock_guard lock{m_mutex};
+        if (m_sink)
+            m_sink->onDiscontinuity();
+    }
     void emitConfig(uint64_t epoch)
     {
         emitConfig(m_info, epoch);
@@ -91,6 +113,7 @@ private:
     std::atomic<std::size_t> m_detachCount{0};
     bool m_live{true};
     bool m_seekable{};
+    engine::SourceDeliveryMode m_deliveryMode{engine::SourceDeliveryMode::PushAsync};
 };
 
 inline engine::MediaPacket makeTestPacket(std::size_t size, bool key, uint64_t configEpoch = 1,

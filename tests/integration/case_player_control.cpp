@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include <gtest/gtest.h>
 #include <mymedia/engine/player.h>
 #include <algorithm>
@@ -610,6 +611,76 @@ TEST_F(PlayerControlTest, WorkerObserverCanStopOrDestroyPlayerAndReleaseAudio)
             EXPECT_EQ(player->state(), PlayerState::Stopped);
         }
     }
+}
+
+TEST_F(PlayerControlTest, ThrowingVideoSinkStopsPumpAndAllowsReopen)
+{
+    struct ThrowingSink final : IVideoSink
+    {
+        void onVideoFrame(VideoFrame) override
+        {
+            m_called.set_value();
+            throw std::runtime_error{"Video sink rejected frame"};
+        }
+        std::promise<void> m_called{};
+    } sink{};
+    Player player{};
+    ASSERT_TRUE(player.open(m_videoOnly, &sink, nullptr).ok());
+    ASSERT_TRUE(player.start().ok());
+    ASSERT_EQ(sink.m_called.get_future().wait_for(kTimeout), std::future_status::ready);
+    const Clock::time_point deadline{Clock::now() + kTimeout};
+    while (player.state() != PlayerState::Stopped && Clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_EQ(player.state(), PlayerState::Stopped);
+    player.stop();
+    ASSERT_TRUE(player.open(m_videoOnly, &m_video, nullptr).ok());
+    player.stop();
+}
+
+TEST_F(PlayerControlTest, SeekCommitWaitsForInFlightDeliveryAndFencesLaterFrames)
+{
+    struct BlockingSink final : IVideoSink
+    {
+        void onVideoFrame(VideoFrame frame) override
+        {
+            if (m_first.exchange(false))
+            {
+                m_entered.set_value();
+                m_resume.get_future().wait_for(kTimeout);
+            }
+            if (frame.epoch < m_floor.load())
+                ++m_stale;
+            if (frame.epoch > kInitialEpoch && !m_landed.exchange(true))
+                m_landing.set_value(frame.epoch);
+        }
+        std::atomic<bool> m_first{true};
+        std::atomic<bool> m_landed{};
+        std::atomic<StreamEpoch> m_floor{kInitialEpoch};
+        std::atomic<unsigned> m_stale{};
+        std::promise<void> m_entered{}, m_resume{};
+        std::promise<StreamEpoch> m_landing{};
+    } sink{};
+    Player player{};
+    ASSERT_TRUE(player.open(m_videoOnly, &sink, nullptr).ok());
+    ASSERT_TRUE(player.start().ok());
+    ASSERT_EQ(sink.m_entered.get_future().wait_for(kTimeout), std::future_status::ready);
+    auto seek{std::async(std::launch::async, [&] {
+        const base::Status status{player.seek(kSingleTrackTarget)};
+        sink.m_floor = player.stats().epoch;
+        return status;
+    })};
+    const Clock::time_point deadline{Clock::now() + kStopLimit};
+    while (player.stats().epoch == kInitialEpoch && Clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_GT(player.stats().epoch, kInitialEpoch);
+    EXPECT_EQ(seek.wait_for(0ms), std::future_status::timeout);
+    sink.m_resume.set_value();
+    ASSERT_TRUE(seek.get().ok());
+    std::future<StreamEpoch> landing{sink.m_landing.get_future()};
+    ASSERT_EQ(landing.wait_for(kTimeout), std::future_status::ready);
+    EXPECT_EQ(landing.get(), sink.m_floor.load());
+    player.stop();
+    EXPECT_EQ(sink.m_stale.load(), 0U);
 }
 
 TEST_F(PlayerControlTest, PumpCallbackStopsAndReleasesAudio)

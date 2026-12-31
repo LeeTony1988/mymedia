@@ -7,6 +7,7 @@
 #ifdef MYMEDIA_TEST_PROTOCOL
 #include "integration/stage_c_media.h"
 #endif
+#include <stdexcept>
 #include <iostream>
 #include <gtest/gtest.h>
 #include <chrono>
@@ -352,6 +353,51 @@ TEST(StreamRecorderTest, StreamRecorderToleratesEquivalentConfigTransition)
               << " decoded=" << width << 'x' << height << '\n';
 }
 #endif
+
+TEST(StreamRecorderTest, PartialAttachmentFailureAndExceptionRevokeOnlyAttemptedSink)
+{
+    const ScopedTestFile file{"partial.mp4"};
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::StreamRecorder recorder{};
+    for (const bool throws : {false, true})
+    {
+        source->m_afterAttach = [throws] {
+            if (throws)
+                throw std::runtime_error{"Partial attachment"};
+            return base::Status::Error(base::ErrorCode::OpenFailed, "Partial attachment");
+        };
+        const std::size_t before{source->detachCount()};
+        EXPECT_FALSE(recorder.start(source, file.path()).ok());
+        EXPECT_EQ(source->detachCount(), before + 1U);
+        EXPECT_FALSE(file.hasPartialFile());
+    }
+    source->m_afterAttach = {};
+    engine::LiveStreamHub hub{};
+    ASSERT_TRUE(hub.start(source).ok());
+    const std::shared_ptr<engine::IMediaSource> view{hub.subscribe()};
+    CaptureSink first{};
+    ASSERT_TRUE(view->attachSink(&first, engine::kInitialEpoch).ok());
+    EXPECT_FALSE(recorder.start(view, file.path()).ok());
+    EXPECT_EQ(hub.stats().subscriberCount, 1U);
+    view->detachSink();
+}
+
+TEST(LiveStreamHubTest, DiscontinuityDropsPreviousGopUntilNextKeyWithoutChangingConfig)
+{
+    constexpr std::size_t kPacketBytes{16U};
+    auto source{std::make_shared<MockPushSource>(videoInfo())};
+    engine::LiveStreamHub hub{};
+    ASSERT_TRUE(hub.start(source).ok());
+    source->emitConfig(engine::kInitialEpoch);
+    source->emit(makeTestPacket(kPacketBytes, true));
+    EXPECT_EQ(hub.stats().gopPackets, 1U);
+    source->discontinuity();
+    source->emit(makeTestPacket(kPacketBytes, false));
+    EXPECT_EQ(hub.stats().gopPackets, 0U);
+    EXPECT_EQ(hub.stats().configEpoch, engine::kInitialEpoch);
+    source->emit(makeTestPacket(kPacketBytes, true));
+    EXPECT_EQ(hub.stats().gopPackets, 1U);
+}
 
 TEST(StreamRecorderTest, StreamRecorderZeroPacketCancelLeavesNoPublishedOrTemporaryFile)
 {

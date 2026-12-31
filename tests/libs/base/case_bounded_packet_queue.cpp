@@ -491,6 +491,18 @@ TEST(BoundedPacketQueueTest, LocalOversizedPacketOccupiesQueueAloneAndDrainResto
     EXPECT_EQ(queue.stats().peakItems, 1U);
 }
 
+TEST(BoundedPacketQueueTest, HardAdmissionRejectsEvenFirstPacketAndKeepsExistingGop)
+{
+    constexpr std::size_t kHardLimit{mymedia::base::kHardPacketAdmissionBytes};
+    BoundedPacketQueue<TestPacket> queue{{}, PacketQueueOverflowPolicy::DropToNextKeyFrame};
+    EXPECT_FALSE(queue.tryPush(makePacket(1U, kHardLimit + 1U, kPacketDurationSec, true)));
+    ASSERT_TRUE(queue.tryPush(makePacket(1U, kHardLimit, kPacketDurationSec, true)));
+    EXPECT_FALSE(queue.tryPush(makePacket(1U, kHardLimit + 1U, kPacketDurationSec, true)));
+    EXPECT_EQ(queue.stats().peakBytes, kHardLimit);
+    EXPECT_EQ(queue.stats().bytes, kHardLimit);
+    EXPECT_EQ(queue.stats().rejectedOversize, 2U);
+}
+
 TEST(BoundedPacketQueueTest, LocalWatermarkChangePreservesPendingPacketsInOrder)
 {
     constexpr int kQueuedPackets{4};

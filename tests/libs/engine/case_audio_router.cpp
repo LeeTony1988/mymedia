@@ -425,6 +425,32 @@ TEST(AudioRouterTest, AsyncRetirementStopsMixingAndDefersSlotReuseUntilCallbackR
     ASSERT_NO_FATAL_FAILURE(verifyQuietMix(kTrackCount));
 }
 
+TEST(AudioRouterTest, SilentConsumptionPublishesClockAndEpochImmediatelyInvalidatesIt)
+{
+    AudioRouter router{};
+    const AudioTrackId track{router.registerTrack()};
+    const AudioTrackId other{router.registerTrack()};
+    router.setMixMode(AudioMixMode::MixAll);
+    Block output{};
+    AudioPcmChunk chunk{tone(kQuiet)};
+    double last{kInvalidPts};
+    for (const bool muted : {true, false})
+    {
+        router.setTrackMuted(track, muted);
+        router.setTrackSolo(other, !muted);
+        ASSERT_TRUE(router.tryPushChunk(track, chunk));
+        router.renderBlockForTest(output.data(), chunk.frameCount, kLatencySec);
+        const AudioClockSnapshot snapshot{router.readTrackClockSnapshot(track)};
+        ASSERT_TRUE(snapshot.valid);
+        EXPECT_TRUE(!isValidPts(last) || snapshot.ptsSec > last);
+        last = snapshot.ptsSec;
+        chunk.startMediaPtsSec += kStartPts;
+        chunk.endMediaPtsSec += kStartPts;
+    }
+    router.advanceMinStreamEpoch(track, kNextEpoch);
+    EXPECT_FALSE(router.readTrackClockSnapshot(track).valid);
+}
+
 TEST(AudioRouterTest, MutedTracksDrainAtDeviceRateAndPausedTracksRetainAudio)
 {
     AudioRouter router{};

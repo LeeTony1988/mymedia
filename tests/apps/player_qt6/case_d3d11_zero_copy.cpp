@@ -1,3 +1,4 @@
+#include "d3d11_frame_importer.h"
 #include "host_d3d11.h"
 #include "multi_pane_controller.h"
 #include "pane_object.h"
@@ -679,10 +680,29 @@ TEST(D3D11ZeroCopyTest, RendererCachesQtAdapterLuidPerRhiAcrossFramesAndSurfaces
     closeDesktopRoutes(controller);
 }
 
+TEST(D3D11ZeroCopyTest, ContinuousTimeoutRecoversOncePerRouteUntilSuccessfulPresentation)
+{
+    using Result = D3D11FrameImporter::ReadResult;
+    constexpr std::chrono::seconds kStall{1};
+    const D3D11FrameImporter::Clock::time_point start{};
+    D3D11FrameImporter stalled{}, healthy{};
+    EXPECT_EQ(stalled.timeout(false, start), Result::Skip);
+    stalled.newPublication();
+    EXPECT_EQ(stalled.timeout(false, start + kStall), Result::Recover);
+    EXPECT_EQ(healthy.timeout(false, start + kStall), Result::Skip);
+    EXPECT_EQ(stalled.timeout(false, start + kStall + kStall), Result::Skip);
+    stalled.presented();
+    EXPECT_EQ(stalled.timeout(false, start + kStall + kStall), Result::Skip);
+    EXPECT_EQ(stalled.timeout(false, start + kStall + kStall + kStall), Result::Recover);
+    EXPECT_EQ(healthy.timeout(true, start), Result::Retry);
+}
+
 TEST(D3D11ZeroCopyTest, RendererAcquireSyncTimeoutSkipsFrameWithoutPermanentFallback)
 {
     if (!hasDesktopD3D11())
         GTEST_SKIP() << "Requires a desktop Direct3D11 window";
+    VideoItem::resetRenderTelemetry(true);
+    const auto stopTiming{qScopeGuard([] { VideoItem::resetRenderTelemetry(false); })};
     constexpr int kHoldMs{25};
     constexpr uint64_t kAvailableKey{};
     HostD3D11Device host{};
@@ -717,7 +737,7 @@ TEST(D3D11ZeroCopyTest, RendererAcquireSyncTimeoutSkipsFrameWithoutPermanentFall
     };
     ASSERT_TRUE(QTest::qWaitFor([&] { return hold.isValid(); }, kWarmupMs));
     const bool skipped{QTest::qWaitFor([&] {
-        return blockedLease.expired() && !item.hasGpuLease() && !item.gpuZeroCopyActive();
+        return blockedLease.expired() && !item.hasPendingGpuFrame() && !item.gpuZeroCopyActive();
     }, kWarmupMs)};
     const quint64 after{item.renderedFrames()};
     if (hold.elapsed() < kHoldMs)
@@ -725,6 +745,8 @@ TEST(D3D11ZeroCopyTest, RendererAcquireSyncTimeoutSkipsFrameWithoutPermanentFall
     ASSERT_EQ(mutex->ReleaseSync(kAvailableKey), S_OK);
     item.m_inspect = {};
     EXPECT_TRUE(skipped);
+    EXPECT_GT(VideoItem::renderTelemetry().readTimeouts, 0U);
+    EXPECT_EQ(VideoItem::renderTelemetry().syncFailures, 0U);
     EXPECT_EQ(after, before);
     ASSERT_TRUE(QTest::qWaitFor([&] {
         return item.renderedFrames() >= before + kMinimumFrames && item.gpuZeroCopyActive();
@@ -1296,12 +1318,12 @@ void checkCropAndSnapshot(const QSize& size, int codedHeight)
     const uint32_t paused{runtime.stats().outstandingLeases};
     const PlaybackSessionStats stats{session->stats()};
     std::cout << "[D3D11] beforePause=" << before << " afterPause=" << paused
-              << " snapshot=" << static_cast<bool>(item.pausedFrame().slot) << " itemLease=" << item.hasGpuLease()
+              << " snapshot=" << static_cast<bool>(item.pausedFrame().slot) << " itemLease=" << item.hasPendingGpuFrame()
               << " lastLeaseExpired=" << lastLease.expired()
               << " decoded=" << stats.decodedVideoFrames << " presented=" << stats.presentedVideoFrames
               << " dropped=" << stats.droppedVideoFrames << std::endl;
     EXPECT_TRUE(item.pausedFrame().slot);
-    EXPECT_FALSE(item.hasGpuLease());
+    EXPECT_FALSE(item.hasPendingGpuFrame());
     EXPECT_TRUE(lastLease.expired());
     EXPECT_EQ(paused, 0U);
     checkRed(grabFrame(), "paused", size);

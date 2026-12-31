@@ -376,6 +376,7 @@ TEST(StageCLiveFanoutTest, RtspInBandSpsReconnectSuppressesDegradedConfigAndPres
         << recorder.stats().lastError.message;
     const uint64_t before{recorder.stats().writtenPackets};
     const uint64_t epoch{hub.stats().configEpoch};
+    const uint64_t timeline{preview->stats().streamEpoch};
     const engine::MediaInfo complete{client->mediaInfo()};
     ASSERT_EQ(complete.video.width, stage_c::kWidth);
     ASSERT_EQ(complete.video.height, stage_c::kHeight);
@@ -396,6 +397,7 @@ TEST(StageCLiveFanoutTest, RtspInBandSpsReconnectSuppressesDegradedConfigAndPres
     ASSERT_TRUE(waitFor([&] { return recorder.stats().writtenPackets >= before + kFirstGopPackets; }))
         << recorder.stats().lastError.message;
     EXPECT_EQ(hub.stats().configEpoch, epoch);
+    EXPECT_GT(preview->stats().streamEpoch, timeline);
     EXPECT_FALSE(std::filesystem::exists(output));
     const base::Status stopped{recorder.stop()};
     ASSERT_TRUE(stopped.ok()) << stopped.message;

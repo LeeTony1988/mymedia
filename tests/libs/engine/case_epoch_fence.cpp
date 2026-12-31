@@ -1,4 +1,5 @@
 #include <SDL2/SDL.h>
+#include <type_traits>
 #include <gtest/gtest.h>
 #include <mymedia/audio_sdl/sdl_audio_output.h>
 #include <mymedia/base/status.h>
@@ -884,7 +885,7 @@ struct Source final : IMediaSource
 
     SourceCapabilities capabilities() const noexcept override
     {
-        return {SourceDeliveryMode::PushAsync, m_live, !m_live, true, m_info.durationSec};
+        return {m_deliveryMode, m_live, !m_live, true, m_info.durationSec};
     }
     MediaInfo mediaInfo() const override { return m_info; }
     Status attachSink(IMediaPacketSink* sink, StreamEpoch epoch) override
@@ -917,6 +918,7 @@ struct Source final : IMediaSource
     MediaInfo m_info{};
     StreamEpoch m_epoch{};
     bool m_live{};
+    SourceDeliveryMode m_deliveryMode{SourceDeliveryMode::PushAsync};
     unsigned m_seeks{};
     std::function<Status()> m_attach{};
     std::function<void()> m_cancel{};
@@ -1106,21 +1108,52 @@ TEST_F(EpochFenceTest, FailedAttachClosesBorrowedOutputBeforeReturn)
     EXPECT_EQ(session->state(), PlayerState::Stopped);
 }
 
-TEST_F(EpochFenceTest, NullRuntimeIsInert)
+TEST_F(EpochFenceTest, UnsupportedPullSourceIsRejectedBeforeAttachmentAndSessionCanReopen)
 {
-    PlaybackSession session{nullptr};
-    EXPECT_FALSE(session.open(m_longClip).ok());
-    EXPECT_FALSE(session.openWithSource(std::make_shared<Source>()).ok());
-    EXPECT_FALSE(session.start().ok());
-    EXPECT_FALSE(session.pause().ok());
-    EXPECT_FALSE(session.resume().ok());
-    EXPECT_FALSE(session.replay().ok());
-    EXPECT_FALSE(session.seek(kSeekMinTargetSec).ok());
-    session.setVisible(false);
-    session.setAudioAudible(true);
-    session.setDecodeTierPolicy(DecodeTierPolicy::LockSuspended);
-    EXPECT_EQ(session.pollDueFrame(steadyNowSeconds()).result, FramePollResult::NoChange);
-    session.close();
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    source->m_deliveryMode = SourceDeliveryMode::PullBatch;
+    source->m_attach = [] { ADD_FAILURE() << "Unexpected attachment"; return Status::Ok(); };
+    EXPECT_EQ(session->openWithSource(source).code, ErrorCode::NotSupported);
+    EXPECT_EQ(source->m_sink, nullptr);
+    source->m_attach = {};
+    source->m_deliveryMode = SourceDeliveryMode::PushAsync;
+    EXPECT_TRUE(session->openWithSource(source).ok());
+}
+
+TEST_F(EpochFenceTest, ReadingRuntimeStatsDoesNotReclaimOpenedPushQueue)
+{
+    constexpr uint64_t kForceModeratePressureBytes{1U};
+    constexpr int kQueries{16};
+    EngineRuntimeConfig config{};
+    config.softMemoryBudgetBytes = kForceModeratePressureBytes;
+    config.hardMemoryBudgetBytes = 0;
+    EngineRuntime runtime{config};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    ASSERT_NE(session, nullptr);
+    auto source{std::make_shared<Source>()};
+    source->selectVideo();
+    source->m_live = true;
+    ASSERT_TRUE(session->openWithSource(source).ok());
+    MediaPacket packet{};
+    packet.mediaType = MediaType::Video;
+    packet.isKeyFrame = true;
+    ASSERT_TRUE(source->m_sink->onPacket(packet));
+    ASSERT_EQ(session->stats().queuedPacketItems, 1U);
+    for (int query{}; query < kQueries; ++query)
+        (void)runtime.stats();
+    EXPECT_EQ(session->stats().queuedPacketItems, 1U);
+}
+
+TEST_F(EpochFenceTest, OnlyRuntimeFactoryCanConstructSessions)
+{
+    static_assert(!std::is_constructible_v<PlaybackSession, std::shared_ptr<void>>);
+    static_assert(!std::is_constructible_v<PlaybackSession, std::shared_ptr<EngineRuntime>>);
+    EngineRuntime runtime{};
+    ASSERT_NE(runtime.createSession(), nullptr);
+    runtime.shutdown();
+    EXPECT_EQ(runtime.createSession(), nullptr);
 }
 
 TEST_F(EpochFenceTest, LockedSuspensionParksVisibleVodUntilPromotion)
@@ -1224,6 +1257,38 @@ TEST_F(EpochFenceTest, FailedProfileKeepsOldPacketsAndLiveRestoreDoesNotSeek)
     ASSERT_TRUE(source->m_sink->onPacket(packet));
     EXPECT_EQ(session->stats().queuedPacketItems, 1U);
     EXPECT_EQ(session->stats().droppedStalePackets, 0U);
+}
+
+TEST_F(EpochFenceTest, AsyncCloseRevokesBeforeBlockingCancelAndShutdownTracksReclamation)
+{
+    constexpr auto kShutdownUpperBound{2500ms};
+    constexpr auto kSafetyRelease{6s};
+    std::promise<void> cancelled{};
+    std::promise<void> release{};
+    const std::shared_future<void> gate{release.get_future()};
+    EngineRuntime runtime{};
+    const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
+    auto source{std::make_shared<Source>()};
+    source->m_live = true;
+    source->m_cancel = [&] {
+        cancelled.set_value();
+        gate.wait_for(kSafetyRelease);
+    };
+    ASSERT_TRUE(session->openWithSource(source).ok());
+    ASSERT_TRUE(session->start().ok());
+    const Clock::time_point start{Clock::now()};
+    session->closeAsync();
+    EXPECT_LT(Clock::now() - start, kBlockedProbe);
+    EXPECT_EQ(cancelled.get_future().wait_for(kCloseTimeoutBudget), std::future_status::ready);
+    EXPECT_FALSE(source->m_sink->onPacket({}));
+    runtime.shutdown();
+    EXPECT_LT(Clock::now() - start, kShutdownUpperBound);
+    EXPECT_EQ(runtime.shutdownState(), ShutdownState::Reclaiming);
+    EXPECT_FALSE(runtime.isShutdownComplete());
+    release.set_value();
+    runtime.shutdown();
+    EXPECT_TRUE(runtime.isShutdownComplete());
+    EXPECT_EQ(source->m_sink, nullptr);
 }
 
 TEST_F(EpochFenceTest, ShutdownCancelsPendingAttachBeforeWaitingForOpen)

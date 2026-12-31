@@ -1,4 +1,5 @@
 #include "integration/scoped_test_file.h"
+#include <mymedia/engine/engine_runtime.h>
 #include "stage_c_test_helpers.h"
 #include "integration/stage_b_media.h"
 #if defined(MYMEDIA_TEST_PROTOCOL) && defined(_WIN32)
@@ -161,9 +162,10 @@ TEST(SourceManagerTest, RedactUrlForLogMasksCredentialsAndSensitiveQueryParams)
     const std::string redacted{engine::redactUrlForLog(url)};
     EXPECT_EQ(redacted.find("rtmp://"), 0U);
     EXPECT_NE(redacted.find("10.0.0.1:1935/live/ch1"), std::string::npos);
-    EXPECT_NE(redacted.find("view=hd"), std::string::npos);
+    EXPECT_EQ(redacted.find("view=hd"), std::string::npos);
     for (const std::string secret : {"admin:supersecret", "abc123", "deadbeef", "xyz", "p1", "s1", "tok#frag"})
         EXPECT_EQ(redacted.find(secret), std::string::npos) << redacted;
+    EXPECT_EQ(redacted.find("#frag"), std::string::npos);
 }
 
 TEST(SourceManagerTest, SingleFlightMergesConcurrentLiveOpensIntoOneUpstream)
@@ -261,6 +263,21 @@ TEST(SourceManagerTest, StartLiveRecordingSharesLiveHubAndRejectsVodOrExistingPa
     engine::SourceManager vodManager{vodFactory};
     EXPECT_EQ(vodManager.startLiveRecording("file:///tmp/sample.mp4", output.string(), rejected).code,
               base::ErrorCode::NotSupported);
+}
+
+TEST(SourceManagerTest, RecordingStopsWithBoundRuntimeAndCannotEscapeItsShutdown)
+{
+    auto runtime{std::make_shared<engine::EngineRuntime>()};
+    engine::SourceManager manager{std::make_shared<CountingFactory>(true)};
+    manager.bindRuntime(runtime);
+    const ScopedTestFile file{"runtime-managed.mp4"};
+    const std::string url{"rtmp://127.0.0.1:1935/live/cam1"};
+    std::shared_ptr<engine::StreamRecorder> recorder{};
+    ASSERT_TRUE(manager.startLiveRecording(url, file.path(), recorder).ok());
+    runtime->shutdown();
+    EXPECT_FALSE(recorder->isRunning());
+    EXPECT_EQ(manager.startLiveRecording(url, file.path(), recorder).code, base::ErrorCode::Aborted);
+    EXPECT_FALSE(recorder);
 }
 
 TEST(SourceManagerTest, ReopensLiveUrlAfterFinishedHubEvenWhileOldLeaseAlive)

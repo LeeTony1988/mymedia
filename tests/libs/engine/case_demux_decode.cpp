@@ -251,6 +251,21 @@ protected:
     }
 };
 
+TEST_F(DemuxDecodeTest, DeviceHealthPollReturnsLatchedReasonDuringSubmission)
+{
+    constexpr std::chrono::seconds kProbeDeadline{1};
+    constexpr int32_t kSimulatedLoss{-1};
+    engine::HwDeviceContext device{1U};
+    device.setDeviceRemovedReasonForTest(kSimulatedLoss);
+    std::future<int32_t> poll{};
+    {
+        engine::HwDeviceContext::DeviceLock submit{&device};
+        poll = std::async(std::launch::async, [&device] { return device.pollDeviceRemovedReason(); });
+        EXPECT_EQ(poll.wait_for(kProbeDeadline), std::future_status::ready);
+    }
+    EXPECT_EQ(poll.get(), kSimulatedLoss);
+}
+
 TEST_F(DemuxDecodeTest, DeviceLockBalancesLeakedTransferCallbackBeforeCrossThreadClose)
 {
     constexpr std::chrono::seconds kCompletionDeadline{3};
@@ -373,7 +388,7 @@ TEST_F(DemuxDecodeTest, SparseTwoSecondGopRecoversFromKeyFrameOnlyWhilePacketsAr
         [](const MediaPacket& packet) { return packet.isKeyFrame; })};
     ASSERT_NE(secondKey, packets.m_packets.end());
     ASSERT_GE(secondKey->ptsSec - packets.m_packets.front().ptsSec, kGopSeconds);
-    auto source{std::make_shared<tests::MockPushSource>(info, false)};
+    auto source{std::make_shared<tests::MockPushSource>(info, false, false, SourceDeliveryMode::PushAsync, true)};
     EngineRuntime runtime{};
     const std::shared_ptr<PlaybackSession> session{runtime.createSession()};
     ASSERT_TRUE(session->openWithSource(source).ok());

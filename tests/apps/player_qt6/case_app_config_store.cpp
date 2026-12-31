@@ -33,6 +33,40 @@ TEST(AppConfigStoreTest, SavesAndLoadsAllFieldsAndCreatesDirectory)
     EXPECT_EQ(actual.playlist, expected.playlist);
 }
 
+TEST(AppConfigStoreTest, BoundsConfigurationAndPreservesOversizedInput)
+{
+    constexpr int kOversizedDimension{100000};
+    constexpr int kMaxWindowDimension{16384};
+    constexpr qsizetype kOverlong{4097};
+    constexpr qsizetype kExpectedEntries{1024};
+    constexpr qsizetype kTooLarge{1024 * 1024 + 1};
+    QTemporaryDir root{};
+    ASSERT_TRUE(root.isValid());
+    AppConfigStore store{root.path()};
+    AppConfig input{};
+    input.windowSize = {kOversizedDimension, kOversizedDimension};
+    input.fontFamily = QString(kOverlong, 'a');
+    input.playlist.append(input.fontFamily);
+    for (qsizetype index{}; index <= kExpectedEntries; ++index)
+        input.playlist.append(QString::number(index));
+    ASSERT_TRUE(store.save(input));
+    AppConfigStore::LoadStatus status{};
+    const AppConfig saved{store.load(&status)};
+    EXPECT_EQ(status, AppConfigStore::LoadStatus::Loaded);
+    EXPECT_EQ(saved.windowSize, QSize(kMaxWindowDimension, kMaxWindowDimension));
+    EXPECT_LT(saved.fontFamily.size(), kOverlong);
+    EXPECT_EQ(saved.playlist.size(), kExpectedEntries);
+    EXPECT_EQ(saved.playlist.front(), QStringLiteral("0"));
+    QFile file{store.filePath()};
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_TRUE(file.resize(kTooLarge));
+    file.close();
+    store.load(&status);
+    EXPECT_EQ(status, AppConfigStore::LoadStatus::Invalid);
+    EXPECT_FALSE(store.save(input));
+    EXPECT_EQ(file.size(), kTooLarge);
+}
+
 TEST(AppConfigStoreTest, HandlesMissingCorruptAndOutOfRangeData)
 {
     constexpr double kUnityGain{1.0};
@@ -41,7 +75,9 @@ TEST(AppConfigStoreTest, HandlesMissingCorruptAndOutOfRangeData)
     ASSERT_TRUE(root.isValid());
     const QString directory{root.filePath(QStringLiteral("config"))};
     AppConfigStore missing{directory};
-    const AppConfig defaults{missing.load()};
+    AppConfigStore::LoadStatus status{};
+    const AppConfig defaults{missing.load(&status)};
+    EXPECT_EQ(status, AppConfigStore::LoadStatus::Missing);
     EXPECT_TRUE(defaults.fontFamily.isEmpty());
     EXPECT_EQ(defaults.volume, AppConfig::kDefaultVolume);
     EXPECT_EQ(defaults.windowSize, AppConfig::kDefaultWindowSize);
@@ -51,7 +87,12 @@ TEST(AppConfigStoreTest, HandlesMissingCorruptAndOutOfRangeData)
     ASSERT_TRUE(corrupt.open(QIODevice::WriteOnly));
     ASSERT_EQ(corrupt.write("{broken"), qsizetype{7});
     corrupt.close();
-    const AppConfig recovered{missing.load()};
+    const AppConfig recovered{missing.load(&status)};
+    EXPECT_EQ(status, AppConfigStore::LoadStatus::Invalid);
+    EXPECT_FALSE(missing.save(defaults));
+    ASSERT_TRUE(corrupt.open(QIODevice::ReadOnly));
+    EXPECT_EQ(corrupt.readAll(), QByteArray{"{broken"});
+    corrupt.close();
     EXPECT_EQ(recovered.volume, AppConfig::kDefaultVolume);
     EXPECT_EQ(recovered.loopMode, AppConfig::kMinLoopMode);
 

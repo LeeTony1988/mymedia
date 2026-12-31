@@ -244,6 +244,33 @@ TEST(ThreadManagerTest, DedicatedLeaseBudgetAndHotReuse)
     EXPECT_EQ(threads.stats().forRole(ThreadRole::Recorder).peak, kSingleWorker);
 }
 
+TEST(ThreadManagerTest, SaturatedDemuxExpiresAndReclaimsQueuedOpens)
+{
+    ElasticGroupConfig config{kSingleWorker, kSingleWorker};
+    config.maxQueuedOpens = kSingleWorker;
+    config.openQueueTimeout = kShortShutdown;
+    ThreadManager threads{config};
+    auto gate{std::make_shared<Gate>()};
+    const ThreadManager::GroupHandle demux{threads.group(ThreadRole::Demux)};
+    ASSERT_TRUE(demux.submit([gate] { gate->arriveAndWait(); }));
+    ASSERT_TRUE(gate->waitFor(kSingleWorker));
+    auto cancelled{std::make_shared<std::atomic<bool>>(false)};
+    auto held{std::make_shared<int>()};
+    const std::weak_ptr<int> lifetime{held};
+    ASSERT_TRUE(demux.submitOpen([held] { ADD_FAILURE(); }, cancelled, [] { ADD_FAILURE(); }));
+    held.reset();
+    EXPECT_FALSE(demux.submitOpen([] {}, {}, {}));
+    cancelled->store(true);
+    EXPECT_TRUE(waitUntil([&] { return lifetime.expired(); }));
+    auto expired{std::make_shared<std::promise<void>>()};
+    ASSERT_TRUE(demux.submitOpen([] { ADD_FAILURE(); }, {}, [expired] { expired->set_value(); }));
+    EXPECT_EQ(expired->get_future().wait_for(kWaitLimit), std::future_status::ready);
+    gate->release();
+    auto resumed{std::make_shared<std::promise<void>>()};
+    ASSERT_TRUE(demux.submitOpen([resumed] { resumed->set_value(); }, {}, {}));
+    EXPECT_EQ(resumed->get_future().wait_for(kWaitLimit), std::future_status::ready);
+}
+
 TEST(ThreadManagerTest, BoundedShutdownTimeoutDoesNotHang)
 {
     ThreadManager threads{};

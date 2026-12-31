@@ -1236,7 +1236,7 @@ TEST_F(UiVisualInteractionTest, RealMainQmlGridSwitchingZoomAndRapidCloseStressN
     ASSERT_NO_FATAL_FAILURE(closePaneFromContextMenu(paneToClose));
     ASSERT_TRUE(waitUntil([&] {
         return m_controller->runtimeActiveSessions() == activeBeforeClose - 1
-            && !video(paneToClose)->hasGpuLease();
+            && !video(paneToClose)->hasPendingGpuFrame();
     })) << "active=" << m_controller->runtimeActiveSessions();
     EXPECT_FALSE(m_controller->pane(paneToClose)->hasMedia());
     ASSERT_NE(video(paneToClose), nullptr);
@@ -1415,7 +1415,7 @@ TEST_F(UiVisualInteractionTest, RealMainQmlLiveHttpFlvProtocolPlaybackAndCloseNo
         return !m_controller->pane(kClosedPane)->hasMedia() && !m_controller->pane(kClosedPane)->playing()
             && video(kClosedPane) && !video(kClosedPane)->hasFrame() && !video(kClosedPane)->isVisible()
             && manager.stats().activeLiveSubscribers == kRemainingSubscribers
-            && m_controller->runtimeActiveSessions() == kQuad - 1 && !video(kClosedPane)->hasGpuLease();
+            && m_controller->runtimeActiveSessions() == kQuad - 1 && !video(kClosedPane)->hasPendingGpuFrame();
     })) << "subscribers=" << manager.stats().activeLiveSubscribers
         << " active=" << m_controller->runtimeActiveSessions();
     ASSERT_NE(video(kClosedPane), nullptr);

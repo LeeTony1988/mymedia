@@ -911,6 +911,51 @@ TEST(ProtocolPhase6Test, IoContextPoolRestartsAndChecksWorkerOwnershipAcrossRunt
     EXPECT_EQ(owner->stats().reclaimingThreads, 0U);
 }
 
+TEST(ProtocolPhase6Test, StopTerminatesActiveSourceReleasesSocketAndAllowsFreshAttachment)
+{
+    std::atomic<unsigned> requests{};
+    std::atomic<unsigned> closed{};
+    ScriptServer server{};
+    ASSERT_TRUE(server.startServer([&](SOCKET socket) {
+        if (receiveRequest(socket).empty())
+            return;
+        ++requests;
+        uint8_t next{};
+        if (!receiveExact(socket, &next, sizeof(next)))
+            ++closed;
+    }));
+    const auto waitFor{[](const std::atomic<unsigned>& count, unsigned expected) {
+        const Clock::time_point deadline{Clock::now() + stage_c::kWaitLimit};
+        while (count.load() < expected && Clock::now() < deadline)
+            std::this_thread::sleep_for(stage_c::kPollDelay);
+        return count.load() == expected;
+    }};
+    auto pool{std::make_shared<protocol::IoContextPool>()};
+    PacketSink first{}, second{};
+    protocol::HttpFlvClientSource source{stage_c::liveUrl(server.port()), pool};
+    ASSERT_TRUE(source.attachSink(&first, engine::kInitialEpoch).ok());
+    ASSERT_TRUE(waitFor(requests, 1U));
+    ASSERT_TRUE(source.stats().connected);
+    pool->stop();
+    ASSERT_TRUE(first.waitForTerminal());
+    EXPECT_EQ(first.m_errors.load(), 1U);
+    EXPECT_EQ(first.m_error.code, base::ErrorCode::Aborted);
+    EXPECT_EQ(source.stats().lastError.code, base::ErrorCode::Aborted);
+    EXPECT_FALSE(source.stats().connected);
+    ASSERT_TRUE(waitFor(closed, 1U));
+    ASSERT_TRUE(pool->start().ok());
+    ASSERT_TRUE(source.attachSink(&second, engine::kInitialEpoch + 1U).ok());
+    ASSERT_TRUE(waitFor(requests, 2U));
+    EXPECT_TRUE(source.stats().connected);
+    EXPECT_TRUE(source.stats().lastError.ok());
+    source.detachSink();
+    pool->stop();
+    ASSERT_TRUE(waitFor(closed, 2U));
+    EXPECT_EQ(first.m_errors.load(), 1U);
+    EXPECT_EQ(second.m_errors.load(), 0U);
+    EXPECT_EQ(server.acceptedConnections(), 2U);
+}
+
 TEST(ProtocolPhase6Test, HttpFlvAndRtspDigestAuthChallengeSuccessAndRejectsWrongPassword)
 {
     stage_c::Clip clip{};

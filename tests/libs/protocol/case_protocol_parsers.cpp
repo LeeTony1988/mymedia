@@ -334,6 +334,125 @@ TEST(ProtocolParsersTest, HttpRejectsNonOkAndMalformedChunkResponses)
     }
 }
 
+TEST(ProtocolParsersTest, HttpInvalidFramingIsTerminalWithRetriesEnabled)
+{
+    for (const std::string headers : {"Transfer-Encoding: notchunked", "Transfer-Encoding: gzip, chunked",
+             "Transfer-Encoding: chunked, gzip", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+             "Transfer-Encoding: chunked\r\nContent-Length: 1", "Content-Length: 1\r\nContent-Length: 2"})
+    {
+        SCOPED_TRACE(headers);
+        TestPeer peer{};
+        ASSERT_TRUE(peer.listenLocal());
+        CaptureSink sink{};
+        protocol::HttpFlvClientSource client{"http://" + peer.m_address + "/live"};
+        ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+        ASSERT_TRUE(peer.receive("GET"));
+        ASSERT_TRUE(peer.sendText("HTTP/1.1 200 OK\r\n" + headers + "\r\n\r\n"));
+        awaitDisconnect(client);
+        EXPECT_EQ(sink.m_errors, 1U);
+        EXPECT_EQ(client.stats().reconnectCount, 0U);
+    }
+}
+
+TEST(ProtocolParsersTest, RtspSetupFailureHonorsFiniteRetryBudgetDespiteValidSdp)
+{
+    constexpr uint32_t kRetryLimit{1U};
+    constexpr uint32_t kShortDelayMs{10U};
+    TestPeer peer{};
+    ASSERT_TRUE(peer.listenLocal());
+    CaptureSink sink{};
+    protocol::ReconnectPolicy policy{};
+    policy.maxRetries = kRetryLimit;
+    policy.initialDelayMs = kShortDelayMs;
+    protocol::RtspClientSource client{"rtsp://" + peer.m_address + "/camera", {}, policy};
+    ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+    for (uint32_t attempt{}; attempt <= kRetryLimit; ++attempt)
+    {
+        ASSERT_TRUE(peer.receive("OPTIONS"));
+        ASSERT_TRUE(peer.reply(1));
+        ASSERT_TRUE(peer.receive("DESCRIBE"));
+        ASSERT_TRUE(peer.reply(2, {}, std::string{kVideoSdp} + "video\r\n"));
+        ASSERT_TRUE(peer.receive("SETUP"));
+        ASSERT_TRUE(peer.sendText("RTSP/1.0 500 Failed\r\nCSeq: 3\r\n\r\n"));
+        peer.finish();
+    }
+    awaitDisconnect(client);
+    EXPECT_EQ(client.stats().reconnectCount, kRetryLimit);
+    EXPECT_EQ(sink.m_errors, 1U);
+}
+
+TEST(ProtocolParsersTest, RtspMapsIndependentAudioVideoOriginsAcrossWrapAndSenderReports)
+{
+    enum class Reference { Arrival, PlayInfo, SenderReport };
+    constexpr uint32_t kVideoOrigin{0xfffffff0U};
+    constexpr uint32_t kAudioOrigin{1200000000U};
+    constexpr uint32_t kVideoStep{9000U};
+    constexpr uint32_t kAudioStep{4800U};
+    constexpr double kStepSec{0.1};
+    constexpr double kTolerance{0.00001};
+    constexpr double kArrivalTolerance{0.25};
+    constexpr uint8_t kVideoPayload{96U};
+    constexpr uint8_t kAudioPayload{97U};
+    constexpr std::size_t kExpectedPackets{4U};
+    for (Reference mode : {Reference::Arrival, Reference::PlayInfo, Reference::SenderReport})
+    {
+        SCOPED_TRACE(static_cast<int>(mode));
+        TestPeer peer{};
+        ASSERT_TRUE(peer.listenLocal());
+        CaptureSink sink{};
+        protocol::ReconnectPolicy policy{};
+        policy.enabled = false;
+        const std::string url{"rtsp://" + peer.m_address + "/camera"};
+        protocol::RtspClientSource client{url, {}, policy};
+        ASSERT_TRUE(client.attachSink(&sink, engine::kInitialEpoch).ok());
+        ASSERT_TRUE(peer.receive("OPTIONS"));
+        ASSERT_TRUE(peer.reply(1));
+        ASSERT_TRUE(peer.receive("DESCRIBE"));
+        ASSERT_TRUE(peer.reply(2, {}, std::string{kVideoSdp} + "video\r\nm=audio 0 RTP/AVP 97\r\n"
+            "a=rtpmap:97 MPEG4-GENERIC/48000/2\r\na=fmtp:97 sizeLength=13;indexLength=3;indexDeltaLength=3;config=1190\r\na=control:sound\r\n"));
+        ASSERT_TRUE(peer.receive("SETUP"));
+        ASSERT_TRUE(peer.reply(3, kTcpSetup));
+        ASSERT_TRUE(peer.receive("SETUP"));
+        ASSERT_TRUE(peer.reply(4, "Transport: RTP/AVP/TCP;interleaved=2-3\r\n"));
+        ASSERT_TRUE(peer.receive("PLAY"));
+        const std::string info{"RTP-Info: url=" + url + "/video;rtptime=" + std::to_string(kVideoOrigin)
+            + ",url=" + url + "/sound;rtptime=" + std::to_string(kAudioOrigin) + "\r\n"};
+        ASSERT_TRUE(peer.reply(5, mode == Reference::PlayInfo ? info : std::string{}));
+        const auto frame{[](uint8_t channel, const Bytes& payload) {
+            const Bytes prefix{'$', channel, 0, static_cast<uint8_t>(payload.size())};
+            return std::string(prefix.begin(), prefix.end()) + std::string(payload.begin(), payload.end());
+        }};
+        const auto report{[](uint32_t timestamp) {
+            Bytes bytes{0x80, 200, 0, 6};
+            append32(bytes, 1U);
+            append32(bytes, 100U);
+            append32(bytes, 0U);
+            append32(bytes, timestamp);
+            append32(bytes, 0U);
+            append32(bytes, 0U);
+            return bytes;
+        }};
+        std::string wire{};
+        if (mode == Reference::SenderReport)
+            wire = frame(1, report(kVideoOrigin)) + frame(3, report(kAudioOrigin));
+        const uint32_t offset{mode == Reference::Arrival ? 0U : kAudioStep};
+        for (uint16_t n{}; n < 2U; ++n)
+        {
+            wire += frame(0, makeRtp(n, kVideoOrigin + n * kVideoStep, kVideoPayload, {0x65, 0x88}));
+            wire += frame(2, makeRtp(n, kAudioOrigin + offset + n * kAudioStep, kAudioPayload, {0, 16, 0, 16, 1, 2}));
+        }
+        ASSERT_TRUE(peer.sendText(wire));
+        peer.finish();
+        awaitDisconnect(client);
+        ASSERT_EQ(sink.m_packets.size(), kExpectedPackets) << sink.m_error.message;
+        EXPECT_NEAR(sink.m_packets.front().ptsSec, 0.0, kTolerance);
+        EXPECT_NEAR(sink.m_packets[1].ptsSec, mode == Reference::Arrival ? 0.0 : kStepSec,
+                    mode == Reference::Arrival ? kArrivalTolerance : kTolerance);
+        EXPECT_NEAR(sink.m_packets[2].ptsSec - sink.m_packets.front().ptsSec, kStepSec, kTolerance);
+        EXPECT_NEAR(sink.m_packets[3].ptsSec - sink.m_packets[1].ptsSec, kStepSec, kTolerance);
+    }
+}
+
 TEST(ProtocolParsersTest, RtspRejectsNonOkAndMalformedSdpResponses)
 {
     for (const bool malformedSdp : {false, true})
@@ -739,6 +858,96 @@ TEST(ProtocolParsersTest, RtpDepacketizerHandlesH264SingleStapAFuADropRecoveryAa
     ASSERT_TRUE(audio.feed(auPacket.data(), auPacket.size()).ok());
     ASSERT_EQ(audioPackets.size(), 1U);
     EXPECT_EQ(audioPackets.front().mediaType, engine::MediaType::Audio);
+}
+
+namespace
+{
+constexpr unsigned kVideoPid{0x101};
+constexpr unsigned kAudioPid{0x102};
+constexpr unsigned kProgramPid{0x100};
+constexpr uint8_t kLastCounter{15};
+constexpr uint8_t kFirstCounter{};
+constexpr uint8_t kAfterGap{3};
+constexpr uint8_t kAfterRecovery{4};
+const Bytes kVideoStart{0, 0, 1, 0xe0, 0, 8, 0x80, 0, 0, 0, 0, 1};
+const Bytes kVideoTail{0x65, 0x88};
+const Bytes kAudioPes{0, 0, 1, 0xc0, 0, 11, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80, 1, 0x1f, 0xfc, 0x42};
+
+struct TsSequence
+{
+    void send(unsigned pid, uint8_t counter, bool start, const Bytes& payload, bool discontinuity = false)
+    {
+        constexpr std::size_t kHeaderAndLength{5};
+        constexpr uint8_t kPusi{0x40};
+        constexpr uint8_t kAdaptationOnly{0x20};
+        constexpr uint8_t kAdaptationAndPayload{0x30};
+        constexpr uint8_t kDiscontinuityFlag{0x80};
+        std::array<uint8_t, protocol::kTsPacketSize> packet{};
+        ASSERT_LT(payload.size(), packet.size() - kHeaderAndLength);
+        packet[0] = 0x47;
+        packet[1] = static_cast<uint8_t>((pid >> 8) | (start ? kPusi : 0));
+        packet[2] = static_cast<uint8_t>(pid);
+        packet[3] = (payload.empty() ? kAdaptationOnly : kAdaptationAndPayload) | counter;
+        packet[4] = static_cast<uint8_t>(packet.size() - kHeaderAndLength - payload.size());
+        packet[5] = discontinuity ? kDiscontinuityFlag : 0;
+        std::copy(payload.begin(), payload.end(), packet.end() - payload.size());
+        ASSERT_TRUE(m_parser.feed(packet.data(), packet.size()).ok());
+    }
+
+    void tables()
+    {
+        // Pointer field, PAT/PMT for program 1, H.264 and AAC, then CRC padding.
+        send(0, kFirstCounter, true, {0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0});
+        send(kProgramPid, kFirstCounter, true, {0, 2, 0xb0, 23, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0,
+            0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0, 0, 0, 0, 0});
+        ASSERT_TRUE(m_parser.mediaInfo().hasVideo());
+        ASSERT_TRUE(m_parser.mediaInfo().hasAudio());
+    }
+
+    std::vector<engine::MediaPacket> m_packets{};
+    protocol::MpegTsDemuxer m_parser{{{}, [this](engine::MediaPacket packet) {
+        m_packets.push_back(std::move(packet));
+    }}};
+};
+} // namespace
+
+TEST(ProtocolParsersTest, TsDuplicatesWrapAndAdaptationOnlyPreservePes)
+{
+    TsSequence ts{};
+    ASSERT_NO_FATAL_FAILURE(ts.tables());
+    ts.send(kVideoPid, kLastCounter, true, kVideoStart);
+    ts.send(kVideoPid, kLastCounter, true, kVideoStart);
+    ts.send(kVideoPid, kLastCounter, false, {});
+    ts.send(kVideoPid, kFirstCounter, false, kVideoTail);
+    ts.send(kVideoPid, kFirstCounter, false, kVideoTail);
+    ts.send(kAudioPid, kFirstCounter, true, kAudioPes);
+    ts.send(kAudioPid, kFirstCounter, true, kAudioPes);
+    ASSERT_TRUE(ts.m_parser.flush().ok());
+    ASSERT_EQ(ts.m_packets.size(), 2U);
+    EXPECT_TRUE(ts.m_packets.front().isKeyFrame);
+    EXPECT_EQ(ts.m_packets.back().mediaType, engine::MediaType::Audio);
+}
+
+TEST(ProtocolParsersTest, TsGapAndAdaptationDiscontinuityDiscardOnlyDamagedPidUntilPusi)
+{
+    for (const bool explicitBreak : {false, true})
+    {
+        TsSequence ts{};
+        ASSERT_NO_FATAL_FAILURE(ts.tables());
+        ts.send(kVideoPid, kLastCounter, true, kVideoStart);
+        if (explicitBreak)
+            ts.send(kVideoPid, kLastCounter, false, {}, true);
+        ts.send(kAudioPid, kFirstCounter, true, kAudioPes);
+        ts.send(kVideoPid, explicitBreak ? kFirstCounter : kAfterGap, false, kVideoTail);
+        ASSERT_EQ(ts.m_packets.size(), 1U);
+        EXPECT_EQ(ts.m_packets.front().mediaType, engine::MediaType::Audio);
+        ts.send(kVideoPid, kAfterRecovery, true, kVideoStart);
+        ts.send(kVideoPid, kAfterRecovery + 1U, false, kVideoTail);
+        ASSERT_TRUE(ts.m_parser.flush().ok());
+        ASSERT_EQ(ts.m_packets.size(), 2U);
+        EXPECT_EQ(ts.m_packets.back().mediaType, engine::MediaType::Video);
+        EXPECT_TRUE(ts.m_packets.back().isKeyFrame);
+    }
 }
 
 TEST(ProtocolParsersTest, MpegTsDemuxerResyncsAndDemuxesRealFfmpegH264AacTs)

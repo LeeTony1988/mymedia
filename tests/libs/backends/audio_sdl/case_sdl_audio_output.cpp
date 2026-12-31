@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include <gtest/gtest.h>
 #include <mymedia/audio_sdl/sdl_audio_output.h>
 #include <mymedia/engine/player.h>
@@ -117,6 +118,28 @@ protected:
         SDL_Quit();
     }
 };
+
+TEST_F(SdlAudioOutputTest, ThrowingClockAndDrainCallbacksCanCloseAndReopen)
+{
+    SdlAudioOutput audio{};
+    for (const bool clock : {true, false})
+    {
+        std::promise<void> called{};
+        const auto fail{[&] {
+            called.set_value();
+            throw std::runtime_error{"Audio callback failed"};
+        }};
+        ASSERT_TRUE(audio.open({}, [&](double, engine::StreamEpoch) { if (clock) fail(); }).ok());
+        audio.setDrainCallback([&](engine::StreamEpoch) { if (!clock) fail(); });
+        ASSERT_TRUE(audio.pushFrame(makeAudioFrame(engine::kInitialEpoch, kSmallFrameSampleCount, kInitialFramePtsSec)));
+        audio.markEof(engine::kInitialEpoch);
+        audio.start();
+        EXPECT_EQ(called.get_future().wait_for(kDrainTimeout), std::future_status::ready);
+        audio.close();
+    }
+    ASSERT_TRUE(audio.open({}, {}).ok());
+    audio.close();
+}
 
 TEST_F(SdlAudioOutputTest, DrainsPartialBuffersAndReportsPlaybackPosition)
 {
