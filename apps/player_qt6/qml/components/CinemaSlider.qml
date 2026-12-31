@@ -20,7 +20,10 @@ Slider {
     padding: 0
     live: true
 
-    HoverHandler { id: pointer }
+    HoverHandler {
+        id: pointer
+        enabled: slider.hoverEnabled
+    }
 
     background: Rectangle {
         id: track
