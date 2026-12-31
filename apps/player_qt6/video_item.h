@@ -21,7 +21,7 @@ class VideoItem : public QQuickRhiItem, public mymedia::engine::IVideoSink
     Q_PROPERTY(int frameHeight READ frameHeight NOTIFY frameSizeChanged)
     Q_PROPERTY(quint64 renderedFrames READ renderedFrames NOTIFY renderedFramesChanged)
     Q_PROPERTY(bool gpuZeroCopyActive READ gpuZeroCopyActive NOTIFY gpuStateChanged)
-    Q_PROPERTY(bool hasGpuLease READ hasGpuLease NOTIFY gpuStateChanged)
+    Q_PROPERTY(bool hasPendingGpuFrame READ hasPendingGpuFrame NOTIFY gpuStateChanged)
 public:
     struct RenderTelemetry
     {
@@ -29,6 +29,8 @@ public:
         std::vector<std::int64_t> snapshotCaptureUs{};
         std::vector<std::int64_t> renderUs{};
         uint64_t adapterDescribeCalls{};
+        uint64_t readTimeouts{};
+        uint64_t syncFailures{};
     };
     struct SnapshotSlot;
     struct PausedFrame
@@ -74,7 +76,7 @@ public:
     int frameHeight() const;
     quint64 renderedFrames() const;
     bool gpuZeroCopyActive() const;
-    bool hasGpuLease() const;
+    bool hasPendingGpuFrame() const;
     static void resetRenderTelemetry(bool enable = true);
     static RenderTelemetry renderTelemetry();
 signals:
@@ -93,6 +95,8 @@ protected:
 
 private:
     friend class VideoItemRenderer;
+    friend class D3D11FrameImporter;
+    static void recordImport(uint64_t RenderTelemetry::*counter);
     void publishFrame();
     enum class TimingKind
     {

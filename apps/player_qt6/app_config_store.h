@@ -26,7 +26,8 @@ class AppConfigStore
 {
 public:
     explicit AppConfigStore(QString configDir = {});
-    AppConfig load() const;
+    enum class LoadStatus { Missing, Loaded, Invalid };
+    AppConfig load(LoadStatus* status = nullptr) const;
     bool save(const AppConfig& config) const;
     QString filePath() const;
 

@@ -7,10 +7,14 @@ qt_add_library(mymedia_player_qt6_core STATIC
     cli_options.cpp cli_options.h
     i18n_manager.cpp i18n_manager.h
     pane_object.cpp pane_object.h player_keys.h
+    pane_session.cpp pane_session.h
+    pane_metrics.cpp pane_video.cpp
+    device_recovery_controller.cpp device_recovery_controller.h
     playlist_model.cpp playlist_model.h
     system_fonts.cpp system_fonts.h
     video_geometry.cpp video_geometry.h
-    video_item.cpp video_item.h
+    video_item.cpp video_item.h video_item_renderer.cpp
+    d3d11_frame_importer.cpp d3d11_frame_importer.h
     host_d3d11.cpp host_d3d11.h d3d11_adapter.h
     vsync_scheduler.cpp vsync_scheduler.h
     multi_pane_controller.cpp multi_pane_controller.h
@@ -22,8 +26,10 @@ target_link_libraries(mymedia_player_qt6_core
         Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick
         Qt6::QuickControls2 Qt6::QuickDialogs2 Qt6::QuickLayouts
         Qt6::ShaderTools Qt6::Svg
-    PRIVATE Qt6::GuiPrivate
 )
+# Only the QRhi implementation needs version-specific private headers.
+set_property(SOURCE video_item_renderer.cpp d3d11_frame_importer.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+    "$<TARGET_PROPERTY:Qt6::GuiPrivate,INTERFACE_INCLUDE_DIRECTORIES>")
 if(MYMEDIA_BUILD_PROTOCOL)
     target_link_libraries(mymedia_player_qt6_core PUBLIC mymedia::protocol)
     target_compile_definitions(mymedia_player_qt6_core PUBLIC MYMEDIA_HAS_PROTOCOL=1)
@@ -100,7 +106,7 @@ qt6_add_shaders(mymedia_player_qt6_core "player_qt6_shaders"
     PREFIX "/"
     GLSL "330,150"
     HLSL 50
-    FILES shaders/video.vert shaders/yuv420p.frag shaders/nv12.frag shaders/p010.frag shaders/nv12_array.frag shaders/p010_array.frag shaders/bgra.frag
+    FILES shaders/video.vert shaders/yuv420p.frag shaders/nv12.frag shaders/p010.frag shaders/bgra.frag
 )
 
 qt6_add_translation(_translations "${CMAKE_CURRENT_SOURCE_DIR}/translations/player_qt6_zh_CN.ts")

@@ -306,7 +306,7 @@ Window {
         onActivated: root.consoleOpen = !root.consoleOpen
     }
     Instantiator {
-        model: Theme.layouts
+        model: root.controller.layouts
         delegate: Shortcut {
             id: layoutKey
             required property int index

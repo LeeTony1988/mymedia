@@ -108,16 +108,16 @@ Popup {
                 SegmentBar {
                     objectName: "consoleLayoutBar"
                     Layout.fillWidth: true
-                    labels: Theme.layoutLabels
-                    selectedIndex: Theme.layouts.indexOf(panel.controller.layoutCount)
-                    onChosen: function(index: int): void { panel.controller.layoutCount = Theme.layouts[index] }
+                    labels: panel.controller.layoutLabels
+                    selectedIndex: panel.controller.layouts.indexOf(panel.controller.layoutCount)
+                    onChosen: function(index: int): void { panel.controller.layoutCount = panel.controller.layouts[index] }
                 }
                 StreamInput {
                     id: stream
                     Layout.fillWidth: true
                     controller: panel.controller
                     hint: qsTr("Stream URL")
-                    onSubmitted: panel.controller.openFocused(stream.address)
+                    onSubmitted: stream.openStream(false)
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -125,13 +125,13 @@ Popup {
                         objectName: "btnOpenFocusedStream"
                         text: qsTr("Open focused pane")
                         enabled: stream.valid
-                        onClicked: panel.controller.openFocused(stream.address)
+                        onClicked: stream.openStream(false)
                     }
                     Action {
                         objectName: "btnFillGridStream"
                         text: qsTr("Fill current grid")
                         enabled: stream.valid
-                        onClicked: panel.controller.fillCurrentGrid(stream.address)
+                        onClicked: stream.openStream(true)
                     }
                 }
                 RowLayout {

@@ -68,9 +68,9 @@ Popup {
             SegmentBar {
                 Layout.fillWidth: true
                 Layout.margins: Theme.space1
-                labels: Theme.layoutLabels
-                selectedIndex: Theme.layouts.indexOf(popup.controller.layoutCount)
-                onChosen: function(index: int): void { popup.controller.layoutCount = Theme.layouts[index] }
+                labels: popup.controller.layoutLabels
+                selectedIndex: popup.controller.layouts.indexOf(popup.controller.layoutCount)
+                onChosen: function(index: int): void { popup.controller.layoutCount = popup.controller.layouts[index] }
             }
             CinemaMenuItem {
                 id: openStream

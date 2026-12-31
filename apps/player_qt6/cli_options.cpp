@@ -62,8 +62,8 @@ bool CliOptions::parse(const QStringList& arguments, QString* error)
                 const int number{value.toInt(&ok)};
                 if (option == "--layout")
                 {
-                    if (!ok || (number != 1 && number != 4 && number != 9 && number != 16 && number != 32 && number != 64))
-                        return fail(QStringLiteral("--layout must be 1, 4, 9, 16, 32 or 64"));
+                    if (!ok || !PlayerKeys::supportsLayout(number))
+                        return fail(QStringLiteral("--layout must be one of %1").arg(PlayerKeys::layoutLabels().join(", ")));
                     parsed.layout = number;
                 }
                 else
@@ -80,5 +80,5 @@ bool CliOptions::parse(const QStringList& arguments, QString* error)
 }
 QString CliOptions::usage() const
 {
-    return QStringLiteral("Usage: mymedia_player_qt6 [media_path_or_url ...] [--layout 1|4|9|16|32|64] [--mix-all] [--fill-all] [--stream-backend protocol|ffmpeg] [--rhi d3d11|opengl] [--lang zh|en] [--config-dir <dir>] [--log-file <path>] [--auto-exit] [--max-duration-ms <ms>] [--osd] [--help]");
+    return QStringLiteral("Usage: mymedia_player_qt6 [media_path_or_url ...] [--layout %1] [--mix-all] [--fill-all] [--stream-backend protocol|ffmpeg] [--rhi d3d11|opengl] [--lang zh|en] [--config-dir <dir>] [--log-file <path>] [--auto-exit] [--max-duration-ms <ms>] [--osd] [--help]").arg(PlayerKeys::layoutLabels().join("|"));
 }

@@ -21,6 +21,8 @@
 #include <optional>
 #include "app_config_store.h"
 #include "pane_object.h"
+#include "pane_session.h"
+#include "device_recovery_controller.h"
 #include "playlist_model.h"
 #include "video_item.h"
 class I18nManager;
@@ -69,6 +71,8 @@ class MultiPaneController : public QObject
     Q_PROPERTY(QString ffmpegKey READ ffmpegKey CONSTANT)
     Q_PROPERTY(bool protocolBackendAvailable READ protocolBackendAvailable CONSTANT)
     Q_PROPERTY(int loopMode READ loopMode WRITE setLoopMode NOTIFY loopModeChanged)
+    Q_PROPERTY(QList<int> layouts READ layouts CONSTANT)
+    Q_PROPERTY(QStringList layoutLabels READ layoutLabels CONSTANT)
     Q_PROPERTY(QStringList recentUrls READ recentUrls NOTIFY recentUrlsChanged)
     Q_PROPERTY(bool osdVisible READ osdVisible WRITE setOsdVisible NOTIFY osdVisibleChanged)
     Q_PROPERTY(QString osdSummary READ osdSummary NOTIFY osdSummaryChanged)
@@ -85,7 +89,10 @@ class MultiPaneController : public QObject
     Q_PROPERTY(qulonglong audioUnderrunCount READ audioUnderrunCount NOTIFY metricsChanged)
     Q_PROPERTY(double workingSetMiB READ workingSetMiB NOTIFY metricsChanged)
 public:
-    static constexpr int kMaxMultiPanes{64};
+    static constexpr int kMaxMultiPanes{PlayerKeys::kLayouts.back()};
+    QList<int> layouts() const { return QList<int>(PlayerKeys::kLayouts.begin(), PlayerKeys::kLayouts.end()); }
+    QStringList layoutLabels() const { return PlayerKeys::layoutLabels(); }
+    Q_INVOKABLE bool openRecent(int index, bool fill);
     static constexpr int kMetricsRefreshIntervalMs{250};
     static constexpr int kSeekPreviewThrottleMs{50};
     static constexpr int kRecentUrlsMaxCount{12};
@@ -225,64 +232,19 @@ signals:
     void autoExitRequested();
 
 private:
-    struct PaneObserver;
+    friend struct PaneSession;
+    friend class DeviceRecoveryController;
+    using Pane = PaneSession;
     std::shared_ptr<mymedia::engine::PlaybackSession> sessionSnapshot(int index) const;
     mutable std::mutex m_sessionMutex{};
-    struct Pane
-    {
-        std::shared_ptr<mymedia::engine::PlaybackSession> m_session{};
-        QPointer<VideoItem> m_item{};
-        VideoItem::PausedFrame m_pausedFrame{};
-        VideoItem::PendingCapture m_pendingCapture{};
-        bool m_waitForLanding{};
-        QMetaObject::Connection m_detachConnection{};
-        QMetaObject::Connection m_framePresentedConnection{};
-        QMetaObject::Connection m_deviceLostConnection{};
-        QMetaObject::Connection m_importFailureConnection{};
-        mymedia::engine::SourceCapabilities m_capabilities{};
-        mymedia::engine::MediaInfo m_info{};
-        QElapsedTimer m_sampleClock{};
-        uint64_t m_decoded{};
-        quint64 m_rendered{};
-        double m_decodeFps{};
-        double m_renderFps{};
-        bool m_visible{false};
-        bool m_paused{false};
-        bool m_desiredPaused{false};
-        bool m_muted{false};
-        bool m_solo{false};
-        double m_playbackRate{mymedia::engine::kDefaultPlaybackRate};
-        double m_gain{AppConfig::kDefaultVolume};
-        bool m_gainBoost{false};
-        mymedia::engine::AudioTrackId m_audioTrack{mymedia::engine::kInvalidAudioTrackId};
-        PaneObject* m_object{};
-        QString m_path{};
-        uint64_t m_openRequestId{};
-        std::shared_ptr<std::atomic<bool>> m_cancelFlag{};
-        std::shared_ptr<PaneObserver> m_observer{};
-        uint64_t m_sessionGeneration{};
-        mymedia::engine::StreamEpoch m_expectedEpoch{mymedia::engine::kInvalidEpoch};
-        int m_hwPreference{};
-        int m_decodeTierPolicy{};
-    };
     void refreshMetrics();
     void changeFocus(int index);
-    void setPaneActive(Pane& pane, bool active);
-    void seekPane(Pane& pane, double seconds, mymedia::engine::SeekMode mode);
     void sampleRuntimeStats();
     void updateScheduling(int index);
-    void savePausedFrame(Pane& pane);
-    void confirmPausedLanding(int index, quint64 epoch);
-    void restorePausedFrame(Pane& pane);
-    void clearPendingCapture(Pane& pane);
     void bindGraphicsSignals(int index);
     void checkGraphicsDevice(qint32 reason = 0);
-    void recoverGraphicsDevice();
-    void finishGraphicsRecovery(bool wasVisible, int remainingChecks);
     void refreshOsd();
-    bool refreshMedia(Pane& pane);
     void releasePane(int index, bool stopped, bool batch = false);
-    void tickPane(int index, double steadyNowSec);
     void applyVisibility();
     using AudioTargets = std::array<bool, kMaxMultiPanes>;
     AudioTargets audioTargets() const;
@@ -295,22 +257,19 @@ private:
     HostD3D11Device* m_hostDevice{};
     QPointer<QQuickWindow> m_window{};
     QMetaObject::Connection m_sceneGraphInvalidatedConnection{};
-    quint64 m_lostGeneration{};
-    int m_deviceRecoveryAttempts{};
-    QElapsedTimer m_lastRecoverySuccessTimer{};
-    bool m_deviceRecoveryPending{};
-    bool m_forceSoftware{};
+    DeviceRecoveryController m_recovery{*this};
     void queuePaneEvent(int index, uint64_t generation, const mymedia::engine::PlayerEvent& event) noexcept;
     void finishAsyncOpen(int index, uint64_t requestId, const mymedia::base::Status& status,
                          std::shared_ptr<mymedia::engine::PlaybackSession> session,
                          const mymedia::engine::SourceCapabilities& capabilities = {});
     std::array<Pane, kMaxMultiPanes> m_panes{};
-    int m_layoutCount{1};
+    int m_layoutCount{PlayerKeys::kLayouts.front()};
     int m_focusPane{0};
     int m_zoomedPane{-1};
     int m_audioMixMode{0};
     bool m_shutdown{false};
     bool m_windowSuspended{false};
+    bool m_audioAvailable{false};
     std::shared_ptr<mymedia::engine::SourceManager> m_ffmpegSourceManager{};
 #if MYMEDIA_HAS_PROTOCOL
     std::shared_ptr<mymedia::engine::SourceManager> m_protocolSourceManager{};

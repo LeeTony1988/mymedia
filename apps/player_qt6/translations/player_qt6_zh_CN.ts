@@ -267,6 +267,10 @@
 <context>
     <name>MultiPaneController</name>
     <message>
+        <source>No audio device available</source>
+        <translation>没有可用的音频设备</translation>
+    </message>
+    <message>
         <source>Protocol</source>
         <translation>协议后端</translation>
     </message>

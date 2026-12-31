@@ -85,8 +85,6 @@ QtObject {
     readonly property int urlChipHeight: 26
     readonly property int shortcutHeight: 27
     readonly property int liveHeight: 20
-    readonly property list<int> layouts: [1, 4, 9, 16, 32, 64]
-    readonly property list<string> layoutLabels: ["1", "4", "9", "16", "32", "64"]
     readonly property int wideLayout: 32
     readonly property int wideColumns: 8
     readonly property int percentage: 100

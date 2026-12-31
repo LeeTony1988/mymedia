@@ -38,7 +38,28 @@ class PaneObject final : public QObject
     Q_PROPERTY(bool hwActive READ hwActive NOTIFY metricsChanged)
     Q_PROPERTY(QString decodeTierName READ decodeTierName NOTIFY metricsChanged)
 public:
+    struct Snapshot
+    {
+        QString stateName{PlayerKeys::kIdle};
+        QString errorMessage{};
+        QString title{};
+        QString displaySource{};
+        QString decodeTierName{PlayerKeys::kFull};
+        bool opening{};
+        bool hasError{};
+        bool hasMedia{};
+        bool hasVideo{};
+        bool hasAudio{};
+        bool isLive{};
+        bool seekable{};
+        bool visibleInGrid{};
+        bool hwActive{};
+        double positionSec{};
+        double durationSec{};
+        double playbackRate{mymedia::engine::kDefaultPlaybackRate};
+    };
     explicit PaneObject(int index, QObject* parent = nullptr);
+    void applySnapshot(const Snapshot& snapshot);
     int paneIndex() const noexcept;
     QString stateName() const;
     QString displayState() const;
@@ -70,14 +91,13 @@ public:
 
 private:
     friend class MultiPaneController;
+    friend struct PaneSession;
+    Snapshot snapshot() const { return m_snapshot; }
+    void resetPlayback(bool stopped);
     void setState(const QString& value);
-    void setOpening(bool value);
-    void setMedia(bool hasMedia, bool hasVideo, bool hasAudio, bool live, bool canSeek, const QString& title, const QString& source, double duration);
     void setError(const QString& message);
-    void clearError();
     void setPosition(double position);
     void setVisibleInGrid(bool value);
-    void setMetrics(bool hw, const QString& tier);
     void setPlaybackRate(double value);
     void setMuted(bool value);
     void setSolo(bool value);
@@ -96,28 +116,12 @@ signals:
 
 private:
     int m_paneIndex{};
-    QString m_stateName{PlayerKeys::kIdle};
-    bool m_opening{false};
-    bool m_hasError{false};
-    QString m_errorMessage{};
-    bool m_hasMedia{false};
-    bool m_hasVideo{false};
-    bool m_hasAudio{false};
-    bool m_isLive{false};
-    bool m_seekable{false};
-    QString m_title{};
-    QString m_displaySource{};
-    double m_positionSec{0.0};
-    double m_durationSec{0.0};
-    double m_playbackRate{mymedia::engine::kDefaultPlaybackRate};
+    Snapshot m_snapshot{};
     bool m_muted{false};
     bool m_solo{false};
     double m_gain{AppConfig::kDefaultVolume};
     bool m_gainBoost{false};
-    bool m_visibleInGrid{false};
     int m_hwDecodePreference{0};
     int m_decodeTierPolicy{0};
-    bool m_hwActive{false};
-    QString m_decodeTierName{PlayerKeys::kFull};
 };
 #endif

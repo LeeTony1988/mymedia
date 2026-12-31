@@ -19,8 +19,7 @@ Popup {
     function submit(fill: bool): void {
         if (!input.valid)
             return
-        const accepted = fill ? dialog.controller.fillCurrentGrid(input.address) > 0
-                              : dialog.controller.openFocused(input.address)
+        const accepted = input.openStream(fill)
         if (accepted)
             dialog.close()
     }

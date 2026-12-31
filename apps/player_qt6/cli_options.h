@@ -14,7 +14,7 @@ struct CliOptions
     int maxDurationMs{0};
     bool osd{false};
     bool help{false};
-    int layout{1};
+    int layout{PlayerKeys::kLayouts.front()};
     bool mixAll{false};
     bool fillAll{false};
     QString streamBackend{PlayerKeys::kProtocol};

@@ -2,17 +2,43 @@
 #include <algorithm>
 #include <cmath>
 PaneObject::PaneObject(int index, QObject* parent) : QObject{parent}, m_paneIndex{index} {}
+void PaneObject::applySnapshot(const Snapshot& value)
+{
+    Snapshot snapshot{value};
+    snapshot.positionSec = std::isfinite(snapshot.positionSec) ? std::max(0.0, snapshot.positionSec) : 0.0;
+    snapshot.durationSec = std::isfinite(snapshot.durationSec) ? std::max(0.0, snapshot.durationSec) : 0.0;
+    const bool stateChangedValue{m_snapshot.stateName != snapshot.stateName || m_snapshot.opening != snapshot.opening
+        || m_snapshot.hasError != snapshot.hasError || m_snapshot.errorMessage != snapshot.errorMessage};
+    const bool mediaChangedValue{m_snapshot.hasMedia != snapshot.hasMedia || m_snapshot.hasVideo != snapshot.hasVideo
+        || m_snapshot.hasAudio != snapshot.hasAudio || m_snapshot.isLive != snapshot.isLive || m_snapshot.seekable != snapshot.seekable
+        || m_snapshot.title != snapshot.title || m_snapshot.displaySource != snapshot.displaySource};
+    const bool positionChangedValue{m_snapshot.positionSec != snapshot.positionSec || m_snapshot.durationSec != snapshot.durationSec};
+    const bool metricsChangedValue{m_snapshot.hwActive != snapshot.hwActive || m_snapshot.decodeTierName != snapshot.decodeTierName};
+    const bool rateChangedValue{m_snapshot.playbackRate != snapshot.playbackRate};
+    const bool visibleChangedValue{m_snapshot.visibleInGrid != snapshot.visibleInGrid};
+    m_snapshot = snapshot;
+    if (stateChangedValue || visibleChangedValue)
+        emit stateChanged();
+    if (mediaChangedValue)
+        emit mediaChanged();
+    if (positionChangedValue)
+        emit positionChanged();
+    if (rateChangedValue)
+        emit playbackRateChanged();
+    if (metricsChangedValue)
+        emit metricsChanged();
+}
 int PaneObject::paneIndex() const noexcept
 {
     return m_paneIndex;
 }
 QString PaneObject::stateName() const
 {
-    return m_stateName;
+    return m_snapshot.stateName;
 }
 QString PaneObject::displayState() const
 {
-    if (m_stateName == PlayerKeys::kIdle)
+    if (m_snapshot.stateName == PlayerKeys::kIdle)
         return tr("Idle");
     if (opening())
         return tr("Opening");
@@ -20,85 +46,85 @@ QString PaneObject::displayState() const
         return tr("Playing");
     if (paused())
         return tr("Paused");
-    if (m_stateName == PlayerKeys::kStopped)
+    if (m_snapshot.stateName == PlayerKeys::kStopped)
         return tr("Stopped");
-    if (m_stateName == PlayerKeys::kEndOfFile)
+    if (m_snapshot.stateName == PlayerKeys::kEndOfFile)
         return tr("End of file");
-    if (m_stateName == PlayerKeys::kError)
+    if (m_snapshot.stateName == PlayerKeys::kError)
         return tr("Error");
-    return m_stateName;
+    return m_snapshot.stateName;
 }
 
 QString PaneObject::displayTier() const
 {
-    if (m_decodeTierName == PlayerKeys::kDropNonRef)
+    if (m_snapshot.decodeTierName == PlayerKeys::kDropNonRef)
         return tr("Drop non-reference frames");
-    if (m_decodeTierName == PlayerKeys::kKeyFrameOnly)
+    if (m_snapshot.decodeTierName == PlayerKeys::kKeyFrameOnly)
         return tr("Keyframes only");
-    if (m_decodeTierName == PlayerKeys::kSuspended)
+    if (m_snapshot.decodeTierName == PlayerKeys::kSuspended)
         return tr("Suspended");
     return tr("Full");
 }
 
 bool PaneObject::opening() const noexcept
 {
-    return m_opening;
+    return m_snapshot.opening;
 }
 bool PaneObject::playing() const noexcept
 {
-    return m_stateName == PlayerKeys::kPlaying;
+    return m_snapshot.stateName == PlayerKeys::kPlaying;
 }
 bool PaneObject::paused() const noexcept
 {
-    return m_stateName == PlayerKeys::kPaused;
+    return m_snapshot.stateName == PlayerKeys::kPaused;
 }
 bool PaneObject::hasError() const noexcept
 {
-    return m_hasError;
+    return m_snapshot.hasError;
 }
 QString PaneObject::errorMessage() const
 {
-    return m_errorMessage;
+    return m_snapshot.errorMessage;
 }
 bool PaneObject::hasMedia() const noexcept
 {
-    return m_hasMedia;
+    return m_snapshot.hasMedia;
 }
 bool PaneObject::hasVideo() const noexcept
 {
-    return m_hasVideo;
+    return m_snapshot.hasVideo;
 }
 bool PaneObject::hasAudio() const noexcept
 {
-    return m_hasAudio;
+    return m_snapshot.hasAudio;
 }
 bool PaneObject::isLive() const noexcept
 {
-    return m_isLive;
+    return m_snapshot.isLive;
 }
 bool PaneObject::seekable() const noexcept
 {
-    return m_seekable;
+    return m_snapshot.seekable;
 }
 QString PaneObject::title() const
 {
-    return m_title;
+    return m_snapshot.title;
 }
 QString PaneObject::displaySource() const
 {
-    return m_displaySource;
+    return m_snapshot.displaySource;
 }
 double PaneObject::positionSec() const noexcept
 {
-    return m_positionSec;
+    return m_snapshot.positionSec;
 }
 double PaneObject::durationSec() const noexcept
 {
-    return m_durationSec;
+    return m_snapshot.durationSec;
 }
 double PaneObject::playbackRate() const noexcept
 {
-    return m_playbackRate;
+    return m_snapshot.playbackRate;
 }
 bool PaneObject::muted() const noexcept
 {
@@ -118,7 +144,7 @@ bool PaneObject::gainBoost() const noexcept
 }
 bool PaneObject::visibleInGrid() const noexcept
 {
-    return m_visibleInGrid;
+    return m_snapshot.visibleInGrid;
 }
 int PaneObject::hwDecodePreference() const noexcept
 {
@@ -130,57 +156,34 @@ int PaneObject::decodeTierPolicy() const noexcept
 }
 bool PaneObject::hwActive() const noexcept
 {
-    return m_hwActive;
+    return m_snapshot.hwActive;
 }
 QString PaneObject::decodeTierName() const
 {
-    return m_decodeTierName;
+    return m_snapshot.decodeTierName;
 }
+void PaneObject::resetPlayback(bool stopped)
+{
+    Snapshot next{};
+    next.stateName = stopped ? PlayerKeys::kStopped : PlayerKeys::kIdle;
+    next.playbackRate = m_snapshot.playbackRate;
+    next.visibleInGrid = m_snapshot.visibleInGrid;
+    applySnapshot(next);
+}
+
 void PaneObject::setState(const QString& value)
 {
-    if (m_stateName == value)
+    if (m_snapshot.stateName == value)
         return;
-    m_stateName = value;
+    m_snapshot.stateName = value;
     emit stateChanged();
-}
-void PaneObject::setOpening(bool value)
-{
-    if (m_opening == value)
-        return;
-    m_opening = value;
-    emit stateChanged();
-}
-void PaneObject::setMedia(bool hasMedia, bool hasVideo, bool hasAudio, bool live, bool canSeek, const QString& title, const QString& source, double duration)
-{
-    const bool durationChanged{m_durationSec != duration};
-    const bool changed{m_hasMedia != hasMedia || m_hasVideo != hasVideo || m_hasAudio != hasAudio || m_isLive != live || m_seekable != canSeek || m_title != title || m_displaySource != source || m_durationSec != duration};
-    m_hasMedia = hasMedia;
-    m_hasVideo = hasVideo;
-    m_hasAudio = hasAudio;
-    m_isLive = live;
-    m_seekable = canSeek;
-    m_title = title;
-    m_displaySource = source;
-    m_durationSec = duration;
-    if (changed)
-        emit mediaChanged();
-    if (durationChanged)
-        emit positionChanged();
 }
 void PaneObject::setError(const QString& message)
 {
-    m_hasError = true;
-    m_errorMessage = message;
-    m_stateName = PlayerKeys::kError;
-    m_opening = false;
-    emit stateChanged();
-}
-void PaneObject::clearError()
-{
-    if (!m_hasError && m_errorMessage.isEmpty())
-        return;
-    m_hasError = false;
-    m_errorMessage.clear();
+    m_snapshot.hasError = true;
+    m_snapshot.errorMessage = message;
+    m_snapshot.stateName = PlayerKeys::kError;
+    m_snapshot.opening = false;
     emit stateChanged();
 }
 void PaneObject::setPosition(double position)
@@ -188,31 +191,23 @@ void PaneObject::setPosition(double position)
     if (!std::isfinite(position))
         return;
     const double bounded{std::max(0.0, position)};
-    if (m_positionSec == bounded)
+    if (m_snapshot.positionSec == bounded)
         return;
-    m_positionSec = bounded;
+    m_snapshot.positionSec = bounded;
     emit positionChanged();
 }
 void PaneObject::setVisibleInGrid(bool value)
 {
-    if (m_visibleInGrid == value)
+    if (m_snapshot.visibleInGrid == value)
         return;
-    m_visibleInGrid = value;
+    m_snapshot.visibleInGrid = value;
     emit stateChanged();
-}
-void PaneObject::setMetrics(bool hw, const QString& tier)
-{
-    if (m_hwActive == hw && m_decodeTierName == tier)
-        return;
-    m_hwActive = hw;
-    m_decodeTierName = tier;
-    emit metricsChanged();
 }
 void PaneObject::setPlaybackRate(double value)
 {
-    if (m_playbackRate == value)
+    if (m_snapshot.playbackRate == value)
         return;
-    m_playbackRate = value;
+    m_snapshot.playbackRate = value;
     emit playbackRateChanged();
 }
 void PaneObject::setMuted(bool value)
