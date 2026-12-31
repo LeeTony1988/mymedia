@@ -6,6 +6,8 @@
 > **配套背景**：`.scratch/architecture-review/` 架构评审与代码审计结论  
 > **核心纪律**：**彻底清理老旧实现，不兼容旧双轨代码，保持方案与代码简洁。**
 
+现行主链由运行时调度 Demux、Decode、Control、ProtocolIo 和 Recorder。单路兼容 `Player` 的视频泵与旧 SDL 输出通知仍使用专用线程。下文早期问题和 ADR 记录设计目标，现行模块分工见 §4.6。
+
 ---
 
 ## 1. 目标定位与问题定义
@@ -17,7 +19,7 @@
 3. **乐观 UI（Optimistic UI）交互**：所有用户操作（打开/切源、关闭/全关、播放/暂停、拖进度条 Seek、切布局、音量/焦点切换）GUI 线程 **0 阻塞即时响应**，通过全链路代次栅栏防止异步乱序与滑块回弹。
 4. **统一可控的并发底座**：全引擎物理 OS 线程由唯一 `ThreadManager` 托管，禁用裸 `std::thread`；默认开启 `libs/protocol` 异步直播栈；用只读 `ResourceMonitor` 替代脆弱的全局自动降档控制环。
 
-### 1.2 现存 6 大核心问题
+### 1.2 重构前的 6 个核心问题
 
 | 编号 | 现存问题 | 根因 |
 | :--- | :--- | :--- |
@@ -35,7 +37,7 @@
 | ADR 编号 | 决策内容 | 淘汰方案 | 关键约束 / 影响 |
 | :--- | :--- | :--- | :--- |
 | **ADR-CR-01** | **定位收敛为“日常 1–8 路高质量 + 可配 `N` 压测”** | 继续按 64 路监控墙硬预算设计全系统 | 默认缓冲、调度与渲染优先保障 1–8 路全帧率画质；`N` 放开配置用于压测验证扩展性。 |
-| **ADR-CR-02** | **引入 `EngineRuntime` 持有的唯一 `ThreadManager`** | 各模块散落 `std::thread` + 外挂独立回收器 | 全仓禁止裸 `std::thread`；统一管理物理线程创建、命名、优先级、热复用、卡死 `Reclaiming`、分阶段有序 `shutdown` 与遥测。 |
+| **ADR-CR-02** | **引入 `EngineRuntime` 持有的唯一 `ThreadManager`** | 各模块散落 `std::thread` + 外挂独立回收器 | 多窗主链统一管理物理线程创建、命名、优先级、热复用、卡死 `Reclaiming`、分阶段有序 `shutdown` 与遥测。 |
 | **ADR-CR-03** | **Demux 改为 Chromium 风格弹性阻塞组（`DemuxElasticGroup`）** | 固定 2 线程 `FileDemuxPool`；或每路永久独占线程 | 挂在 `ThreadManager` 下，支持 `MayBlock` 阻塞超阈值动态补偿扩线程 + 空闲缩容 + 卡死异步 `Reclaiming`；每源 Strand 串行；Seek 独立队列配额防插队；UI `m_openPool` 一并收口；**彻底删除 `FileDemuxPool`**。 |
 | **ADR-CR-04** | **`MYMEDIA_BUILD_PROTOCOL=ON` 默认开启，直播主路直走异步 Reactor + `LiveStreamHub`** | 默认 `OFF` 让 FFmpeg 直播进本地池 | RTMP/RTSP/HTTP-FLV 默认走 `libs/protocol`（`IoContextPool` 纳入 `ThreadManager`）+ `LiveStreamHub`；补齐 Digest、Aggregate、终止语义与 HTTPS/HLS 回落 FFmpeg（走 `DemuxElasticGroup`）。 |
 | **ADR-CR-05** | **保留 `DecodeScheduler` 三域隔离，worker 收归 `ThreadManager` 并升级调度** | 改为每路独立视频/音频解码线程 | 保持 `DecodeHw` / `DecodeSw`（惰性启动）/ `DecodeAudio`（高优）三域物理隔离；升级为“低帧水位/欠载优先 + 焦点优先 + HW 老化阈值降至 16–20 ms”；`DecodeStrand::closeAsync()` 全异步化。 |
@@ -58,7 +60,7 @@ flowchart TD
         VI["VideoItemRenderer（QRhi 导入共享纹理，持租约完成绘制）"]
     end
 
-    subgraph Engine["EngineRuntime 逻辑执行层（无裸 std::thread）"]
+    subgraph Engine["EngineRuntime 多路执行层"]
         PS["PlaybackSession（Epoch Fence + 非阻塞 O(1) 控制面 + 局部单路自救）"]
         SM["SourceManager + LiveStreamHub（1->N 扇出 + GOP 缓存）"]
         DEG["DemuxElasticGroup（MayBlock 弹性阻塞组 + 每源 Strand + Seek 配额）"]
@@ -73,7 +75,7 @@ flowchart TD
         HOST["HostD3D11Device（适配器选择与健康探针）"]
     end
 
-    MPC -- "O(1) 异步控制 (openAsync/closeAsync/seek/setVisible)" --> PS
+    MPC -- "O(1) 异步控制 (submitAsyncOpen/closeAsync/seek/setVisible)" --> PS
     VS -- "到期帧拉取 (pollDueFrame)" --> PS
     PS -- "NativeD3D11Texture + 共享输出槽租约" --> VI
     VI -. "绘制结束后经异步回收器交由 Control 线程归还租约" .-> PS
@@ -198,9 +200,9 @@ sequenceDiagram
     GUI->>Ctrl: 清屏或隐藏时摘除并异步归还租约
 ```
 
-- 同一渲染器按 QRhi 缓存 LUID，按 surfaceId 缓存导入视图。绘制期间的局部强引用覆盖完整互斥区。暂停时额外复制到 Qt 私有快照并释放共享槽。清屏无需窗口可见、下一帧或 `frameSwapped`。
-- 共享池满或写锁超时会丢弃已消费帧并继续接收。读锁超时保留已有画面，暂停落帧继续重试。消费端同步错误标毒，生产端在下次扫描时淘汰槽位。普通播放连续 3 次同步失败或导入失败触发软解回退，暂停落帧单次致命失败或超过 5 次超时主动通知控制器终止/重取。
-- Qt RHI、解码设备或探针报告设备丢失后按代际去重。控制器挂起视频，非阻塞检查硬件会话及租约归零，再按用户偏好恢复。成功后满 60 秒重置两次尝试预算。Control 栅栏仅保证已排队的回收工作完成，外部仍持有的帧另行计数。
+- 同一渲染器按 QRhi 缓存 LUID，按 surfaceId 缓存导入视图。GUI 探测解码设备时只尝试获取设备锁，锁被占用时读取已记录的故障码。绘制期间的局部强引用覆盖完整互斥区。暂停时额外复制到 Qt 私有快照并释放共享槽。清屏无需窗口可见、下一帧或 `frameSwapped`。
+- 共享池满或写锁超时会丢弃已消费帧并继续接收。`D3D11FrameImporter` 在普通播放以 0 ms 尝试读锁，超时保留已有画面。连续超时满 1 秒只通知本路一次，成功呈现后重新计时。暂停落帧每次最多等 8 ms。消费端同步错误标毒，生产端在下次扫描时淘汰槽位。普通播放连续 3 次同步失败或导入失败触发软解回退，暂停落帧单次致命失败或超过 5 次超时主动通知控制器终止/重取。
+- Qt RHI、解码设备或探针报告设备丢失后按代际去重。`DeviceRecoveryController` 挂起视频，轮询活跃硬件会话和全局 `outstandingLeases` 归零后重建，超时或失败则回退软解。`hasPendingGpuFrame` 仅描述 GUI 邮箱。成功后满 60 秒重置两次尝试预算。Control 栅栏仅保证已排队的回收工作完成，外部仍持有的帧另行计数。
 
 #### 显存估算
 
@@ -214,7 +216,7 @@ sequenceDiagram
 
 1. **只读 `ResourceMonitor`（`libs/engine/src/resource_monitor.h/.cpp`）**：
    - **热路径零锁**：各模块（`PlaybackSession`、`ThreadManager`、`HwDeviceContext`、`AudioRouter`）仅做 `std::atomic`（`relaxed`）递增/更新，无全局 100 ms 采样锁；
-   - **低频系统采样（按需开启，500 ms 周期）**：
+   - **低频系统采样**。初始化与会话准入时采样，解码活动每 500 ms 至多触发一次 Control 采样任务。`EngineRuntime::stats()` 仅读取缓存与会话计数。
      - 进程 CPU 占用；
      - RAM WorkingSet（`GetProcessMemoryInfo`）；
      - **VRAM 显存监控**：Windows 调用 `IDXGIAdapter3::QueryVideoMemoryInfo()`，实时读取 `CurrentUsage`（当前显存占用）与 `Budget`（OS 显存预算）；
@@ -238,13 +240,13 @@ sequenceDiagram
 ### 4.6 乐观 UI（Optimistic UI）控制面与呈现节拍
 
 #### 1. 引擎控制面非阻塞契约
-- `PlaybackSession` 所有面向 GUI 线程的方法（`openAsync`、`closeAsync`、`setVisible`、`seek`、`setPaused`、`setPriority`、`setAudible`）必须 **O(1) 非阻塞返回**；
+- `PlaybackSession` 由 `PaneSession` 通过 `EngineRuntime::submitAsyncOpen` 异步打开，关窗使用 `closeAsync`。兼容接口 `open`、`close` 保留同步语义。
 - 禁止在 GUI 线程内获取 `m_videoGate`、等待 `m_inFlightCondition` 或调用 `thread.join()`；
 - `setVisible(bool)` 首行短锁判断无变化直接短路，状态变化仅写原子标志并唤醒 Strand 异步挂起/恢复。
 
 #### 2. 全链路代次栅栏（防乱序、防滑块回弹）
-- 每个窗格维护 `m_openRequestId`、`m_sessionGeneration`、`StreamEpoch` 三级单调递增代次：
-  - **开/切源**：GUI 立刻清旧画面切 `Opening`，递增代次，旧源立刻 `cancel()` + `closeAsync()` 丢后台，迟到回调全部静默丢弃；
+- `PaneSession` 分别校验打开请求、会话身份、媒体 epoch 与音频重配代次。切源时重置后两者。`PaneObject::applySnapshot` 先一次提交显示状态，再通知同步槽。
+  - **开/切源**：GUI 立刻清旧画面切 `Opening`，递增代次，通过 `closeAsync()` 停止接收，后台取消并解绑旧源，迟到回调全部静默丢弃；
   - **关/全关**：GUI 立刻重置 `PaneObject` 为 `Idle`、清空 `VideoItem`、注销 `VsyncScheduler`，将 `shared_ptr<PlaybackSession>` 移交 `Control` 线程异步清理；
   - **播放/暂停**：统一维护目标意图 `m_desiredPaused`（Latest-Wins），修复 `Opening` 期间 `Pause All → Play All` 状态反转（原 C-09）；
   - **拖动 Seek**：GUI 滑块与时间显示立即停在目标位置不回弹，丢弃旧 `StreamEpoch` 的位置上报与视频帧；暂停态置 `m_waitForLanding = true`，允许 `VsyncScheduler` 拉取新 epoch 首帧刷新画面与暂停快照（修复原 C-07）；
@@ -255,12 +257,12 @@ sequenceDiagram
 - `kFallbackTickIntervalMs` 从 `8 ms` 改为 **`33 ms`**（`≥ 2 × 16.6 ms`），正常 `frameSwapped` 节拍下 `tick / swap ≈ 1.0`；
 - 监听 `QQuickWindow::visibilityChanged` / `isExposed()`：窗口最小化或未曝光时暂停视频轮询并将各路视频置不可见停解，音频保持正常播放，进度查询在最小化期间直接读取 `AudioRouter` 实时时钟。
 
-#### 4. `PlaybackSession` 瘦身建议
-- 借移除 `ResourceGovernor` 和共享环之机，将目前 2700+ 行的 `playback_session.cpp` 按职责拆分为内部协作单元（不暴露公共头）：
-  - `session_state.h`（状态与 Epoch 控制）
-  - `session_demux_bridge.cpp`（收包、背压、Seek 桥接）
-  - `session_video_pipeline.cpp`（视频解码量子、零拷贝帧环、本路自救）
-  - `session_audio_pipeline.cpp`（按需音频起解、压缩历史追齐）
+#### 4. 引擎内部所有权
+
+- `PlaybackSession::Impl` 负责源订阅、播放意图、代次、关闭和锁外事件投递。`session_input.cpp` 处理包准入、回压、配置变更与共用的 `decodeStep`。调度器只支持 `FFmpegFileSource` 拉取。队列允许空队列首包超出软水位，单包硬上限为 64 MiB。
+- `SessionVideo` 持有视频解码器、硬解席位、回退状态与帧环，视频 strand 生产，呈现方按时钟选帧。`SessionAudio` 持有音轨、压缩历史、变速器和待提交 PCM，按消费进度恢复生产并检查排空。两者为会话值成员，共用会话锁和原有调度组。
+- `IoContextPool` 按运行代次弱注册客户端。停池时摘除旧代，在原 strand 上撤销连接与重试，向仍挂接的接收端报告一次 `Aborted`。新代需要重新挂接。MPEG-TS 仅按选中 PID 对有效载荷计数，跳号或显式断点丢弃该 PID 的未完成 PES，等待新的 PUSI。
+- Windows 使用 `scripts/run_desktop_tests.ps1` 的离屏过滤、`-UiSuite` 和 `-D3D11Suite -D3D11Debug` 三组门禁。桌面测试同时检查实际执行的 GoogleTest 数、跳过项和 Debug Layer 诊断。
 
 ---
 
@@ -315,7 +317,7 @@ sequenceDiagram
 
 ### Phase 5：乐观 UI 控制面与呈现节拍重构（3–4 天）
 - **改动**：
-  - `PlaybackSession` 控制接口全异步非阻塞化（`openAsync` / `closeAsync` / `setVisible` 短路与异步化）；
+  - `EngineRuntime` / `PlaybackSession` 控制接口全异步非阻塞化（`submitAsyncOpen` / `closeAsync` / `setVisible` 短路与异步化）；
   - `MultiPaneController` 贯彻全链路 `sessionGeneration` + `StreamEpoch` 栅栏与 `m_desiredPaused`；
   - 修复暂停 Seek 预览（`m_waitForLanding`）、去掉 `m_replayPending` 无限重试、统一音量/gain 量程；
   - `VsyncScheduler` 兜底间隔改为 `33 ms`，接入窗口 `visibilityChanged / isExposed` 最小化停视频保音频；
